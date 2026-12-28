@@ -372,7 +372,7 @@ struct NowPlayingView: View {
     @ViewBuilder
     private func ktvAmbientBackdrop(size: CGSize, immersive: Bool) -> some View {
         if isKTVLyrics {
-            // The picture is laid out 200pt larger than the screen on
+            // The picture is laid out 320pt larger than the screen on
             // every side (centred, then clipped): a blur fades to
             // transparent at its layer's bounds, so a screen-sized
             // layer left a visible boundary where the blur ran out.
@@ -382,25 +382,25 @@ struct NowPlayingView: View {
                                          playing: player.isPlaying && player.showNowPlaying,
                                          position: { player.livePlaybackTime + musicVideo.syncOffset },
                                          loops: musicVideo.loopsPreview)
-                        .frame(width: size.width + 200, height: size.height + 200)
+                        .frame(width: size.width + 320, height: size.height + 320)
                         .scaleEffect(1.35)
-                        .blur(radius: 70)
+                        .blur(radius: 85)
                         .saturation(1.25)
                 } else if let cover = motionCover.cover {
                     LoopingVideo(url: cover.url,
                                  playing: player.isPlaying && player.showNowPlaying,
                                  onReady: {})
-                        .frame(width: size.width + 200, height: size.height + 200)
+                        .frame(width: size.width + 320, height: size.height + 320)
                         .scaleEffect(1.35)
-                        .blur(radius: 70)
+                        .blur(radius: 85)
                         .saturation(1.25)
                 } else if let artworkImage {
                     Image(platformImage: artworkImage)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
-                        .frame(width: size.width + 200, height: size.height + 200)
+                        .frame(width: size.width + 320, height: size.height + 320)
                         .scaleEffect(1.35)
-                        .blur(radius: 70)
+                        .blur(radius: 85)
                         .saturation(1.25)
                 }
                 // One readability veil over the whole blurred picture,
@@ -940,11 +940,30 @@ struct NowPlayingView: View {
             // behind the block are blurred away so the buttons stay
             // readable instead of colliding with the text. It fades in
             // at the top edge and follows the controls' show/hide spring.
-            // KTV skips it: its backdrop is already one continuous
-            // blurred picture, and this extra material layer (scaled,
-            // offset, gradient-masked) sheared against it during fast
-            // lyric scrolls, leaving stepped horizontal bands.
-            if usesPortraitLyricsInterface && !isKTVLyrics {
+            if isKTVLyrics {
+                // KTV: pure Gaussian frost only — no colour block or
+                // darkening gradient over it (that tinted slab was
+                // one of the visible layers), no scaling, and it runs
+                // past both side edges and the bottom safe area so
+                // its own bounds never show. The ambient backdrop
+                // behind it is already darkened by its veil, so the
+                // white controls keep their contrast on frost alone.
+                Rectangle()
+                    .fill(.ultraThinMaterial)
+                    .mask {
+                        LinearGradient(stops: [.init(color: .clear, location: 0),
+                                               .init(color: .black, location: 0.30),
+                                               .init(color: .black, location: 1)],
+                                       startPoint: .top, endPoint: .bottom)
+                    }
+                    .padding(.horizontal, -60)
+                    .padding(.top, -36)
+                    .padding(.bottom, -90)
+                    .opacity(portraitControlsCollapsed ? 0 : 1)
+                    .offset(y: portraitControlsCollapsed && !reducePlayerMotion ? 70 : 0)
+                    .animation(portraitInterfaceAnimation(duration: 0.34), value: portraitControlsCollapsed)
+                    .allowsHitTesting(false)
+            } else if usesPortraitLyricsInterface {
                 ZStack {
                     Rectangle()
                         .fill(.ultraThinMaterial)
