@@ -137,7 +137,7 @@ enum SingRecordingComposer {
     private static func coverImage(from url: URL?) async -> CGImage? {
         guard let url,
               let (data, _) = try? await URLSession.shared.data(from: url),
-              let image = UIImage(data: data) else { return .failed }
+              let image = UIImage(data: data) else { return nil }
         return image.cgImage
     }
 
