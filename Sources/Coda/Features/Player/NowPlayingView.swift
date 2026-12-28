@@ -97,6 +97,11 @@ struct NowPlayingView: View {
     var body: some View {
         GeometryReader { geo in
             ZStack {
+                // Opaque base past both safe areas: without it the
+                // strip below the sheet showed the page underneath
+                // as a stray coloured band.
+                Color.black
+                    .ignoresSafeArea()
                 #if os(iOS)
                 NowPlayingTouchShield()
                     .ignoresSafeArea()
@@ -425,8 +430,9 @@ struct NowPlayingView: View {
             .clipped()
             // Slow breathing drift so the blurred backdrop visibly
             // flows instead of sitting static — gentle, never beat-led.
+            // Scale only, no offset: translating the layer uncovered
+            // a strip at the opposite edge.
             .scaleEffect(ambientDrift && !reducePlayerMotion ? 1.06 : 1)
-            .offset(y: ambientDrift && !reducePlayerMotion ? -14 : 0)
             .animation(reducePlayerMotion ? nil
                 : .easeInOut(duration: 9).repeatForever(autoreverses: true),
                        value: ambientDrift)
@@ -949,7 +955,11 @@ struct NowPlayingView: View {
             // behind the block are blurred away so the buttons stay
             // readable instead of colliding with the text. It fades in
             // at the top edge and follows the controls' show/hide spring.
-            if usesPortraitLyricsInterface {
+            // KTV skips it: its backdrop is already one continuous
+            // blurred picture, and this extra material layer (scaled,
+            // offset, gradient-masked) sheared against it during fast
+            // lyric scrolls, leaving stepped horizontal bands.
+            if usesPortraitLyricsInterface && !isKTVLyrics {
                 ZStack {
                     Rectangle()
                         .fill(.ultraThinMaterial)
