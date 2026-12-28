@@ -116,6 +116,7 @@ struct AggregateLibrarySections: View {
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var mode = AggregateMode.shared
     @ObservedObject private var collections = AggregateCollections.shared
+    @ObservedObject private var history = LocalPlaybackHistory.shared
     @Environment(\.openDestination) private var openDestination
     var sectionSpacing: CGFloat = Theme.Spacing.control
     /// The enclosing List already insets its section contents.
@@ -132,6 +133,7 @@ struct AggregateLibrarySections: View {
     private var inset: CGFloat { insetsHeaders ? Theme.Layout.contentInset : 0 }
 
     var body: some View {
+        if !recentAlbums.isEmpty { recentAlbumsSection }
         playlistSection
         if !collections.albums.isEmpty { albumSection }
     }
@@ -149,14 +151,12 @@ struct AggregateLibrarySections: View {
                 } else if entries.isEmpty {
                     emptyState
                 } else {
-                    CardGrid {
+                    LazyVStack(spacing: 2) {
                         ForEach(entries) { entry in
                             Button { openDestination(.playlist(entry.playlist.id)) } label: {
-                                // The platform icon and song count share the cover's corner mark.
-                                PlaylistCoverCard(playlist: entry.playlist, badge: entry.provider,
-                                                  badgeLabel: String(localized: "\(entry.playlist.trackCount) 首"))
+                                playlistRow(entry)
                             }
-                            .buttonStyle(.interactiveCard)
+                            .buttonStyle(.pressable)
                             .contextMenu { playlistMenu(entry) }
                         }
                     }
@@ -197,6 +197,78 @@ struct AggregateLibrarySections: View {
                 storedOrder = ordered.map { LibraryPlaylistOrder.encode($0.map(\.id)) } ?? ""
             }
         }
+    }
+
+
+    /// One playlist as a QQ-Music-style list row: small cover, name, and
+    /// "N首 · creator" underneath.
+    private func playlistRow(_ entry: LibraryPlaylistEntry) -> some View {
+        HStack(spacing: 12) {
+            CachedAsyncImage(url: entry.playlist.coverURL?.resizedImageURL(192))
+                .frame(width: 56, height: 56)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(entry.playlist.name)
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(playlistSubtitle(entry))
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if showsPlatformBadges {
+                PlatformMark(provider: entry.provider, size: 16)
+            }
+        }
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
+    }
+
+    private func playlistSubtitle(_ entry: LibraryPlaylistEntry) -> String {
+        var parts = [String(localized: "\(entry.playlist.trackCount) 首")]
+        if let creator = entry.playlist.creator?.nickname, !creator.isEmpty {
+            parts.append(creator)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: - Recent albums
+
+    private struct RecentAlbum: Identifiable {
+        let album: AlbumRef
+        let artist: String
+        var id: Int { album.id }
+    }
+
+    /// Albums from this device's real play history, newest first.
+    private var recentAlbums: [RecentAlbum] {
+        var seen = Set<Int>()
+        var result: [RecentAlbum] = []
+        for record in history.records {
+            let album = record.song.album
+            guard album.id > 0, !album.name.isEmpty, seen.insert(album.id).inserted else { continue }
+            result.append(RecentAlbum(album: album, artist: record.song.artistNames))
+            if result.count >= 24 { break }
+        }
+        return result
+    }
+
+    private var recentAlbumsSection: some View {
+        VStack(alignment: .leading, spacing: sectionSpacing) {
+            SectionHeader(title: "最近播放") { openDestination(.recents) }
+                .padding(.horizontal, inset)
+            HomeCoverShelf(items: recentAlbums, cardWidth: 84, rows: 1) { item in
+                CoverCard(coverURL: item.album.picUrl?.resizedImageURL(256),
+                          title: item.album.name, subtitle: item.artist, size: 84) {
+                    openDestination(.album(item.album.id))
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
     }
 
     // MARK: - By platform

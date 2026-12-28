@@ -466,7 +466,7 @@ final class PlayerService: ObservableObject {
         // arrives, only this hint. Pause like Apple Music does; never
         // auto-resume from the hint clearing.
         NotificationCenter.default.addObserver(
-            forName: AVAudioSession.secondaryAudioShouldBeSilencedHintNotification,
+            forName: AVAudioSession.silenceSecondaryAudioHintNotification,
             object: AVAudioSession.sharedInstance(), queue: .main
         ) { [weak self] note in
             MainActor.assumeIsolated {

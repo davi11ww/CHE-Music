@@ -46,6 +46,8 @@ struct LibraryAccountHeader: View {
     /// Shortcuts that sit behind "more" where the row is narrow.
     let extras: [LibraryShortcut]
 
+    @ObservedObject private var history = LocalPlaybackHistory.shared
+    @ObservedObject private var downloads = DownloadManager.shared
     @State private var width: CGFloat = 0
     @State private var shortcutsWidth: CGFloat = 0
     /// The labeled rows' natural widths, read off `shortcutRulers`.
@@ -205,23 +207,54 @@ struct LibraryAccountHeader: View {
         .fixedSize()
     }
 
+    /// QQ-Music-style function row: icon on top, name and count below.
     private var circleRow: some View {
-        // Equal gaps between the circles, so the row fills the column's width.
         HStack(spacing: 0) {
-            cloudButton { LibraryShortcutCircle(icon: "icloud") }
+            cloudButton { functionLabel(icon: "icloud", title: String(localized: "云盘"), count: nil) }
             Spacer(minLength: 8)
-            Button(action: onRecents) { LibraryShortcutCircle(icon: "clock") }
-                .buttonStyle(.pressable)
-                .accessibilityLabel("最近")
+            Button(action: onRecents) {
+                functionLabel(icon: "clock", title: String(localized: "最近"), count: history.records.count)
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel("最近")
             Spacer(minLength: 8)
-            Button(action: onDownloads) { LibraryShortcutCircle(icon: "arrow.down") }
-                .buttonStyle(.pressable)
-                .accessibilityLabel("下载")
+            Button(action: onDownloads) {
+                functionLabel(icon: "arrow.down", title: String(localized: "下载"), count: downloads.downloadedTracks.count)
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel("下载")
             if !extras.isEmpty {
                 Spacer(minLength: 8)
-                moreMenu(side: 48)
+                Menu {
+                    ForEach(extras) { extra in
+                        Button(action: extra.action) { Label(extra.title, systemImage: extra.icon) }
+                    }
+                } label: {
+                    functionLabel(icon: "ellipsis", title: String(localized: "更多"), count: nil)
+                }
+                .accessibilityLabel("更多操作")
             }
         }
+    }
+
+    private func functionLabel(icon: String, title: String, count: Int?) -> some View {
+        VStack(spacing: 3) {
+            Image(systemName: icon)
+                .font(.system(size: 21, weight: .semibold))
+            HStack(spacing: 3) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                if let count, count > 0 {
+                    Text("\(count)")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+            }
+            .lineLimit(1)
+        }
+        .frame(minWidth: 56)
+        .contentShape(Rectangle())
     }
 
     private func cloudButton(@ViewBuilder label: () -> some View) -> some View {

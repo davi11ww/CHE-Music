@@ -78,8 +78,6 @@ struct MelismaLyricsColumn: View {
     var body: some View {
         GeometryReader { geometry in
             LyricsPlayer(controller: controller, configuration: configuration(width: geometry.size.width + 32))
-            .frame(width: geometry.size.width + 32)
-            .offset(x: -16)
             .onLineTap { event in
                 // event.seekTime is on the lyric timeline; convert back to
                 // media time before handing it to the player.
@@ -98,6 +96,8 @@ struct MelismaLyricsColumn: View {
                 handleUserScroll(event)
             }
             #endif
+            .frame(width: geometry.size.width + 32)
+            .offset(x: -16)
             .accessibilityIdentifier("syncedLyricsScroll")
             .onAppear {
                 installIfNeeded()
