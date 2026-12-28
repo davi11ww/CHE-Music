@@ -719,16 +719,24 @@ struct NowPlayingView: View {
             // panel overlay they were drawn under the frost and the
             // gradient swallowed the lower buttons.
             if iPadPanel == .lyrics && playlistTrack == nil && !isKTVLyrics {
+                // The floaters belong to the lyrics layer: opening the
+                // full-screen artwork page fades/slides them out with
+                // it (they used to linger over the artwork), and they
+                // spring back on return to the lyrics.
+                let floatersHidden = portraitControlsCollapsed || showsArtwork
                 iPadLyricsAnnotationButtons
                     .padding(.trailing, max(0, (width - contentWidth) / 2))
                     .padding(.bottom, portraitControlsHeight + 72)
-                    .offset(y: portraitControlsCollapsed ? 64 : 0)
-                    .scaleEffect(portraitControlsCollapsed ? 0.82 : 1)
-                    .opacity(portraitControlsCollapsed ? 0 : 1)
-                    .allowsHitTesting(!portraitControlsCollapsed)
-                    .accessibilityHidden(portraitControlsCollapsed)
+                    .offset(x: showsArtwork && !reducePlayerMotion ? 56 : 0,
+                            y: portraitControlsCollapsed ? 64 : 0)
+                    .scaleEffect(floatersHidden ? 0.82 : 1)
+                    .opacity(floatersHidden ? 0 : 1)
+                    .allowsHitTesting(!floatersHidden)
+                    .accessibilityHidden(floatersHidden)
                     .animation(portraitInterfaceAnimation(duration: 0.24,
                         delay: portraitControlsCollapsed ? 0.10 : 0), value: portraitControlsCollapsed)
+                    .animation(reducePlayerMotion ? nil
+                        : .spring(response: 0.45, dampingFraction: 0.85), value: showsArtwork)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
             }
         }
@@ -763,6 +771,7 @@ struct NowPlayingView: View {
         }
         .onAppear { portraitArtworkWasShown = showsArtwork }
         .onChange(of: showsArtwork) { expanded in
+            if expanded { showVocalCapsule = false }
             portraitArtworkWasShown = expanded
             registerPortraitControlsActivity()
             if !expanded { portraitPageBehindArtwork = contentPage }
