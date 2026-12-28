@@ -264,7 +264,8 @@ struct NowPlayingView: View {
                         // full-screen continuation.
                         if isKTVLyrics {
                             let bandTop = full.size.height * 0.205
-                            let bandHeight = full.size.width * 9 / 16
+                            let bandWidth = full.size.width - 32
+                            let bandHeight = bandWidth * 9 / 16
                             if let mvURL = musicVideo.videoURL {
                                 SyncedMusicVideoView(url: mvURL,
                                                      playing: player.isPlaying && player.showNowPlaying,
@@ -316,15 +317,23 @@ struct NowPlayingView: View {
                                     .transition(.opacity)
                                 }
                             }
-                            .frame(width: full.size.width, height: bandHeight)
-                            .clipped()
-                            .mask {
-                                LinearGradient(stops: [.init(color: .clear, location: 0),
-                                                       .init(color: .black, location: 0.14),
-                                                       .init(color: .black, location: 0.86),
-                                                       .init(color: .clear, location: 1)],
-                                               startPoint: .top, endPoint: .bottom)
+                            .frame(width: bandWidth, height: bandHeight)
+                            // AM music-video card: rounded corners, a
+                            // hairline highlight stroke and a soft shadow
+                            // lift it off the blurred backdrop, which
+                            // still flows behind it with no gaps.
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(
+                                        LinearGradient(colors: [.white.opacity(0.35),
+                                                                .white.opacity(0.10),
+                                                                .white.opacity(0.22)],
+                                                       startPoint: .top, endPoint: .bottom),
+                                        lineWidth: 0.8)
                             }
+                            .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
+                            .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
                             .offset(y: bandTop)
                         }
                         if let cover = motionCover.cover, usesPortraitLayout(size: size),
@@ -1730,7 +1739,7 @@ struct NowPlayingView: View {
                             .id(player.currentTrack?.id)
                         Spacer(minLength: 0)
                     }
-                    .padding(.top, 248)
+                    .padding(.top, 230)
                     // The rail itself is not keyed to the track, so it
                     // stays put across songs and animates its state
                     // changes instead of being recreated hard-cut.
