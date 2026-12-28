@@ -90,13 +90,16 @@ final class MotionCoverModel: ObservableObject {
 struct NowPlayingMotionCover: View {
     let cover: MotionCover
     let playing: Bool
+    /// KTV keeps the picture in the upper-middle of the page with the
+    /// lyrics below it, instead of the artwork page's full 3:4 header.
+    var heightFraction: CGFloat = 1
     let onReady: () -> Void
 
     var body: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
             // Apple's phone cut is 3:4; a square video is cropped to it.
-            let height = min(width * 4 / 3, geometry.size.height)
+            let height = min(width * 4 / 3, geometry.size.height * heightFraction)
             ZStack(alignment: .top) {
                 cover.base
                 LoopingVideo(url: cover.url, playing: playing, onReady: onReady)

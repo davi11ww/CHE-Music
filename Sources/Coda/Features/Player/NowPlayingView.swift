@@ -59,6 +59,7 @@ struct NowPlayingView: View {
     @State private var loadedArtwork = CachedImageState()
     @State private var loadedArtworkColors: ArtworkColors = .fallback
     @StateObject private var motionCover = MotionCoverModel()
+    @StateObject private var musicVideo = MusicVideoModel()
     @State private var portraitLyricsEntrancePresented = true
     @State private var portraitLyricsEntranceStartedAt: ContinuousClock.Instant?
     @State private var portraitLyricsExitStartedAt: ContinuousClock.Instant?
@@ -146,6 +147,13 @@ struct NowPlayingView: View {
             // while the closing page animates away.
             guard player.showNowPlaying else { return }
             await motionCover.load(motionCoverEnabled ? player.currentTrack : nil)
+        }
+        .task(id: MotionCoverRequest(trackID: player.currentTrack?.id, enabled: isKTVLyrics,
+                                     presented: player.showNowPlaying)) {
+            // KTV looks up a real MV for the song; no MV keeps the
+            // motion cover as the picture.
+            guard player.showNowPlaying else { return }
+            musicVideo.load(for: isKTVLyrics ? player.currentTrack : nil)
         }
         #endif
         .onChange(of: player.currentTrack?.id) { _ in
@@ -236,18 +244,43 @@ struct NowPlayingView: View {
             .environment(\.colorScheme, backgroundColorScheme)
             #if os(iOS)
             .overlay {
-                // KTV without animated artwork: the still cover fills the
-                // screen as the MV picture instead.
-                if isKTVLyrics, !immersive, let artworkImage {
+                // KTV with a real MV: it is the big picture in the
+                // upper-middle, muted and synced to the song.
+                if isKTVLyrics, !immersive, let mvURL = musicVideo.videoURL {
+                    SyncedMusicVideoView(url: mvURL,
+                                         playing: player.isPlaying && player.showNowPlaying,
+                                         position: { player.livePlaybackTime + musicVideo.syncOffset },
+                                         loops: musicVideo.loopsPreview)
+                        .frame(width: size.width, height: size.height * 0.54)
+                        .clipped()
+                        .mask {
+                            LinearGradient(stops: [.init(color: .black, location: 0.78),
+                                                   .init(color: .clear, location: 0.99)],
+                                           startPoint: .top, endPoint: .bottom)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .transition(.opacity)
+                }
+                // KTV without animated artwork: the still cover is the
+                // big picture in the upper-middle, lyrics below it.
+                if isKTVLyrics, !immersive, musicVideo.videoURL == nil, let artworkImage {
                     Image(platformImage: artworkImage)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
-                        .frame(width: size.width, height: size.height)
+                        .frame(width: size.width, height: size.height * 0.54)
                         .clipped()
                         .overlay(Color.black.opacity(0.25))
+                        .mask {
+                            LinearGradient(stops: [.init(color: .black, location: 0.72),
+                                                   .init(color: .clear, location: 0.98)],
+                                           startPoint: .top, endPoint: .bottom)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
-                if let cover = motionCover.cover, usesPortraitLayout(size: size) {
+                if let cover = motionCover.cover, usesPortraitLayout(size: size),
+                   !(isKTVLyrics && musicVideo.videoURL != nil) {
                     NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying,
+                                          heightFraction: isKTVLyrics ? 0.54 : 1,
                                           onReady: { motionCover.markReady(cover) })
                         .opacity(immersive ? 1 : 0)
                         .animation(.easeInOut(duration: 0.45), value: immersive)
@@ -339,6 +372,7 @@ struct NowPlayingView: View {
 
     private func playbackControls<Utility: View>(width: CGFloat, animated: Bool = false,
                                                  metrics: ControlMetrics? = nil,
+                                                 showsTransport: Bool = true,
                                                  @ViewBuilder utility: () -> Utility) -> some View {
         let metrics = metrics ?? ControlMetrics(width: width)
         return VStack(spacing: 0) {
@@ -347,10 +381,14 @@ struct NowPlayingView: View {
                                    trackHeight: metrics.trackHeight)
             }
             Color.clear.frame(height: metrics.progressGap)
-            controlLayer(animated: animated, offset: 165, showDelay: 0.05, hideDelay: 0.05) {
-                PlayerTransportControls(width: width, height: metrics.transportHeight)
+            // KTV moves transport to the right-hand rail; the bottom
+            // block keeps only progress, volume and the utility bar.
+            if showsTransport {
+                controlLayer(animated: animated, offset: 165, showDelay: 0.05, hideDelay: 0.05) {
+                    PlayerTransportControls(width: width, height: metrics.transportHeight)
+                }
+                Color.clear.frame(height: metrics.transportGap)
             }
-            Color.clear.frame(height: metrics.transportGap)
             controlLayer(animated: animated, offset: 148, showDelay: 0.075, hideDelay: 0.025) {
                 volumeControl(rowHeight: metrics.volumeHeight, trackHeight: metrics.trackHeight)
             }
@@ -518,7 +556,7 @@ struct NowPlayingView: View {
                     // start at the header's leading edge with no own gutter.
                     .environment(\.nowPlayingFlushPanelEdges, true)
                     .overlay(alignment: .bottomTrailing) {
-                        if iPadPanel == .lyrics && playlistTrack == nil {
+                        if iPadPanel == .lyrics && playlistTrack == nil && !isKTVLyrics {
                             iPadLyricsAnnotationButtons
                                 .offset(y: portraitControlsCollapsed ? 64 : -portraitControlsHeight)
                                 .scaleEffect(portraitControlsCollapsed ? 0.82 : 1)
@@ -750,8 +788,34 @@ struct NowPlayingView: View {
     private func portraitPlaybackControls(width: CGFloat, allowsArtwork: Bool,
                                           metrics: ControlMetrics? = nil) -> some View {
         let controlsWidth = portraitControlsWidth(availableWidth: width)
-        return playbackControls(width: controlsWidth, animated: true, metrics: metrics) {
+        return playbackControls(width: controlsWidth, animated: true, metrics: metrics,
+                                showsTransport: !isKTVLyrics) {
             portraitUtilityBar(allowsArtwork: allowsArtwork)
+        }
+        .background {
+            // Frosted backdrop for the popped-up controls: lyrics sliding
+            // behind the block are blurred away so the buttons stay
+            // readable instead of colliding with the text. It fades in
+            // at the top edge and follows the controls' show/hide spring.
+            if usesPortraitLyricsInterface {
+                ZStack {
+                    Rectangle()
+                        .fill(.ultraThinMaterial)
+                    LinearGradient(colors: [.black.opacity(0.10), .black.opacity(0.42)],
+                                   startPoint: .top, endPoint: .bottom)
+                }
+                .mask {
+                    LinearGradient(stops: [.init(color: .clear, location: 0),
+                                           .init(color: .black, location: 0.16),
+                                           .init(color: .black, location: 1)],
+                                   startPoint: .top, endPoint: .bottom)
+                }
+                .scaleEffect(x: 1.7, y: 1.22, anchor: .bottom)
+                .opacity(portraitControlsCollapsed ? 0 : 1)
+                .offset(y: portraitControlsCollapsed && !reducePlayerMotion ? 70 : 0)
+                .animation(portraitInterfaceAnimation(duration: 0.34), value: portraitControlsCollapsed)
+                .allowsHitTesting(false)
+            }
         }
         .background {
             Color.clear.contentShape(Rectangle()).onTapGesture {}
@@ -1055,7 +1119,7 @@ struct NowPlayingView: View {
                 .padding(.bottom, usesPortraitLyricsInterface ? 0 : portraitControlsHeight)
                 .environment(\.nowPlayingFlushPanelEdges, true)
                 .overlay(alignment: .bottomTrailing) {
-                    if iPadPanel == .lyrics && playlistTrack == nil {
+                    if iPadPanel == .lyrics && playlistTrack == nil && !isKTVLyrics {
                         iPadLyricsAnnotationButtons
                             .offset(y: portraitControlsCollapsed ? 64 : -portraitControlsHeight)
                             .scaleEffect(portraitControlsCollapsed ? 0.82 : 1)
@@ -1146,11 +1210,9 @@ struct NowPlayingView: View {
             // the … menu's 降低人声. KTV already carries its own capsule.
             if !isKTVLyrics {
                 if showVocalCapsule {
+                    // The bare bar only — no frame, no label.
                     VocalLevelCapsule(height: 150)
                         .environmentObject(player)
-                        .padding(.vertical, 10)
-                        .padding(.horizontal, 8)
-                        .background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
                         .transition(.scale(scale: 0.6, anchor: .bottom)
                             .combined(with: .opacity)
                             .combined(with: .offset(y: 18)))
@@ -1182,6 +1244,35 @@ struct NowPlayingView: View {
         }
         #endif
     }
+
+    #if os(iOS)
+    /// KTV's right-hand rail: transport buttons stacked vertically over
+    /// the vocal capsule, clear of the lyrics, progress bar and the
+    /// bottom utility bar.
+    private var ktvRightRail: some View {
+        VStack(spacing: 12) {
+            PlayerTransportButton(icon: "backward.fill", label: "上一首",
+                                  size: 24, width: 52, height: 52,
+                                  disabled: player.isFMMode, action: player.previous)
+                .background(.white.opacity(0.14), in: Circle())
+                .contentShape(Circle())
+            PlayerPlayPauseButton(isPlaying: player.isPlaying,
+                                  isLoading: player.showsPlaybackLoading,
+                                  size: 34, width: 52, height: 52,
+                                  action: player.togglePlayPause)
+                .background(.white.opacity(0.14), in: Circle())
+                .contentShape(Circle())
+                .accessibilityIdentifier("ktvPlayPauseButton")
+            PlayerTransportButton(icon: "forward.fill", label: "下一首",
+                                  size: 24, width: 52, height: 52,
+                                  action: player.next)
+                .background(.white.opacity(0.14), in: Circle())
+                .contentShape(Circle())
+            VocalLevelCapsule()
+                .environmentObject(player)
+        }
+    }
+    #endif
 
     @ViewBuilder
     private var lyricsAnnotationButtonContents: some View {
@@ -1443,19 +1534,22 @@ struct NowPlayingView: View {
         if let lyrics = player.lyrics, !lyrics.isEmpty {
             #if os(iOS)
             if isKTVLyrics {
-                // KTV style: transparent lyrics over the full-screen
-                // animated artwork, same overlay as Selfie Sing, with the
-                // vocal capsule at the right like Apple Music Sing.
+                // KTV style: the MV / motion cover is the big picture in
+                // the middle (the song name lives only over it, in the
+                // page header), lyrics sit below it, and the transport
+                // buttons move to a right-hand rail above the vocal
+                // capsule. The lyric band ends above the bottom controls
+                // and the rail clears the utility bar, so nothing overlaps.
                 ZStack(alignment: .bottomTrailing) {
                     VStack(spacing: 0) {
                         Spacer()
-                        SingOverlayLyrics(lyricsHeight: 300)
-                            .padding(.trailing, 72)
+                        SingOverlayLyrics(lyricsHeight: 220, showsTrackHeader: false)
+                            .padding(.trailing, 76)
                     }
-                    VocalLevelCapsule()
-                        .environmentObject(player)
-                        .padding(.trailing, 14)
-                        .padding(.bottom, 10)
+                    .padding(.bottom, portraitControlsHeight + 10)
+                    ktvRightRail
+                        .padding(.trailing, 10)
+                        .padding(.bottom, portraitControlsHeight + 10)
                 }
                 .id(player.currentTrack?.id)
             } else {

@@ -48,9 +48,10 @@ struct MelismaLyricsColumn: View {
         // background rows derive from it, so spacing follows the size.
         let base = width <= 500 ? 30.0 : width < 900 ? 36.0 : 44.0
         config.typography.fontSize = base * settings.lyricsFontSize.scale
-        // Narrower lyric column than MelismaKit's responsive default:
-        // generous side margins like Apple Music, never edge-to-edge.
-        config.layout.horizontalPadding = overlayStyle ? 32 : (width <= 500 ? 34 : 44)
+        // Wide lyric column, expanded toward the edges like Apple Music:
+        // the panel already insets the column, so only a slim gutter of
+        // our own keeps glyphs off the screen edge.
+        config.layout.horizontalPadding = overlayStyle ? 16 : (width <= 500 ? 12 : 28)
         if overlayStyle {
             config.layout.focusPosition = 0.04
             config.layout.focusOffset = 0
@@ -77,7 +78,7 @@ struct MelismaLyricsColumn: View {
                 player.seek(to: event.seekTime - player.lyricsTimeOffset)
                 controller.synchronize(
                     time: event.seekTime,
-                    playing: player.isPlaying,
+                    playing: player.lyricsClockIsAdvancing,
                     rate: 1,
                     seek: true,
                     motion: .cascade
@@ -114,7 +115,11 @@ struct MelismaLyricsColumn: View {
     private func sampleClock() async {
         while !Task.isCancelled {
             let time = player.livePlaybackTime + player.lyricsTimeOffset
-            let playing = player.isPlaying
+            // Only extrapolate while audio is really advancing. After an
+            // external interruption `isPlaying` can stay true with the
+            // engine stopped; extrapolating then and snapping back on
+            // every sample is what made the lyrics twitch in place.
+            let playing = player.lyricsClockIsAdvancing
             if let duration = mediaDuration, duration != lastMediaDuration {
                 lastMediaDuration = duration
                 controller.setMediaDuration(duration)
@@ -151,10 +156,10 @@ struct MelismaLyricsColumn: View {
             // Finger swiping up (toward later lyrics) tucks the controls
             // away; a short downward swipe pops them straight back out —
             // no long drag needed to reach the playback bar again.
-            if scrollAccumulation > 150, lyricsInterface.isVisible {
+            if scrollAccumulation > 90, lyricsInterface.isVisible {
                 lyricsInterface.onVisibilityChange(false)
                 scrollAccumulation = 0
-            } else if scrollAccumulation < -36, !lyricsInterface.isVisible {
+            } else if scrollAccumulation < -24, !lyricsInterface.isVisible {
                 lyricsInterface.onVisibilityChange(true)
                 scrollAccumulation = 0
             }
@@ -176,7 +181,7 @@ struct MelismaLyricsColumn: View {
             document: Self.document(from: lyrics, title: player.currentTrack?.name),
             mediaDuration: mediaDuration,
             time: player.livePlaybackTime + player.lyricsTimeOffset,
-            playing: player.isPlaying
+            playing: player.lyricsClockIsAdvancing
         )
         lastSyncedTime = nil
     }

@@ -136,7 +136,8 @@ struct SelfieSingView: View {
 
     private var recordButton: some View {
         Button {
-            camera.toggleRecording(wasPlaying: player.isPlaying) { [weak player] in
+            camera.toggleRecording(wasPlaying: player.isPlaying,
+                                   overlay: recordingOverlayContext) { [weak player] in
                 // Switching the audio session for the mic can pause the
                 // engine; bring the song back if it was playing.
                 if let player, !player.isPlaying { player.togglePlayPause() }
@@ -174,6 +175,28 @@ struct SelfieSingView: View {
         VocalLevelCapsule()
             .environmentObject(player)
     }
+
+    /// The overlay as it stands when recording starts, so the exported
+    /// video burns in the same song info and synced lyrics.
+    private var recordingOverlayContext: SingRecordingOverlayContext? {
+        guard let track = player.currentTrack else { return nil }
+        let timeline = player.lyrics?.synchronizedLines ?? []
+        let lines: [(start: TimeInterval, end: TimeInterval, text: String, translation: String?)] =
+            timeline.enumerated().compactMap { index, line in
+                let text = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return nil }
+                let next = timeline.indices.contains(index + 1) ? timeline[index + 1].time : nil
+                let end = line.duration.map { line.time + $0 } ?? next ?? (line.time + 5)
+                return (start: line.time, end: max(end, line.time + 0.4),
+                        text: text, translation: line.translation)
+            }
+        return SingRecordingOverlayContext(
+            title: track.name,
+            artist: track.artistNames,
+            coverURL: track.album.picUrl?.resizedImageURL(192),
+            lines: lines,
+            startPosition: player.livePlaybackTime + player.lyricsTimeOffset)
+    }
 }
 
 
@@ -184,10 +207,13 @@ struct SelfieSingView: View {
 struct SingOverlayLyrics: View {
     @EnvironmentObject private var player: PlayerService
     var lyricsHeight: CGFloat = 240
+    /// KTV already shows the song over the big picture at the top, so it
+    /// hides this second copy; Selfie Sing keeps it.
+    var showsTrackHeader = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            trackHeader
+            if showsTrackHeader { trackHeader }
             lyrics
         }
         .shadow(color: .black.opacity(0.55), radius: 8, y: 2)
@@ -210,7 +236,7 @@ struct SingOverlayLyrics: View {
             }
             Spacer()
         }
-        .padding(.horizontal, 32)
+        .padding(.horizontal, 20)
     }
 
     private var lyrics: some View {
@@ -226,7 +252,7 @@ struct SingOverlayLyrics: View {
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.5))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .padding(.horizontal, 32)
+                    .padding(.horizontal, 20)
                     .padding(.top, 18)
             }
         }
@@ -261,6 +287,7 @@ final class SingCameraModel: NSObject, ObservableObject {
     private var configured = false
     private var sessionCategoryChanged = false
     private var resumePlayback: (() -> Void)?
+    private var overlayContext: SingRecordingOverlayContext?
 
     func start() async {
         let cameraOK = await Self.request(.video)
@@ -284,12 +311,15 @@ final class SingCameraModel: NSObject, ObservableObject {
         restoreAudioSession()
     }
 
-    func toggleRecording(wasPlaying: Bool, resumePlayback: @escaping () -> Void) {
+    func toggleRecording(wasPlaying: Bool,
+                         overlay: SingRecordingOverlayContext?,
+                         resumePlayback: @escaping () -> Void) {
         if isRecording {
             movieOutput.stopRecording()
             return
         }
         guard configured else { return }
+        overlayContext = overlay
         self.resumePlayback = wasPlaying ? resumePlayback : nil
         do {
             let audioSession = AVAudioSession.sharedInstance()
@@ -393,8 +423,21 @@ extension SingCameraModel: AVCaptureFileOutputRecordingDelegate {
                 ToastCenter.shared.show("录制失败")
                 return
             }
-            self.lastRecording = outputFileURL
-            self.saveToPhotos(outputFileURL)
+            // Burn the lyrics overlay into the finished video; if the
+            // composition fails, keep and save the original recording.
+            var finished = outputFileURL
+            if let overlay = self.overlayContext, !overlay.lines.isEmpty {
+                ToastCenter.shared.show("正在合成歌词…")
+                if let composed = await SingRecordingComposer.compose(
+                    videoAt: outputFileURL, overlay: overlay) {
+                    finished = composed
+                } else {
+                    ToastCenter.shared.show("歌词合成失败，已保留原视频")
+                }
+            }
+            self.overlayContext = nil
+            self.lastRecording = finished
+            self.saveToPhotos(finished)
         }
     }
 }

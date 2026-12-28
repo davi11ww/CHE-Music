@@ -320,12 +320,23 @@ final class PlayerService: ObservableObject {
                                 awake: Duration, lastTick: ContinuousClock.Instant)?
     /// Automatic restarts spent on the current song by the stall watchdog.
     private var stallRecoveries: (trackID: Int, count: Int)?
+    /// Resolve generation that already spent its one fast reconcile for
+    /// "UI says playing, engine stopped" (external interruption residue).
+    private var inconsistentStateRecoveryGeneration: Int?
 
     /// Live playback position straight from the player, for smooth per-frame
     /// karaoke highlighting (the published `progress` is intentionally coarse).
     var livePlaybackTime: TimeInterval {
         if let pendingSeek, engine.itemID == pendingSeek.itemID { return pendingSeek.target }
         return engine.currentPlaybackTime ?? progress
+    }
+
+    /// Whether the playback position is really advancing right now. The
+    /// lyrics clock extrapolates only then: `isPlaying` alone stays true
+    /// while an external interruption has the engine stopped, and
+    /// extrapolating against a frozen position makes the lyrics twitch.
+    var lyricsClockIsAdvancing: Bool {
+        isPlaying && engine.state == .playing && !isBuffering
     }
     private var pendingSeek: (target: TimeInterval, itemID: UUID)?
     private var seekCompletion: (@MainActor () -> Void)?
@@ -538,6 +549,10 @@ final class PlayerService: ObservableObject {
 
     #if os(iOS)
     private var wasPlayingBeforeInterruption = false
+    /// Bumped whenever the user pauses or a new interruption begins, so a
+    /// pending interruption-resume retry cannot restart playback the
+    /// user has since stopped.
+    private var interruptionResumeGeneration = 0
     private var sessionMixesWithOthers = SettingsManager.shared.mixWithOtherApps
     private var mixSettingObservation: AnyCancellable?
 
@@ -592,13 +607,15 @@ final class PlayerService: ObservableObject {
         switch type {
         case .began where wasSuspended:
             // Not a new interruption: the system took the session while the
-            // app was suspended, and says so once the app runs again. Playback
-            // is still wanted; restart the output instead of pausing.
+            // app was suspended, and says so once the app runs again.
+            // Playback is still wanted, but the session may not be ours
+            // yet — go through the same verified resume as `.ended`
+            // instead of blindly pause+play, which left the engine
+            // buffering forever with the UI claiming to play.
             guard isPlaying else { return }
-            if engine.isReady {
-                engine.pause()
-                engine.play()
-            }
+            engine.pause()
+            isPlaying = false
+            resumeAfterInterruption()
         case .began:
             wasPlayingBeforeInterruption = isPlaying
             if isPlaying {
@@ -606,6 +623,7 @@ final class PlayerService: ObservableObject {
                 // the system releases our audio session.
                 engine.pause()
                 isPlaying = false
+                isBuffering = false
                 NowPlayingManager.shared.updateElapsed(progress, rate: 0)
                 persistState()
             }
@@ -614,12 +632,61 @@ final class PlayerService: ObservableObject {
             let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
             let shouldResume = wasPlayingBeforeInterruption && options.contains(.shouldResume)
             wasPlayingBeforeInterruption = false
-            guard shouldResume else { return }
-            engine.play()
-            isPlaying = engine.state == .playing || engine.state == .loading
-            NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
+            guard shouldResume else {
+                // Another app owns audio now; stay honestly paused so the
+                // play button, not a spinner, is what the user comes back to.
+                isBuffering = false
+                NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+                return
+            }
+            resumeAfterInterruption()
         @unknown default:
             break
+        }
+    }
+
+    /// Reactivates the audio session (the interrupting app took it) and
+    /// restarts the engine, verifying the resume actually took. A resume
+    /// the system refuses must not leave `isPlaying` true over a stopped
+    /// engine — that mismatch is the frozen-lyrics/spinner state.
+    private func resumeAfterInterruption(attempt: Int = 0, generation: Int? = nil) {
+        let generation = generation ?? interruptionResumeGeneration
+        do {
+            try setSessionCategory(mixing: sessionMixesWithOthers)
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            PlaybackDiagnostics.note("interruption resume: session activation failed \(error)")
+        }
+        engine.play()
+        if engine.state == .playing || engine.state == .loading {
+            isPlaying = true
+            NowPlayingManager.shared.updateElapsed(progress, rate: 1)
+            return
+        }
+        guard attempt < 2 else {
+            isPlaying = false
+            isBuffering = false
+            NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+            PlaybackDiagnostics.note("interruption resume failed engine=\(engine.state); staying paused")
+            return
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard let self, !self.isPlaying, self.currentTrack != nil,
+                  self.interruptionResumeGeneration == generation else { return }
+            self.resumeAfterInterruption(attempt: attempt + 1, generation: generation)
+        }
+    }
+
+    /// The session can be inactive after another app played audio, even
+    /// with no interruption notification left to handle; a manual resume
+    /// reactivates it first so `engine.play()` is not refused silently.
+    private func reactivateAudioSessionIfNeeded() {
+        do {
+            try setSessionCategory(mixing: sessionMixesWithOthers)
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            PlaybackDiagnostics.note("session reactivation failed \(error)")
         }
     }
     #endif
@@ -721,6 +788,9 @@ final class PlayerService: ObservableObject {
             startPlaying(track, resumeAt: progress)
             return
         } else {
+            #if os(iOS)
+            reactivateAudioSessionIfNeeded()
+            #endif
             engine.play()
             zzTrace("toggle engine.play state=\(engine.state) t=\(String(describing: engine.currentPlaybackTime)) progress=\(progress)")
             isPlaying = engine.state == .playing || engine.state == .loading
@@ -730,6 +800,9 @@ final class PlayerService: ObservableObject {
     }
 
     func pause() {
+        #if os(iOS)
+        interruptionResumeGeneration += 1
+        #endif
         if isPlaying { RunLog.info(.playback, "暂停 \(currentTrack?.id ?? 0) at=\(Int(progress))") }
         fmLoadID = nil
         cancelQishuiFeedLoad()
@@ -1255,6 +1328,29 @@ final class PlayerService: ObservableObject {
         stall.awake += min(stall.lastTick.duration(to: now), .milliseconds(500))
         stall.lastTick = now
         playbackStall = stall
+        // Fast reconcile: the UI claims playing but the engine is stopped
+        // (not loading, nothing resolving) — the residue of an external
+        // interruption. Try one verified resume within seconds instead
+        // of spinning for the 90s stall window; if it refuses, pause
+        // honestly so the play button comes back.
+        if engine.state == .paused || engine.state == .idle,
+           trackResolution == nil, stall.awake >= .seconds(3),
+           inconsistentStateRecoveryGeneration != resolveGeneration {
+            inconsistentStateRecoveryGeneration = resolveGeneration
+            PlaybackDiagnostics.note("inconsistent state isPlaying engine=\(engine.state); reconciling")
+            #if os(iOS)
+            reactivateAudioSessionIfNeeded()
+            #endif
+            engine.play()
+            if engine.state != .playing, engine.state != .loading {
+                isPlaying = false
+                isBuffering = false
+                NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+                persistState()
+            }
+            playbackStall = nil
+            return
+        }
         guard stall.began.duration(to: now) >= .seconds(90), stall.awake >= .seconds(8) else { return }
         playbackStall = nil
         let count = stallRecoveries?.trackID == track.id ? stallRecoveries!.count : 0
