@@ -51,9 +51,13 @@ struct MelismaLyricsColumn: View {
         // Side margin from the … menu's width slider (0 = touching the
         // edge, 48 = well inset); wide screens keep a floor so the
         // column does not stretch across a desktop window.
-        config.layout.horizontalPadding = width <= 500
+        // +16 of render bleed on each side (the player view is widened
+        // by the same amount below): the active line's scale-up and glow
+        // overflow the text margin, and without bleed room the renderer
+        // clips glyphs at both edges — even at the 0 width setting.
+        config.layout.horizontalPadding = (width <= 532
             ? settings.lyricsHorizontalPadding
-            : max(settings.lyricsHorizontalPadding, 28)
+            : max(settings.lyricsHorizontalPadding, 28)) + 16
         if overlayStyle {
             config.layout.focusPosition = 0.04
             config.layout.focusOffset = 0
@@ -73,7 +77,9 @@ struct MelismaLyricsColumn: View {
 
     var body: some View {
         GeometryReader { geometry in
-            LyricsPlayer(controller: controller, configuration: configuration(width: geometry.size.width))
+            LyricsPlayer(controller: controller, configuration: configuration(width: geometry.size.width + 32))
+            .frame(width: geometry.size.width + 32)
+            .offset(x: -16)
             .onLineTap { event in
                 // event.seekTime is on the lyric timeline; convert back to
                 // media time before handing it to the player.
