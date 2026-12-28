@@ -18,7 +18,7 @@ env:
 
 jobs:
   build-ipa:
-    runs-on: macos-15 # macos-26 arm queue repeatedly failed to acquire a runner
+    runs-on: macos-26 # macos-26 arm queue repeatedly failed to acquire a runner
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
