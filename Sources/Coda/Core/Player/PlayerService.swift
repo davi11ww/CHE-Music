@@ -340,6 +340,7 @@ final class PlayerService: ObservableObject {
     }
     private var pendingSeek: (target: TimeInterval, itemID: UUID)?
     private var seekCompletion: (@MainActor () -> Void)?
+    private var seekWatchdogGeneration = 0
     private var clockSampling: Task<Void, Never>?
     private var lyricsResync: Task<Void, Never>?
     private var streamCache: StreamingAudioCacheWriter?
@@ -902,6 +903,26 @@ final class PlayerService: ObservableObject {
         pendingSeek = (target, itemID)
         seekCompletion = completion
         engine.seek(to: target)
+        // Seek watchdog: a seek the stream never completes (range request
+        // refused, lost callback) must not spin forever. If this exact
+        // seek is still pending after 10s of wanting playback, reload the
+        // track fresh at the target instead of waiting out the 90s stall
+        // window. A newer seek supersedes this one via the generation.
+        seekWatchdogGeneration &+= 1
+        let watchdog = seekWatchdogGeneration
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            guard let self, !Task.isCancelled,
+                  self.seekWatchdogGeneration == watchdog,
+                  let pending = self.pendingSeek, pending.itemID == itemID,
+                  self.engine.itemID == itemID,
+                  self.isPlaying, self.engine.state != .playing,
+                  let track = self.currentTrack else { return }
+            PlaybackDiagnostics.note("seek watchdog: reloading at \(Int(pending.target))s")
+            self.pendingSeek = nil
+            self.seekCompletion = nil
+            self.startPlaying(track, resumeAt: pending.target)
+        }
         updateLyricsCursor(at: target)
         lyricsCursor.seekRevision &+= 1
         NowPlayingManager.shared.updateElapsed(target, rate: 0)

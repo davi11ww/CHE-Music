@@ -174,6 +174,8 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     }
 
     func clear() {
+        seekCompletionPoll?.cancel()
+        seekCompletionPoll = nil
         itemID = nil
         itemIdentifier = nil
         source = nil
@@ -208,21 +210,51 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         player.seek(to: target)
     }
 
+    /// The `.playing` callback can arrive while the underlying player
+    /// still flags the seek as in flight. Dropping it there left the deck
+    /// in `.loading` at volume 0 forever — the endless spinner after
+    /// tapping a lyric line — because no later callback re-checks. Poll
+    /// until the seek flag clears, then complete exactly once.
+    private var seekCompletionPoll: Task<Void, Never>?
+
+    private func scheduleSeekCompletionPoll() {
+        guard seekCompletionPoll == nil else { return }
+        seekCompletionPoll = Task { @MainActor [weak self] in
+            defer { self?.seekCompletionPoll = nil }
+            for _ in 0..<75 {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard let self, !Task.isCancelled, let player = self.player else { return }
+                if self.initialSeek == nil, !player.isSeeking, player.state == .playing {
+                    self.completePlaying(player)
+                    return
+                }
+                if !self.isSeeking, self.initialSeek == nil { return }
+            }
+        }
+    }
+
+    private func completePlaying(_ player: AudioPlayer) {
+        let completedSeek = isSeeking
+        isSeeking = false
+        if !wantsPlayback { player.pause() }
+        player.volume = outputVolume
+        transition(to: wantsPlayback ? .playing : .paused)
+        startingID = nil
+        loadContinuation?.resume(returning: true)
+        loadContinuation = nil
+        if completedSeek { onSeekCompleted?() }
+    }
+
     func audioPlayerStateChanged(player: AudioPlayer,
                                  with newState: AudioPlayerState, previous: AudioPlayerState) {
         guard player === self.player else { return }
         switch newState {
         case .playing:
-            guard initialSeek == nil, !player.isSeeking, player.state == .playing else { return }
-            let completedSeek = isSeeking
-            isSeeking = false
-            if !wantsPlayback { player.pause() }
-            player.volume = outputVolume
-            transition(to: wantsPlayback ? .playing : .paused)
-            startingID = nil
-            loadContinuation?.resume(returning: true)
-            loadContinuation = nil
-            if completedSeek { onSeekCompleted?() }
+            guard initialSeek == nil, !player.isSeeking, player.state == .playing else {
+                scheduleSeekCompletionPoll()
+                return
+            }
+            completePlaying(player)
         case .bufferring, .running:
             transition(to: .loading)
         case .paused:
