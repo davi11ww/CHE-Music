@@ -667,10 +667,16 @@ struct AMDetailHeader<Artwork: View, Actions: View>: View {
                 .padding(.top, Theme.Spacing.component)
                 .padding(.bottom, Theme.Spacing.small)
                 .frame(maxWidth: .infinity)
-                .background {
-                    LinearGradient(colors: [base, base.opacity(0)],
-                                   startPoint: .top, endPoint: .bottom)
-                }
+                .background(base)
+            // Long dissolve from the header colour into the page, so
+            // header, actions and content read as one scrolling piece
+            // instead of ending in a colour band.
+            LinearGradient(stops: [.init(color: base, location: 0),
+                                   .init(color: base.opacity(0.45), location: 0.55),
+                                   .init(color: base.opacity(0), location: 1)],
+                           startPoint: .top, endPoint: .bottom)
+                .frame(height: 72)
+                .allowsHitTesting(false)
         }
         .frame(maxWidth: .infinity)
         .foregroundStyle(.white)

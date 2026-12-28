@@ -746,8 +746,29 @@ private struct MusicLibraryNavigationTitle: ViewModifier {
     @Environment(\.appMainTitleHidden) private var headerTitleHidden
 
     func body(content: Content) -> some View {
+        #if os(iOS)
+        // Apple Music style: the bar title cross-fades in as the big
+        // header name scrolls away, instead of the system title popping
+        // in together with a bar background band.
+        content
+            .navigationTitle(enabled ? "" : title)
+            .toolbar {
+                if enabled {
+                    ToolbarItem(placement: .principal) {
+                        Text(title)
+                            .font(.headline)
+                            .lineLimit(1)
+                            .opacity(headerTitleHidden ? 1 : 0)
+                            .offset(y: headerTitleHidden ? 0 : 6)
+                            .animation(.easeInOut(duration: 0.25), value: headerTitleHidden)
+                            .accessibilityHidden(!headerTitleHidden)
+                    }
+                }
+            }
+        #else
         content
             .navigationTitle(enabled && !headerTitleHidden ? "" : title)
+        #endif
     }
 }
 

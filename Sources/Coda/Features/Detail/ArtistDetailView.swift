@@ -218,8 +218,8 @@ struct ArtistDetailView: View {
             // full-width to the top of the screen, name centred over its
             // dissolving bottom edge, actions below — no square card on a
             // plain background with empty space above it.
+            // Name only, Apple Music style — no Chinese alias line.
             AMDetailHeader(artworkURL: artist.picUrl, title: artist.name,
-                           subtitle: artist.alias.isEmpty ? nil : artist.alias.joined(separator: " / "),
                            metadata: catalogText(artist)) {
                 CachedAsyncImage(url: artist.picUrl?.resizedImageURL(1536), animated: false)
                     .accessibilityHidden(true)
@@ -235,7 +235,7 @@ struct ArtistDetailView: View {
         PlaylistDetailHero(
             artworkURL: artist.picUrl,
             title: artist.name,
-            subtitle: artist.alias.isEmpty ? String(localized: "歌手") : artist.alias.joined(separator: " / "),
+            subtitle: String(localized: "歌手"),
             avatarURL: nil,
             metadataText: catalogText(artist),
             showsAvatar: false

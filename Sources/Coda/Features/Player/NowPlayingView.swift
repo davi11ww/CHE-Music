@@ -1942,6 +1942,7 @@ struct NowPlayingTrackMoreMenu: View {
         if showsLyricsAdjustment {
             lyricsTimingControls
             lyricsFontSizeMenu
+            lyricsWidthMenu
         }
         #if os(iOS)
         Divider()
@@ -1992,6 +1993,7 @@ struct NowPlayingTrackMoreMenu: View {
         if showsLyricsAdjustment {
             lyricsTimingControls
             lyricsFontSizeMenu
+            lyricsWidthMenu
         }
 
         Divider()
@@ -2048,6 +2050,26 @@ struct NowPlayingTrackMoreMenu: View {
             }
         } label: {
             Label("歌词大小：\(settings.lyricsFontSize.displayName)", systemImage: "textformat.size")
+        }
+    }
+
+    /// Lyric width slider: 0 touches the screen edge, 48 insets well
+    /// inside. Applies immediately and persists.
+    private var lyricsWidthMenu: some View {
+        Menu {
+            Slider(value: $settings.lyricsHorizontalPadding, in: 0...48, step: 2) {
+                Text("歌词宽度")
+            } minimumValueLabel: {
+                Image(systemName: "arrow.left.and.right")
+            } maximumValueLabel: {
+                Image(systemName: "arrow.right.and.line.vertical.and.arrow.left")
+            }
+            Button("贴边（0）") { settings.lyricsHorizontalPadding = 0 }
+            Button("标准（12）") { settings.lyricsHorizontalPadding = 12 }
+            Button("内缩（32）") { settings.lyricsHorizontalPadding = 32 }
+        } label: {
+            Label("歌词宽度：边距 \(Int(settings.lyricsHorizontalPadding.rounded()))",
+                  systemImage: "arrow.left.and.right")
         }
     }
 

@@ -269,6 +269,7 @@ final class SettingsManager: ObservableObject {
         static let showRomaji = "settings.showLyricsRomaji"  // migrated to `annotation`
         static let annotation = "settings.lyricsAnnotation"
         static let lyricsFontSize = "settings.lyricsFontSize"
+        static let lyricsHorizontalPadding = "settings.lyricsHorizontalPadding"
         static let lyricsStyle = "settings.lyricsStyle"
         static let verbatimLyrics = "settings.verbatimLyrics"
         static let volume = "settings.volume"
@@ -485,6 +486,13 @@ final class SettingsManager: ObservableObject {
         didSet { RunLog.setting("歌词大小", oldValue, lyricsFontSize); UserDefaults.standard.set(lyricsFontSize.rawValue, forKey: Keys.lyricsFontSize) }
     }
 
+    /// Lyric column side margin in points, from the … menu's width
+    /// slider: 0 lets lyrics touch the screen edge, 48 insets them
+    /// well inside. Defaults wide, as the user asked.
+    @Published var lyricsHorizontalPadding: Double {
+        didSet { UserDefaults.standard.set(lyricsHorizontalPadding, forKey: Keys.lyricsHorizontalPadding) }
+    }
+
     /// Standard lyrics column or KTV overlay style, from the … menu.
     @Published var lyricsStyle: LyricsStyle {
         didSet { RunLog.setting("歌词样式", oldValue, lyricsStyle); UserDefaults.standard.set(lyricsStyle.rawValue, forKey: Keys.lyricsStyle) }
@@ -601,6 +609,7 @@ final class SettingsManager: ObservableObject {
         lyricsAnnotation = annotation
         defaults.set(annotation.rawValue, forKey: Keys.annotation)
         lyricsFontSize = defaults.string(forKey: Keys.lyricsFontSize).flatMap(LyricsFontSize.init) ?? .standard
+        lyricsHorizontalPadding = min(48, max(0, defaults.object(forKey: Keys.lyricsHorizontalPadding) as? Double ?? 12))
         lyricsStyle = defaults.string(forKey: Keys.lyricsStyle).flatMap(LyricsStyle.init) ?? .standard
         defaults.set(true, forKey: Keys.verbatimLyrics)
         Keys.legacySourceKeys.forEach(defaults.removeObject(forKey:))

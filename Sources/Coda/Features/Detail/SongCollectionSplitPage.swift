@@ -69,6 +69,10 @@ struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
             }
             #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
+            // Apple Music's soft scroll edge: content dissolves under
+            // the bar instead of meeting a hard horizontal band when
+            // the header name scrolls away.
+            .modifier(SoftTopScrollEdge(enabled: bleedsToTop))
             #endif
             .modifier(BleedToTop(enabled: bleedsToTop))
         } else {
@@ -109,6 +113,28 @@ struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
         }
     }
 }
+
+#if os(iOS)
+/// iOS 26's soft top scroll-edge effect for bleeding header pages
+/// (artist / album): the page scrolls as one piece under the bar and
+/// dissolves into it, Apple Music style, with no abrupt band.
+private struct SoftTopScrollEdge: ViewModifier {
+    let enabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            if #available(iOS 26.0, *) {
+                content.scrollEdgeEffectStyle(.soft, for: .top)
+            } else {
+                content
+            }
+        } else {
+            content
+        }
+    }
+}
+#endif
 
 /// Lets a phone page's header artwork bleed under the status bar and the
 /// floating back button. The header itself adds the bar's height back into

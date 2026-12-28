@@ -48,10 +48,12 @@ struct MelismaLyricsColumn: View {
         // background rows derive from it, so spacing follows the size.
         let base = width <= 500 ? 30.0 : width < 900 ? 36.0 : 44.0
         config.typography.fontSize = base * settings.lyricsFontSize.scale
-        // Wide lyric column, expanded toward the edges like Apple Music:
-        // the panel already insets the column, so only a slim gutter of
-        // our own keeps glyphs off the screen edge.
-        config.layout.horizontalPadding = overlayStyle ? 16 : (width <= 500 ? 12 : 28)
+        // Side margin from the … menu's width slider (0 = touching the
+        // edge, 48 = well inset); wide screens keep a floor so the
+        // column does not stretch across a desktop window.
+        config.layout.horizontalPadding = width <= 500
+            ? settings.lyricsHorizontalPadding
+            : max(settings.lyricsHorizontalPadding, 28)
         if overlayStyle {
             config.layout.focusPosition = 0.04
             config.layout.focusOffset = 0

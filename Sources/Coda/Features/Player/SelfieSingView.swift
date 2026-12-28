@@ -206,6 +206,7 @@ struct SelfieSingView: View {
 /// the … menu's lyric size step.
 struct SingOverlayLyrics: View {
     @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var settings = SettingsManager.shared
     var lyricsHeight: CGFloat = 240
     /// KTV already shows the song over the big picture at the top, so it
     /// hides this second copy; Selfie Sing keeps it.
@@ -236,7 +237,7 @@ struct SingOverlayLyrics: View {
             }
             Spacer()
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, max(20, settings.lyricsHorizontalPadding))
     }
 
     private var lyrics: some View {
@@ -252,7 +253,7 @@ struct SingOverlayLyrics: View {
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.5))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .padding(.horizontal, 20)
+                    .padding(.horizontal, settings.lyricsHorizontalPadding)
                     .padding(.top, 18)
             }
         }

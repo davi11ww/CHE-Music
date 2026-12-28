@@ -331,6 +331,17 @@ private final class NavigationGlassController: UIViewController {
         appearance.configureWithTransparentBackground()
         if reduceTransparency {
             appearance.backgroundColor = pageBackground ?? .systemBackground
+        } else if bleedsToTop {
+            // Bleeding header pages (artist / album) scroll as one piece
+            // under the bar, Apple Music style: a plain material tinted
+            // with the page colour, no face-highlight gradient and no
+            // shadow line — those read as an abrupt horizontal band the
+            // moment the header name scrolls away.
+            appearance.backgroundEffect = UIBlurEffect(style: dark
+                ? .systemUltraThinMaterialDark : .systemUltraThinMaterialLight)
+            appearance.backgroundColor = (pageBackground ?? (dark ? .black : .white))
+                .withAlphaComponent(0.45)
+            appearance.shadowColor = .clear
         } else {
             appearance.backgroundEffect = UIBlurEffect(style: dark
                 ? .systemUltraThinMaterialDark : .systemUltraThinMaterialLight)
