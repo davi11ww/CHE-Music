@@ -461,6 +461,24 @@ final class PlayerService: ObservableObject {
                 self?.handleAudioInterruption(note)
             }
         }
+        // Another app started audio without interrupting us (it activated
+        // with mixWithOthers, e.g. Douyin): no interruption notification
+        // arrives, only this hint. Pause like Apple Music does; never
+        // auto-resume from the hint clearing.
+        NotificationCenter.default.addObserver(
+            forName: AVAudioSession.secondaryAudioShouldBeSilencedHintNotification,
+            object: AVAudioSession.sharedInstance(), queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self,
+                      (note.userInfo?[AVAudioSessionSilenceSecondaryAudioHintTypeKey] as? UInt)
+                        == AVAudioSession.SilenceSecondaryAudioHintType.begin.rawValue,
+                      self.isPlaying,
+                      !SettingsManager.shared.mixWithOtherApps else { return }
+                PlaybackDiagnostics.note("secondary audio hint: pausing")
+                self.pause()
+            }
+        }
         // Pause when the output route disappears (headphones unplugged).
         NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
