@@ -18,6 +18,10 @@ struct AlbumDetailView: View {
     @State private var searchFocused = false
     @State private var isSubscribing = false
     @ObservedObject private var downloads = DownloadManager.shared
+    #if os(iOS)
+    @StateObject private var motionCover = MotionCoverModel()
+    @ObservedObject private var settings = SettingsManager.shared
+    #endif
 
     private let player = PlayerService.shared
     @EnvironmentObject private var account: AccountStore
@@ -55,6 +59,13 @@ struct AlbumDetailView: View {
         .panelRefresh(key: "album:\(albumID):\(account.libraryRevision):\(MusicProviderContext.shared.authenticationKey ?? "guest")") { force in
             if downloads.network.connected || savedCollectionID == nil { await load(force: force) }
         }
+        #if os(iOS)
+        .task(id: "\(albumID)-\(tracks.first?.id ?? 0)-\(settings.motionCoverEnabled)") {
+            // The first song stands for the album; no motion artwork, no
+            // banner, and the still header stays as it was.
+            await motionCover.load(settings.motionCoverEnabled ? tracks.first : nil)
+        }
+        #endif
         .phoneCoverFlow(title: album?.name ?? "", tracks: displayedTracks, isLoading: isLoading && errorMessage == nil, cover: album?.picUrl, source: .album(albumID),
                         context: album.map { .album(id: albumID, name: $0.name) })
         .safeAreaInset(edge: .top) {
@@ -213,6 +224,30 @@ struct AlbumDetailView: View {
 
     @ViewBuilder
     private func albumHeader(_ album: AlbumDetail) -> some View {
+        VStack(spacing: 0) {
+            #if os(iOS)
+            if isCompact, settings.motionCoverEnabled, let cover = motionCover.cover,
+               motionCover.isFor(tracks.first) {
+                AlbumMotionCover(cover: cover)
+                    .id(cover.url)
+                    .transition(.opacity)
+            }
+            #endif
+            playlistHeader(album)
+        }
+        .animation(.easeInOut(duration: 0.45), value: motionCoverURL)
+    }
+
+    private var motionCoverURL: URL? {
+        #if os(iOS)
+        motionCover.cover?.url
+        #else
+        nil
+        #endif
+    }
+
+    @ViewBuilder
+    private func playlistHeader(_ album: AlbumDetail) -> some View {
         PlaylistHeader(
             artworkURL: album.picUrl, title: album.name,
             subtitle: album.artist?.name ?? String(localized: "专辑"),

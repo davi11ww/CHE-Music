@@ -220,7 +220,7 @@ private struct GeneralSettingsPage: View {
             }
             if UIDevice.current.userInterfaceIdiom == .phone {
                 Section {
-                    toggle("动态封面", detail: "用歌名、歌手与专辑名在 Apple Music 网页匹配动态封面，在播放页大封面中全屏显示", isOn: $settings.motionCoverEnabled)
+                    toggle("动态封面", detail: "匹配 Apple Music 动态封面，在播放页全屏与专辑页顶部循环显示；没有的专辑保持静态封面", isOn: $settings.motionCoverEnabled)
                 } header: {
                     Text("实验性功能")
                 } footer: {

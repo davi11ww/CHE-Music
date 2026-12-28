@@ -73,6 +73,11 @@ final class MotionCoverModel: ObservableObject {
         if self.cover == cover { isReady = true }
     }
 
+    /// Whether the loaded cover belongs to this track's album, ready or not.
+    func isFor(_ track: Track?) -> Bool {
+        cover != nil && album != nil && album == track?.album
+    }
+
     private func show(_ cover: MotionCover?) {
         guard self.cover != cover else { return }
         isReady = false
@@ -114,7 +119,32 @@ struct NowPlayingMotionCover: View {
     }
 }
 
-private struct LoopingVideo: UIViewRepresentable {
+/// The tall motion artwork as the album page's header banner, dissolving
+/// into its own colour at the bottom. Pauses with the app; leaving the page
+/// dismantles the player.
+struct AlbumMotionCover: View {
+    let cover: MotionCover
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var ready = false
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            cover.base
+            LoopingVideo(url: cover.url, playing: scenePhase == .active, onReady: { ready = true })
+                .opacity(ready ? 1 : 0)
+                .animation(.easeInOut(duration: 0.45), value: ready)
+            LinearGradient(colors: [.clear, cover.base],
+                           startPoint: UnitPoint(x: 0.5, y: 0.72), endPoint: .bottom)
+        }
+        .aspectRatio(3 / 4, contentMode: .fit)
+        .frame(maxWidth: .infinity, maxHeight: 560)
+        .clipped()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+struct LoopingVideo: UIViewRepresentable {
     let url: URL
     let playing: Bool
     let onReady: () -> Void

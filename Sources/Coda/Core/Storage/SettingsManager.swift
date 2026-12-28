@@ -461,7 +461,8 @@ final class SettingsManager: ObservableObject {
     }
 
     /// Match albums with Apple Music's motion artwork and fill the iPhone
-    /// player's artwork page with it. Experimental, so off until chosen.
+    /// player's artwork page and the album page header with it. On by
+    /// default; albums without motion artwork keep the still cover.
     @Published var motionCoverEnabled: Bool {
         didSet { RunLog.setting("动态封面", oldValue, motionCoverEnabled); UserDefaults.standard.set(motionCoverEnabled, forKey: Keys.motionCover) }
     }
@@ -550,7 +551,7 @@ final class SettingsManager: ObservableObject {
         #if os(iOS)
         keepNowPlayingAwake = defaults.bool(forKey: Keys.keepNowPlayingAwake)
         mixWithOtherApps = defaults.bool(forKey: Keys.mixWithOtherApps)
-        motionCoverEnabled = defaults.bool(forKey: Keys.motionCover)
+        motionCoverEnabled = defaults.object(forKey: Keys.motionCover) as? Bool ?? true
         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
         #endif
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false

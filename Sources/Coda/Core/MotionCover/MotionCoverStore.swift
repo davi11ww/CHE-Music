@@ -178,12 +178,64 @@ struct MotionCoverFetcher: Sendable {
     }()
 
     func find(_ track: Track) async throws -> MotionCoverMatcher.Outcome {
-        try await MotionCoverMatcher(
-            searchPage: { term in
-                try await page("search", query: [URLQueryItem(name: "term", value: term)])
-            },
-            albumPage: { id in try await page("album/\(id)") }
-        ).find(track)
+        do {
+            let outcome = try await MotionCoverMatcher(
+                searchPage: { term in
+                    try await page("search", query: [URLQueryItem(name: "term", value: term)])
+                },
+                albumPage: { id in try await page("album/\(id)") }
+            ).find(track)
+            if case .video = outcome { return outcome }
+            // The web catalog is storefront-bound and its pages change shape;
+            // the m8tec index of the same editorial videos is the fallback.
+            if let fallback = try? await m8tecArtwork(track) { return fallback }
+            return outcome
+        } catch {
+            if let fallback = try? await m8tecArtwork(track) { return fallback }
+            throw error
+        }
+    }
+
+    private struct M8tecResponse: Decodable {
+        let url: String?
+        let url_tall: String?
+        let artist: String?
+        let album: String?
+    }
+
+    /// Apple Music animated artwork via the public m8tec API
+    /// (https://artwork.m8tec.top), searched by artist and album name.
+    /// Returns nil when the album has none or the match is not this release;
+    /// the caller then keeps the still cover.
+    private func m8tecArtwork(_ track: Track) async throws -> MotionCoverMatcher.Outcome? {
+        guard let artist = track.artists.first?.name, !artist.isEmpty, !track.album.name.isEmpty else { return nil }
+        var address = URLComponents(string: "https://artwork.m8tec.top/api/v1/artwork/search")!
+        address.queryItems = [
+            URLQueryItem(name: "artist", value: artist),
+            URLQueryItem(name: "album", value: track.album.name),
+        ]
+        let (data, response) = try await session.data(from: address.url!)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let decoded = try? JSONDecoder().decode(M8tecResponse.self, from: data),
+              let playlist = (decoded.url_tall ?? decoded.url).flatMap(URL.init(string:)),
+              playlist.scheme == "https",
+              Self.sameName(decoded.album ?? "", track.album.name),
+              Self.sameName(decoded.artist ?? "", artist) else { return nil }
+        // The outcome's id becomes the cached file name, so it must be a
+        // stable, filesystem-safe stand-in for the album.
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in "\(artist)|\(track.album.name)".utf8 {
+            hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
+        }
+        return .video(albumID: "m8tec-\(String(hash, radix: 16))", playlist: playlist)
+    }
+
+    /// The API fuzzy-matches editions ("Deluxe", "Remastered"), so accept a
+    /// name that contains or is contained by the wanted one, nothing looser.
+    private static func sameName(_ found: String, _ wanted: String) -> Bool {
+        let lhs = RecordingMatcher.normalized(found)
+        let rhs = RecordingMatcher.normalized(wanted)
+        return !lhs.isEmpty && !rhs.isEmpty && (lhs.contains(rhs) || rhs.contains(lhs))
     }
 
     private func page(_ path: String, query: [URLQueryItem] = []) async throws -> String {
