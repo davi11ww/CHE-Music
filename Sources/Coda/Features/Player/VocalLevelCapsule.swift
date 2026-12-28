@@ -19,6 +19,8 @@ struct VocalLevelCapsule: View {
                 Capsule()
                     .fill(.white)
                     .frame(height: max(52, height * CGFloat(player.vocalLevel)))
+                    .animation(.spring(response: 0.3, dampingFraction: 0.85),
+                               value: player.vocalLevel)
                 Image(systemName: "music.mic")
                     .font(.system(size: 19, weight: .semibold))
                     .foregroundStyle(player.vocalLevel > 0.12 ? .black.opacity(0.65) : .white.opacity(0.85))

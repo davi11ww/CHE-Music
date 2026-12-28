@@ -9,7 +9,7 @@ import SwiftUI
 private enum PortraitPageMotion {
     static func artwork(reduced: Bool) -> Animation? {
         guard !reduced else { return nil }
-        return smooth(duration: 0.30)
+        return .spring(response: 0.48, dampingFraction: 0.86)
     }
 
     static func lyricsSpatial(reduced: Bool) -> Animation? {
@@ -77,6 +77,7 @@ struct NowPlayingView: View {
     @State private var portraitArtworkWasShown = false
     @Environment(\.accessibilityVoiceOverEnabled) private var playerVoiceOverEnabled
     @State private var showSelfieSing = false
+    @State private var showVocalCapsule = false
     #endif
     @State private var showLyricsOnMobile = false
     private enum IPadPanel { case lyrics, queue, comments }
@@ -464,7 +465,7 @@ struct NowPlayingView: View {
             .task(id: portraitControlsActivityGeneration) {
                 guard !showsArtwork, player.isPlaying, usesPortraitLyricsInterface, !portraitControlsCollapsed,
                       !playerVoiceOverEnabled, !portraitControlsInteractionActive else { return }
-                do { try await Task.sleep(for: .seconds(3)) }
+                do { try await Task.sleep(for: .seconds(5)) }
                 catch { return }
                 guard !Task.isCancelled, usesPortraitLyricsInterface else { return }
                 setPortraitControlsVisible(false)
@@ -699,25 +700,38 @@ struct NowPlayingView: View {
         }
     }
 
+    /// Tapping the header thumbnail morphs it into the full-screen
+    /// artwork page and closes the lyrics; tapping the large artwork
+    /// (or swiping down on it) morphs back. The shared-artwork overlay
+    /// carries the cover between the two frames, so the switch is one
+    /// continuous spring instead of a hard cut.
     @ViewBuilder
     private func portraitArtworkLink(size: CGFloat, expanded: Bool) -> some View {
-        if let album = player.currentTrack?.album, album.id != 0 {
-            Button {
-                openTrackDestination(.album(album.id))
-            } label: {
-                Color.clear
-                    .frame(width: size, height: size)
-                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        Button {
+            withAnimation(PortraitPageMotion.artwork(reduced: reducePlayerMotion)) {
+                showsSingleColumnLyrics = expanded
+                if !expanded { iPadPanel = .lyrics; playlistTrack = nil }
             }
-            .buttonStyle(.plain)
-            .noFocusRing()
-            .accessibilityLabel("打开专辑：\(album.name)")
-            .accessibilityIdentifier(expanded ? "portraitLargeArtwork" : "portraitSmallArtwork")
-        } else {
-            Color.clear.frame(width: size, height: size)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+            registerPortraitControlsActivity()
+        } label: {
+            Color.clear
+                .frame(width: size, height: size)
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
+        .buttonStyle(.plain)
+        .noFocusRing()
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { value in
+                    guard expanded, value.translation.height > 60 else { return }
+                    withAnimation(PortraitPageMotion.artwork(reduced: reducePlayerMotion)) {
+                        showsSingleColumnLyrics = true
+                    }
+                    registerPortraitControlsActivity()
+                }
+        )
+        .accessibilityLabel(expanded ? "返回歌词" : "全屏显示专辑封面")
+        .accessibilityIdentifier(expanded ? "portraitLargeArtwork" : "portraitSmallArtwork")
     }
 
     private var portraitMetadataActionsWidth: CGFloat {
@@ -767,11 +781,9 @@ struct NowPlayingView: View {
 
     private func portraitInterfaceAnimation(duration: Double, delay: Double = 0) -> Animation? {
         guard !reducePlayerMotion else { return nil }
-        if #available(iOS 17, *) {
-            return .smooth(duration: duration).delay(delay)
-        }
-        // SwiftUI's smooth spring is unavailable on the deployment target.
-        return .timingCurve(0.4, 0, 0.2, 1, duration: duration).delay(delay)
+        // Springy slide+fade for the playback bar: it settles with a hint
+        // of overshoot instead of a flat timed fade, staggered per layer.
+        return .spring(response: max(duration, 0.42), dampingFraction: 0.86).delay(delay)
     }
 
     private func registerPortraitControlsActivity() {
@@ -1128,8 +1140,47 @@ struct NowPlayingView: View {
 
     private var iPadLyricsAnnotationButtons: some View {
         VStack(spacing: Theme.Spacing.small) {
+            #if os(iOS)
+            // 伴唱 entry floating with the annotation buttons: tap the mic
+            // and the AM vocal capsule springs out above it; same state as
+            // the … menu's 降低人声. KTV already carries its own capsule.
+            if !isKTVLyrics {
+                if showVocalCapsule {
+                    VocalLevelCapsule(height: 150)
+                        .environmentObject(player)
+                        .padding(.vertical, 10)
+                        .padding(.horizontal, 8)
+                        .background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+                        .transition(.scale(scale: 0.6, anchor: .bottom)
+                            .combined(with: .opacity)
+                            .combined(with: .offset(y: 18)))
+                }
+                iPadPanelButton("music.mic", label: "伴唱人声调节",
+                                selected: showVocalCapsule || player.vocalLevel < 0.999) {
+                    withAnimation(reducePlayerMotion ? nil
+                        : .spring(response: 0.42, dampingFraction: 0.78)) {
+                        showVocalCapsule.toggle()
+                    }
+                    registerPortraitControlsActivity()
+                }
+                .accessibilityValue(showVocalCapsule ? "已展开" : "已收起")
+                .accessibilityIdentifier("lyricsVocalButton")
+            }
+            #endif
             lyricsAnnotationButtonContents
         }
+        .animation(reducePlayerMotion ? nil : .spring(response: 0.42, dampingFraction: 0.78),
+                   value: showVocalCapsule)
+        #if os(iOS)
+        .onChange(of: portraitControlsCollapsed) { collapsed in
+            if collapsed, showVocalCapsule {
+                withAnimation(reducePlayerMotion ? nil
+                    : .spring(response: 0.38, dampingFraction: 0.85)) {
+                    showVocalCapsule = false
+                }
+            }
+        }
+        #endif
     }
 
     @ViewBuilder

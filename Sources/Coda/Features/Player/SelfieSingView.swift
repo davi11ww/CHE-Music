@@ -14,6 +14,7 @@ struct SelfieSingView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var camera = SingCameraModel()
     @State private var recordingStartedAt: Date?
+    @State private var recordPulse = false
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -39,6 +40,15 @@ struct SelfieSingView: View {
         .onDisappear { camera.stop() }
         .onChange(of: camera.isRecording) { recording in
             recordingStartedAt = recording ? Date() : nil
+            if recording {
+                withAnimation(.easeInOut(duration: 0.9).repeatForever(autoreverses: true)) {
+                    recordPulse = true
+                }
+            } else {
+                withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+                    recordPulse = false
+                }
+            }
         }
     }
 
@@ -86,10 +96,13 @@ struct SelfieSingView: View {
                         .padding(.vertical, 7)
                         .background(.red.opacity(0.85), in: Capsule())
                 }
+                .transition(.move(edge: .top).combined(with: .opacity)
+                    .combined(with: .scale(scale: 0.8, anchor: .topTrailing)))
             }
         }
         .padding(.horizontal, 20)
         .padding(.top, 64)
+        .animation(.spring(response: 0.45, dampingFraction: 0.82), value: camera.isRecording)
     }
 
     private static func elapsed(from start: Date, to now: Date) -> String {
@@ -130,21 +143,29 @@ struct SelfieSingView: View {
             }
         } label: {
             ZStack {
+                // Breathing halo while recording, like the iOS camera.
+                Circle()
+                    .stroke(.red.opacity(camera.isRecording ? 0.55 : 0), lineWidth: 3)
+                    .frame(width: 92, height: 92)
+                    .scaleEffect(camera.isRecording ? (recordPulse ? 1.16 : 1.02) : 0.92)
+                    .opacity(camera.isRecording ? 1 : 0)
                 Circle()
                     .stroke(.white.opacity(0.45), lineWidth: 5)
                     .frame(width: 78, height: 78)
-                if camera.isRecording {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(.red)
-                        .frame(width: 34, height: 34)
-                } else {
-                    Circle()
-                        .fill(.red)
-                        .frame(width: 64, height: 64)
-                }
+                // One shape morphs circle -> rounded square with a spring,
+                // instead of swapping two unrelated glyphs.
+                RoundedRectangle(cornerRadius: camera.isRecording ? 9 : 32, style: .continuous)
+                    .fill(.red)
+                    .frame(width: camera.isRecording ? 34 : 64,
+                           height: camera.isRecording ? 34 : 64)
+                    .shadow(color: .red.opacity(camera.isRecording ? 0.55 : 0.25),
+                            radius: camera.isRecording ? 14 : 6, y: 2)
             }
+            .frame(width: 96, height: 96)
             .contentShape(Circle())
+            .animation(.spring(response: 0.42, dampingFraction: 0.72), value: camera.isRecording)
         }
+        .buttonStyle(RecordButtonStyle())
         .disabled(camera.permissionDenied)
         .accessibilityLabel(camera.isRecording ? "停止录制" : "开始录制")
     }
@@ -162,7 +183,6 @@ struct SelfieSingView: View {
 /// the … menu's lyric size step.
 struct SingOverlayLyrics: View {
     @EnvironmentObject private var player: PlayerService
-    @ObservedObject private var settings = SettingsManager.shared
     var lyricsHeight: CGFloat = 240
 
     var body: some View {
@@ -190,48 +210,40 @@ struct SingOverlayLyrics: View {
             }
             Spacer()
         }
-        .padding(.horizontal, 24)
+        .padding(.horizontal, 32)
     }
 
     private var lyrics: some View {
-        let lines = (player.lyrics?.synchronizedLines ?? []).filter {
-            !$0.text.trimmingCharacters(in: .whitespaces).isEmpty
-        }
-        return TimelineView(.periodic(from: .now, by: 0.25)) { _ in
-            let time = player.livePlaybackTime
-            let current = lines.lastIndex(where: { $0.time <= time }) ?? -1
-            ScrollViewReader { proxy in
-                ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
-                            Text(line.text)
-                                .font(.system(size: (index == current ? 32 : 27) * settings.lyricsFontSize.scale,
-                                              weight: .bold))
-                                .foregroundStyle(.white.opacity(index == current ? 1 : 0.38))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .id(line.id)
-                                .onTapGesture { player.seek(to: line.time) }
-                        }
-                        if lines.isEmpty {
-                            Text("暂无歌词")
-                                .font(.title3.weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.5))
-                        }
-                    }
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 18)
-                }
-                .onChange(of: current) { index in
-                    guard lines.indices.contains(index) else { return }
-                    withAnimation(.easeInOut(duration: 0.35)) {
-                        proxy.scrollTo(lines[index].id, anchor: .center)
-                    }
-                }
+        // Same MelismaKit rendering as the main lyrics page — word sweep,
+        // row blur/scale/spring transitions — in its transparent overlay
+        // variant, so sing-along lyrics move exactly like the outside ones.
+        Group {
+            if let lyrics = player.lyrics, !lyrics.isEmpty {
+                MelismaLyricsColumn(lyrics: lyrics, overlayStyle: true)
+                    .id(player.currentTrack?.id)
+            } else {
+                Text("暂无歌词")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(.horizontal, 32)
+                    .padding(.top, 18)
             }
         }
         .frame(height: lyricsHeight)
+        .transition(.opacity)
     }
 
+}
+
+/// Press feedback for the record button: quick squash, springy release.
+private struct RecordButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.88 : 1)
+            .animation(.spring(response: 0.32, dampingFraction: 0.62),
+                       value: configuration.isPressed)
+    }
 }
 
 /// Front camera + mic capture for Selfie Sing. The session runs only

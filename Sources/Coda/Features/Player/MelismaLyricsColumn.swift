@@ -16,6 +16,11 @@ import SwiftUI
 /// why this fork's iOS deployment target is 18 (macOS 15 already matches).
 struct MelismaLyricsColumn: View {
     let lyrics: ParsedLyrics
+    /// Overlay variant for Selfie Sing / KTV: same Melisma motion
+    /// (word sweep, row blur/scale transitions) anchored near the top of
+    /// a short transparent band, passed lines hidden, so it reads like
+    /// the main lyrics page instead of hard-cutting line by line.
+    var overlayStyle = false
 
     /// Only clock sampling and tap-to-seek need the player. Observing it
     /// would re-run this body on unrelated updates; the sampling task
@@ -43,6 +48,15 @@ struct MelismaLyricsColumn: View {
         // background rows derive from it, so spacing follows the size.
         let base = width <= 500 ? 30.0 : width < 900 ? 36.0 : 44.0
         config.typography.fontSize = base * settings.lyricsFontSize.scale
+        // Narrower lyric column than MelismaKit's responsive default:
+        // generous side margins like Apple Music, never edge-to-edge.
+        config.layout.horizontalPadding = overlayStyle ? 32 : (width <= 500 ? 34 : 44)
+        if overlayStyle {
+            config.layout.focusPosition = 0.04
+            config.layout.focusOffset = 0
+            config.layout.hidesPassedLines = true
+            config.appearance.contentOpacity = 1
+        }
         config.content.showsTranslation = settings.showLyricsTranslation
         config.content.showsRomanization = settings.lyricsAnnotation == .romaji
         config.content.showsRuby = settings.lyricsAnnotation == .furigana
@@ -134,10 +148,13 @@ struct MelismaLyricsColumn: View {
             scrollAccumulation = 0
         case .changed:
             scrollAccumulation += event.delta
-            if scrollAccumulation > 200, lyricsInterface.isVisible {
+            // Finger swiping up (toward later lyrics) tucks the controls
+            // away; a short downward swipe pops them straight back out —
+            // no long drag needed to reach the playback bar again.
+            if scrollAccumulation > 150, lyricsInterface.isVisible {
                 lyricsInterface.onVisibilityChange(false)
                 scrollAccumulation = 0
-            } else if scrollAccumulation < -200, !lyricsInterface.isVisible {
+            } else if scrollAccumulation < -36, !lyricsInterface.isVisible {
                 lyricsInterface.onVisibilityChange(true)
                 scrollAccumulation = 0
             }
