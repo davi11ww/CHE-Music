@@ -1393,10 +1393,18 @@ struct NowPlayingView: View {
             #if os(iOS)
             if isKTVLyrics {
                 // KTV style: transparent lyrics over the full-screen
-                // animated artwork, same overlay as Selfie Sing.
-                VStack(spacing: 0) {
-                    Spacer()
-                    SingOverlayLyrics(lyricsHeight: 300)
+                // animated artwork, same overlay as Selfie Sing, with the
+                // vocal capsule at the right like Apple Music Sing.
+                ZStack(alignment: .bottomTrailing) {
+                    VStack(spacing: 0) {
+                        Spacer()
+                        SingOverlayLyrics(lyricsHeight: 300)
+                            .padding(.trailing, 72)
+                    }
+                    VocalLevelCapsule()
+                        .environmentObject(player)
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 10)
                 }
                 .id(player.currentTrack?.id)
             } else {
@@ -1664,9 +1672,21 @@ struct NowPlayingTrackMoreMenu: View {
     #if os(macOS)
     @State private var showsMorePopover = false
     #endif
+    @State private var showSelfieSing = false
+    @State private var showVocalSlider = false
 
     var body: some View {
         menu
+            #if os(iOS)
+            .fullScreenCover(isPresented: $showSelfieSing) {
+                SelfieSingView()
+                    .environmentObject(player)
+            }
+            #endif
+            .sheet(isPresented: $showVocalSlider) {
+                VocalLevelSheet()
+                    .environmentObject(player)
+            }
     }
 
     @ViewBuilder
@@ -1749,11 +1769,34 @@ struct NowPlayingTrackMoreMenu: View {
             playbackControls
             Divider()
         }
+        // Sing entries above 翻译, top to bottom: KTV 样式, 自拍自唱,
+        // 降低人声, then 翻译 and the rest.
+        #if os(iOS)
+        Button {
+            settings.lyricsStyle = settings.lyricsStyle == .ktv ? .standard : .ktv
+        } label: {
+            Label(settings.lyricsStyle == .ktv ? "KTV 样式（开）" : "KTV 样式",
+                  systemImage: settings.lyricsStyle == .ktv ? "checkmark" : "tv")
+        }
+        Button { showSelfieSing = true } label: {
+            Label("自拍自唱", systemImage: "camera")
+        }
+        .disabled(player.currentTrack == nil)
+        #endif
+        Button { showVocalSlider = true } label: {
+            Label(player.vocalLevel < 0.999
+                  ? "降低人声（\(Int((player.vocalLevel * 100).rounded()))%）" : "降低人声",
+                  systemImage: "music.mic")
+        }
+        Button { settings.showLyricsTranslation.toggle() } label: {
+            Label(settings.showLyricsTranslation ? "翻译（开）" : "翻译",
+                  systemImage: settings.showLyricsTranslation ? "checkmark" : "translate")
+        }
+        Divider()
         LyricsSourceMenu()
         if showsLyricsAdjustment {
             lyricsTimingControls
             lyricsFontSizeMenu
-            lyricsStyleMenu
         }
         #if os(iOS)
         Divider()
@@ -1804,7 +1847,6 @@ struct NowPlayingTrackMoreMenu: View {
         if showsLyricsAdjustment {
             lyricsTimingControls
             lyricsFontSizeMenu
-            lyricsStyleMenu
         }
 
         Divider()
@@ -1861,28 +1903,6 @@ struct NowPlayingTrackMoreMenu: View {
             }
         } label: {
             Label("歌词大小：\(settings.lyricsFontSize.displayName)", systemImage: "textformat.size")
-        }
-    }
-
-    /// Standard lyrics or the KTV overlay style; persists.
-    private var lyricsStyleMenu: some View {
-        Menu {
-            ForEach(LyricsStyle.allCases) { style in
-                Button {
-                    settings.lyricsStyle = style
-                    #if os(macOS)
-                    showsMorePopover = false
-                    #endif
-                } label: {
-                    if settings.lyricsStyle == style {
-                        Label(style.displayName, systemImage: "checkmark")
-                    } else {
-                        Text(style.displayName)
-                    }
-                }
-            }
-        } label: {
-            Label("歌词样式：\(settings.lyricsStyle.displayName)", systemImage: "tv")
         }
     }
 

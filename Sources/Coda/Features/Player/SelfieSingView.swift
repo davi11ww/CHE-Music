@@ -149,37 +149,9 @@ struct SelfieSingView: View {
         .accessibilityLabel(camera.isRecording ? "停止录制" : "开始录制")
     }
 
-    /// The vertical vocal capsule from the Apple Music layout: drag to
-    /// set how much of the original singer stays in the mix.
     private var vocalCapsule: some View {
-        let height: CGFloat = 116
-        return VStack(spacing: 6) {
-            Text("\(Int((player.vocalLevel * 100).rounded()))%")
-                .font(.caption.weight(.semibold).monospacedDigit())
-                .foregroundStyle(.white.opacity(0.85))
-            ZStack(alignment: .bottom) {
-                Capsule()
-                    .fill(.white.opacity(0.28))
-                Capsule()
-                    .fill(.white)
-                    .frame(height: max(52, height * CGFloat(player.vocalLevel)))
-                Image(systemName: "music.mic")
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundStyle(player.vocalLevel > 0.12 ? .black.opacity(0.65) : .white.opacity(0.85))
-                    .padding(.bottom, 13)
-            }
-            .frame(width: 54, height: height)
-            .contentShape(Capsule())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        let level = 1 - value.location.y / height
-                        player.vocalLevel = Float(min(1, max(0, level)))
-                    }
-            )
-            .accessibilityLabel("原唱人声大小")
-            .accessibilityValue("\(Int((player.vocalLevel * 100).rounded()))%")
-        }
+        VocalLevelCapsule()
+            .environmentObject(player)
     }
 }
 
