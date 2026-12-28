@@ -244,6 +244,15 @@ final class PlayerService: ObservableObject {
         }
     }
 
+    /// Sing mode: centre-vocal level, 1 is the original mix. Applied in
+    /// the render path (`VocalLevel`); persisted like volume.
+    @Published var vocalLevel: Float = 1 {
+        didSet {
+            VocalLevel.set(vocalLevel)
+            UserDefaults.standard.set(vocalLevel, forKey: "player.vocalLevel")
+        }
+    }
+
     @Published private(set) var isFMMode = false
     /// The QQ listening mode FM is playing; nil is the regular FM feed.
     @Published private(set) var qqFMSceneID: String?
@@ -413,6 +422,8 @@ final class PlayerService: ObservableObject {
         volume = UserDefaults.standard.object(forKey: "player.volume") as? Float ?? 0.8
         #endif
         engine.volume = volume
+        vocalLevel = UserDefaults.standard.object(forKey: "player.vocalLevel") as? Float ?? 1
+        VocalLevel.set(vocalLevel)  // didSet does not fire during init
         repeatMode = UserDefaults.standard.string(forKey: "player.repeat")
             .flatMap(RepeatMode.init) ?? .off
 

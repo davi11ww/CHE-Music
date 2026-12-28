@@ -36,8 +36,13 @@ struct MelismaLyricsColumn: View {
     @State private var scrollAccumulation: Double = 0
     #endif
 
-    private var configuration: LyricsConfiguration {
+    private func configuration(width: CGFloat) -> LyricsConfiguration {
         var config = LyricsConfiguration()
+        // The … menu's size step scales MelismaKit's responsive default
+        // (30pt up to 500pt wide, 36 below 900, 44 above); secondary and
+        // background rows derive from it, so spacing follows the size.
+        let base = width <= 500 ? 30.0 : width < 900 ? 36.0 : 44.0
+        config.typography.fontSize = base * settings.lyricsFontSize.scale
         config.content.showsTranslation = settings.showLyricsTranslation
         config.content.showsRomanization = settings.lyricsAnnotation == .romaji
         config.content.showsRuby = settings.lyricsAnnotation == .furigana
@@ -50,7 +55,8 @@ struct MelismaLyricsColumn: View {
     }
 
     var body: some View {
-        LyricsPlayer(controller: controller, configuration: configuration)
+        GeometryReader { geometry in
+            LyricsPlayer(controller: controller, configuration: configuration(width: geometry.size.width))
             .onLineTap { event in
                 // event.seekTime is on the lyric timeline; convert back to
                 // media time before handing it to the player.
@@ -84,6 +90,7 @@ struct MelismaLyricsColumn: View {
                 installIfNeeded()
                 await sampleClock()
             }
+        }
     }
 
     // MARK: - Clock

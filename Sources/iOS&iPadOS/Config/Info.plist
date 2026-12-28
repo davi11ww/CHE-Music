@@ -4,9 +4,16 @@
 <dict>
     <key>CADisableMinimumFrameDurationOnPhone</key>
     <true/>
-    <!-- The share sheet's 存储图像 for the listening report card. -->
+    <!-- The share sheet's 存储图像 for the listening report card, and
+         saving 自拍自唱 recordings. -->
     <key>NSPhotoLibraryAddUsageDescription</key>
-    <string>用于将听歌报告图片存储到照片。</string>
+    <string>用于将听歌报告图片和自拍自唱视频存储到照片。</string>
+    <!-- 自拍自唱 (Selfie Sing): front-camera preview and recording on
+         the sing page only; nothing leaves the device. -->
+    <key>NSCameraUsageDescription</key>
+    <string>用于自拍自唱时显示前置摄像头画面并录制你的演唱视频。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>用于自拍自唱录制视频时收录你的歌声。</string>
     <!-- An empty UILaunchScreen opts the app into native full-screen rendering
          on every device. It MUST be declared explicitly here: the
          INFOPLIST_KEY_UILaunchScreen_Generation build setting produced a

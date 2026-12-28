@@ -113,6 +113,35 @@ enum LyricsAnnotation: String, CaseIterable, Identifiable {
     }
 }
 
+/// Now-playing lyric size, as a scale on MelismaKit's responsive
+/// default (30pt on the phone). Chosen from the player page's … menu.
+enum LyricsFontSize: String, CaseIterable, Identifiable {
+    case small
+    case standard
+    case large
+    case extraLarge
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .small: return String(localized: "小")
+        case .standard: return String(localized: "标准")
+        case .large: return String(localized: "大")
+        case .extraLarge: return String(localized: "特大")
+        }
+    }
+
+    var scale: Double {
+        switch self {
+        case .small: return 0.85
+        case .standard: return 1
+        case .large: return 1.15
+        case .extraLarge: return 1.3
+        }
+    }
+}
+
 /// Where playback looks for a stream once nothing local plays.
 enum PlaybackSourceMode: String, CaseIterable, Identifiable, Sendable {
     /// The platforms' own interfaces and the custom sources, asked at once.
@@ -222,6 +251,7 @@ final class SettingsManager: ObservableObject {
         static let showTranslation = "settings.showLyricsTranslation"
         static let showRomaji = "settings.showLyricsRomaji"  // migrated to `annotation`
         static let annotation = "settings.lyricsAnnotation"
+        static let lyricsFontSize = "settings.lyricsFontSize"
         static let verbatimLyrics = "settings.verbatimLyrics"
         static let volume = "settings.volume"
         static let fmMode = "settings.fmMode"
@@ -432,6 +462,11 @@ final class SettingsManager: ObservableObject {
         didSet { RunLog.setting("日语歌词注音", oldValue, lyricsAnnotation); UserDefaults.standard.set(lyricsAnnotation.rawValue, forKey: Keys.annotation) }
     }
 
+    /// Now-playing lyric size step, from the player page's … menu.
+    @Published var lyricsFontSize: LyricsFontSize {
+        didSet { RunLog.setting("歌词大小", oldValue, lyricsFontSize); UserDefaults.standard.set(lyricsFontSize.rawValue, forKey: Keys.lyricsFontSize) }
+    }
+
     /// Karaoke-style word-by-word highlighting when the song has verbatim
     /// (yrc) lyrics; falls back to line highlighting when it doesn't.
     @Published private(set) var verbatimLyrics = true
@@ -542,6 +577,7 @@ final class SettingsManager: ObservableObject {
         let annotation = storedAnnotation == .furigana ? LyricsAnnotation.off : storedAnnotation
         lyricsAnnotation = annotation
         defaults.set(annotation.rawValue, forKey: Keys.annotation)
+        lyricsFontSize = defaults.string(forKey: Keys.lyricsFontSize).flatMap(LyricsFontSize.init) ?? .standard
         defaults.set(true, forKey: Keys.verbatimLyrics)
         Keys.legacySourceKeys.forEach(defaults.removeObject(forKey:))
         autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true

@@ -76,6 +76,7 @@ struct NowPlayingView: View {
     /// after the render, so a switch away from the artwork still reads true.
     @State private var portraitArtworkWasShown = false
     @Environment(\.accessibilityVoiceOverEnabled) private var playerVoiceOverEnabled
+    @State private var showSelfieSing = false
     #endif
     @State private var showLyricsOnMobile = false
     private enum IPadPanel { case lyrics, queue, comments }
@@ -799,6 +800,15 @@ struct NowPlayingView: View {
                 .layoutPriority(-1)
             Spacer(minLength: 12)
             HStack(spacing: Theme.Spacing.small) {
+                iPadPanelButton("music.mic", label: "伴唱与自拍自唱", selected: player.vocalLevel < 0.999) {
+                    showSelfieSing = true
+                }
+                .disabled(player.currentTrack == nil)
+                .accessibilityIdentifier("selfieSingButton")
+                .fullScreenCover(isPresented: $showSelfieSing) {
+                    SelfieSingView()
+                        .environmentObject(player)
+                }
                 iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
                     if let track = player.currentTrack, iPadComments?.trackID != track.id {
                         iPadComments = SongCommentsStore(track: track)
@@ -1615,9 +1625,9 @@ struct NowPlayingTrackMoreMenu: View {
     var onOpenDestination: ((Destination) -> Void)? = nil
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var mode = AggregateMode.shared
+    @ObservedObject private var settings = SettingsManager.shared
 
     #if os(macOS)
-    @EnvironmentObject private var settings: SettingsManager
     @State private var showsMorePopover = false
     #endif
 
@@ -1708,6 +1718,7 @@ struct NowPlayingTrackMoreMenu: View {
         LyricsSourceMenu()
         if showsLyricsAdjustment {
             lyricsTimingControls
+            lyricsFontSizeMenu
         }
         #if os(iOS)
         Divider()
@@ -1757,6 +1768,7 @@ struct NowPlayingTrackMoreMenu: View {
         LyricsSourceMenu()
         if showsLyricsAdjustment {
             lyricsTimingControls
+            lyricsFontSizeMenu
         }
 
         Divider()
@@ -1792,6 +1804,28 @@ struct NowPlayingTrackMoreMenu: View {
         }
         .disabled(player.isFMMode)
         #endif
+    }
+
+    /// Lyric size steps; takes effect immediately and persists.
+    private var lyricsFontSizeMenu: some View {
+        Menu {
+            ForEach(LyricsFontSize.allCases) { size in
+                Button {
+                    settings.lyricsFontSize = size
+                    #if os(macOS)
+                    showsMorePopover = false
+                    #endif
+                } label: {
+                    if settings.lyricsFontSize == size {
+                        Label(size.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(size.displayName)
+                    }
+                }
+            }
+        } label: {
+            Label("歌词大小：\(settings.lyricsFontSize.displayName)", systemImage: "textformat.size")
+        }
     }
 
     @ViewBuilder

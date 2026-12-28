@@ -17,6 +17,9 @@ final class AudioPlayerRenderProcessor: NSObject {
     private let playerContext: AudioPlayerContext
     private let rendererContext: AudioRendererContext
     private let outputAudioFormat: AudioStreamBasicDescription
+    /// Sing-mode vocal level, applied to the decoded PCM on its way into
+    /// the engine; a no-op at level 1.
+    private let vocalLevel = VocalLevelProcessor()
 
     init(playerContext: AudioPlayerContext,
          rendererContext: AudioRendererContext,
@@ -170,6 +173,15 @@ final class AudioPlayerRenderProcessor: NSObject {
                     state.contains(.running) && state != .paused
                 })
             }
+        }
+
+        // Sing mode: scale the centre vocal in the copied stereo PCM.
+        // Mono has no centre to pull and is left alone.
+        if totalFramesCopied > 0, !isMuted, outputAudioFormat.mChannelsPerFrame == 2,
+           let data = bufferList.mBuffers.mData {
+            vocalLevel.process(data.assumingMemoryBound(to: Float.self),
+                               frames: Int(totalFramesCopied),
+                               sampleRate: outputAudioFormat.mSampleRate)
         }
 
         if totalFramesCopied < inNumberFrames {
