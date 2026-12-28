@@ -919,46 +919,13 @@ struct NowPlayingView: View {
                                 showsTransport: !isKTVLyrics) {
             portraitUtilityBar(allowsArtwork: allowsArtwork)
         }
-        .background {
-            // Frosted backdrop for the popped-up controls: lyrics sliding
-            // behind the block are blurred away so the buttons stay
-            // readable instead of colliding with the text. It fades in
-            // at the top edge and follows the controls' show/hide spring.
-            if isKTVLyrics {
-                // KTV: no backdrop at all. The page background is
-                // already one full-screen blurred picture; any
-                // material slab over the controls (even untinted
-                // ultraThinMaterial) read as a visible grey band
-                // with a hard top edge against it. The controls
-                // float directly on the blurred backdrop and keep
-                // contrast from its darkening veil.
-                EmptyView()
-            } else if usesPortraitLyricsInterface {
-                ZStack {
-                    Rectangle()
-                        .fill(.ultraThinMaterial)
-                    LinearGradient(colors: [.black.opacity(0.10), .black.opacity(0.42)],
-                                   startPoint: .top, endPoint: .bottom)
-                }
-                .mask {
-                    LinearGradient(stops: [.init(color: .clear, location: 0),
-                                           .init(color: .black, location: 0.16),
-                                           .init(color: .black, location: 1)],
-                                   startPoint: .top, endPoint: .bottom)
-                }
-                // Run the frost past the bottom safe area to the screen
-                // edge; stopping at the controls' own bottom left a
-                // lighter band under the toolbar (home-indicator strip).
-                // The taller scale keeps the faded top edge above the
-                // progress bar after the downward shift.
-                .scaleEffect(x: 1.7, y: 1.38, anchor: .bottom)
-                .offset(y: 52)
-                .opacity(portraitControlsCollapsed ? 0 : 1)
-                .offset(y: portraitControlsCollapsed && !reducePlayerMotion ? 70 : 0)
-                .animation(portraitInterfaceAnimation(duration: 0.34), value: portraitControlsCollapsed)
-                .allowsHitTesting(false)
-            }
-        }
+        // No backdrop slab behind the controls on any portrait page
+        // (KTV, plain lyrics, full-screen artwork): the page
+        // background is already one full-screen blurred picture, and
+        // every material/gradient slab tried here — tinted or plain
+        // ultraThinMaterial — read as a grey band with a hard top
+        // edge against it. Controls float directly on the backdrop
+        // and keep contrast from its darkening veil.
         .background {
             Color.clear.contentShape(Rectangle()).onTapGesture {}
         }

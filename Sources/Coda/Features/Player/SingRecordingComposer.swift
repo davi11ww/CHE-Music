@@ -17,26 +17,35 @@ struct SingRecordingOverlayContext {
 
 /// Burns the sing-along overlay (song info + line-by-line highlighted
 /// lyrics over a bottom gradient) into a recorded selfie video.
-/// Returns nil on any failure; the caller keeps the original recording.
 enum SingRecordingComposer {
+    enum Outcome {
+        case composed(URL)
+        /// Export was cancelled (e.g. background time ran out); the
+        /// caller keeps the job pending and retries in the foreground
+        /// instead of saving the lyric-less original as the result.
+        case cancelled
+        case failed
+    }
+
     static func compose(videoAt source: URL,
-                        overlay: SingRecordingOverlayContext) async -> URL? {
+                        overlay: SingRecordingOverlayContext,
+                        progress: @escaping @MainActor (Double) -> Void = { _ in }) async -> Outcome {
         let asset = AVURLAsset(url: source)
         do {
             let duration = try await asset.load(.duration)
             guard duration.seconds > 0.5,
                   let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
-                return nil
+                return .failed
             }
             let naturalSize = try await videoTrack.load(.naturalSize)
             let transform = try await videoTrack.load(.preferredTransform)
             let renderSize = naturalSize.applying(transform)
             let size = CGSize(width: abs(renderSize.width), height: abs(renderSize.height))
-            guard size.width > 0, size.height > 0 else { return nil }
+            guard size.width > 0, size.height > 0 else { return .failed }
 
             let composition = AVMutableComposition()
             guard let compositionVideo = composition.addMutableTrack(
-                withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else { return nil }
+                withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else { return .failed }
             try compositionVideo.insertTimeRange(
                 CMTimeRange(start: .zero, duration: duration), of: videoTrack, at: .zero)
             compositionVideo.preferredTransform = transform
@@ -57,42 +66,79 @@ enum SingRecordingComposer {
             layerInstruction.setTransform(transform, at: .zero)
             instruction.layerInstructions = [layerInstruction]
             videoComposition.instructions = [instruction]
+            // The video layer MUST be a sublayer of the overlay
+            // parent: AVVideoCompositionCoreAnimationTool renders
+            // the parent tree and substitutes the video frames into
+            // that layer. Passing a detached layer (the old code)
+            // exported the overlay over black — lyrics and song
+            // info on a black screen, no camera picture.
+            let videoLayer = CALayer()
+            videoLayer.frame = CGRect(origin: .zero, size: size)
+            let parentLayer = overlayLayer(size: size, overlay: overlay,
+                                           cover: cover, duration: duration.seconds)
+            parentLayer.insertSublayer(videoLayer, at: 0)
             videoComposition.animationTool = AVVideoCompositionCoreAnimationTool(
-                postProcessingAsVideoLayer: videoLayer(size: size),
-                in: overlayLayer(size: size, overlay: overlay, cover: cover,
-                                 duration: duration.seconds))
+                postProcessingAsVideoLayer: videoLayer,
+                in: parentLayer)
 
             let output = FileManager.default.temporaryDirectory
                 .appendingPathComponent("coda-sing-lyrics-\(Int(Date().timeIntervalSince1970)).mp4")
+            // 1080p preset instead of HighestQuality: the source is
+            // the .high capture preset, and the faster export is far
+            // more likely to finish inside a background-task window.
             guard let export = AVAssetExportSession(
-                asset: composition, presetName: AVAssetExportPresetHighestQuality) else { return nil }
+                asset: composition, presetName: AVAssetExportPreset1920x1080) else { return .failed }
             export.outputURL = output
             export.outputFileType = .mp4
             export.videoComposition = videoComposition
             export.shouldOptimizeForNetworkUse = true
-            await export.export()
+            let progressTask = Task {
+                while !Task.isCancelled {
+                    let value = Double(export.progress)
+                    await progress(value)
+                    if export.status != .exporting && export.status != .waiting { break }
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+            }
+            await withTaskCancellationHandler {
+                await export.export()
+            } onCancel: {
+                export.cancelExport()
+            }
+            progressTask.cancel()
+            if export.status == .cancelled {
+                try? FileManager.default.removeItem(at: output)
+                return .cancelled
+            }
             guard export.status == .completed,
                   FileManager.default.fileExists(atPath: output.path) else {
                 try? FileManager.default.removeItem(at: output)
-                return nil
+                return .failed
             }
-            return output
+            // Verify the export really carries a video track of the
+            // right length before anyone saves it as the finished
+            // product; a hollow file must fail loudly, not land in
+            // Photos as a black clip.
+            let exported = AVURLAsset(url: output)
+            let exportedDuration = (try? await exported.load(.duration))?.seconds ?? 0
+            let exportedVideo = (try? await exported.loadTracks(withMediaType: .video))?.first
+            guard exportedVideo != nil,
+                  exportedDuration > duration.seconds - 1.5 else {
+                try? FileManager.default.removeItem(at: output)
+                return .failed
+            }
+            await progress(1)
+            return .composed(output)
         } catch {
-            return nil
+            return .failed
         }
     }
 
     private static func coverImage(from url: URL?) async -> CGImage? {
         guard let url,
               let (data, _) = try? await URLSession.shared.data(from: url),
-              let image = UIImage(data: data) else { return nil }
+              let image = UIImage(data: data) else { return .failed }
         return image.cgImage
-    }
-
-    private static func videoLayer(size: CGSize) -> CALayer {
-        let layer = CALayer()
-        layer.frame = CGRect(origin: .zero, size: size)
-        return layer
     }
 
     /// Top-left coordinates (geometry flipped), matching the on-screen
@@ -182,6 +228,7 @@ enum SingRecordingComposer {
                               1]
         animation.beginTime = AVCoreAnimationBeginTimeAtZero + start
         animation.duration = span
+        animation.calculationMode = .linear
         animation.fillMode = .both
         animation.isRemovedOnCompletion = false
         return animation
