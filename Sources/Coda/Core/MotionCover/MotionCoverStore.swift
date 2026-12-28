@@ -7,11 +7,24 @@ final class MotionCoverStore {
     static let shared = MotionCoverStore()
 
     struct Entry: Codable, Equatable {
-        /// File name of the video; nil when the album has no motion artwork
-        /// or was not found (`matched`).
+        /// File name of the tall (3:4) video; nil when the album has no
+        /// motion artwork or was not found (`matched`). Entries saved
+        /// before the square cut was kept hold whichever cut existed.
         var file: String?
+        /// File name of the square (1:1) video the lock screen asks for.
+        var squareFile: String?
+        /// Both cuts have been looked for; older entries lack this and
+        /// are looked up once more so the square cut can be filled in.
+        var variantsChecked: Bool?
         var matched: Bool
         var checkedAt: Date
+    }
+
+    /// The cuts of one album's motion artwork on disk.
+    struct Videos: Equatable {
+        var tall: URL?
+        var square: URL?
+        var isEmpty: Bool { tall == nil && square == nil }
     }
 
     enum Failure: Error { case badResponse, unusablePlaylist, tooLarge }
@@ -28,7 +41,7 @@ final class MotionCoverStore {
     private var entries: [String: Entry]
     /// Network failures are only held for a while, and never saved.
     private var failures: [String: Date] = [:]
-    private var inflight: [String: Task<URL?, Error>] = [:]
+    private var inflight: [String: Task<Videos, Error>] = [:]
     private var generation = 0
 
     init(directory: URL = CodaPaths.motionCovers, fetcher: MotionCoverFetcher = .init(), now: @escaping () -> Date = Date.init) {
@@ -54,21 +67,41 @@ final class MotionCoverStore {
 
     /// The saved video, without waiting.
     func cached(for track: Track) -> URL? {
-        guard let key = Self.albumKey(track), let file = entries[key]?.file else { return nil }
-        let url = directory.appendingPathComponent(file)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        cachedVideos(for: track).tall ?? cachedVideos(for: track).square
+    }
+
+    /// Both saved cuts, without waiting; a cut whose file is gone reads nil.
+    func cachedVideos(for track: Track) -> Videos {
+        guard let key = Self.albumKey(track), let entry = entries[key] else { return Videos() }
+        func existing(_ file: String?) -> URL? {
+            guard let file else { return nil }
+            let url = directory.appendingPathComponent(file)
+            return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        }
+        return Videos(tall: existing(entry.file), square: existing(entry.squareFile))
     }
 
     /// The video for the song's album, matched and downloaded when needed.
     func video(for track: Track) async -> URL? {
-        guard let album = Self.albumKey(track) else { return nil }
-        if let url = cached(for: track) {
-            try? FileManager.default.setAttributes([.modificationDate: now()], ofItemAtPath: url.path)
-            return url
+        let videos = await videos(for: track)
+        return videos.tall ?? videos.square
+    }
+
+    /// Both cuts for the song's album, matched and downloaded when needed.
+    /// The in-app headers play the tall cut; the lock screen's animated
+    /// artwork asks for the square one, so they are fetched together.
+    func videos(for track: Track) async -> Videos {
+        guard let album = Self.albumKey(track) else { return Videos() }
+        let saved = cachedVideos(for: track)
+        if !saved.isEmpty, entries[album]?.variantsChecked == true {
+            for url in [saved.tall, saved.square].compactMap({ $0 }) {
+                try? FileManager.default.setAttributes([.modificationDate: now()], ofItemAtPath: url.path)
+            }
+            return saved
         }
         let song = Self.songKey(track, album: album)
-        if isCurrent(entries[album]) || isCurrent(entries[song]) { return nil }
-        if let failed = failures[song], now().timeIntervalSince(failed) < Self.failureLifetime { return nil }
+        if isCurrent(entries[album]) || isCurrent(entries[song]) { return saved }
+        if let failed = failures[song], now().timeIntervalSince(failed) < Self.failureLifetime { return saved }
 
         // Not tied to the caller: skipping on quickly must not throw away a
         // lookup that the next song of the album would start again.
@@ -80,42 +113,62 @@ final class MotionCoverStore {
         } catch {
             failures[song] = now()
             RunLog.warning(.playback, "动态封面查找失败：\(RunLog.describe(error))")
-            return nil
+            return saved
         }
     }
 
-    private func load(_ track: Track, album: String, song: String) async throws -> URL? {
+    private func load(_ track: Track, album: String, song: String) async throws -> Videos {
         let started = generation
         switch try await fetcher.find(track) {
-        case .video(let albumID, let playlist):
-            let name = "\(albumID).mp4"
-            let url = directory.appendingPathComponent(name)
-            if !FileManager.default.fileExists(atPath: url.path) {
-                try await fetcher.download(playlist, to: url)
+        case .video(let albumID, let tall, let square):
+            // The tall cut keeps the plain file name older entries use.
+            var names: [String] = []
+            var videos = Videos()
+            if let tall {
+                let name = "\(albumID).mp4"
+                videos.tall = try await download(tall, named: name)
+                names.append(name)
+            }
+            if let square {
+                let name = "\(albumID)-square.mp4"
+                videos.square = try await download(square, named: name)
+                names.append(name)
             }
             // Cleared meanwhile: leave nothing behind.
             guard generation == started else {
-                try? FileManager.default.removeItem(at: url)
-                return nil
+                for url in [videos.tall, videos.square].compactMap({ $0 }) {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                return Videos()
             }
-            entries[album] = Entry(file: name, matched: true, checkedAt: now())
-            trim(keeping: name)
+            entries[album] = Entry(file: videos.tall?.lastPathComponent,
+                                   squareFile: videos.square?.lastPathComponent,
+                                   variantsChecked: true, matched: true, checkedAt: now())
+            trim(keeping: Set(names))
             save()
             RunLog.info(.playback, "已匹配动态封面（Apple Music 专辑 \(albumID)）")
-            return url
+            return videos
         case .noVideo:
-            guard generation == started else { return nil }
-            entries[album] = Entry(file: nil, matched: true, checkedAt: now())
+            guard generation == started else { return Videos() }
+            entries[album] = Entry(file: nil, variantsChecked: true, matched: true, checkedAt: now())
         case .unmatched:
-            guard generation == started else { return nil }
+            guard generation == started else { return Videos() }
             entries[song] = Entry(file: nil, matched: false, checkedAt: now())
         }
         save()
-        return nil
+        return Videos()
+    }
+
+    private func download(_ playlist: URL, named name: String) async throws -> URL {
+        let url = directory.appendingPathComponent(name)
+        if !FileManager.default.fileExists(atPath: url.path) {
+            try await fetcher.download(playlist, to: url)
+        }
+        return url
     }
 
     private func isCurrent(_ entry: Entry?) -> Bool {
-        guard let entry, entry.file == nil else { return false }
+        guard let entry, entry.file == nil, entry.squareFile == nil else { return false }
         return now().timeIntervalSince(entry.checkedAt) < (entry.matched ? Self.noVideoLifetime : Self.unmatchedLifetime)
     }
 
@@ -127,13 +180,13 @@ final class MotionCoverStore {
     }
 
     private func save() {
-        entries = entries.filter { $0.value.file != nil || isCurrent($0.value) }
+        entries = entries.filter { $0.value.file != nil || $0.value.squareFile != nil || isCurrent($0.value) }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         try? JSONEncoder().encode(entries).write(to: Self.index(in: directory), options: .atomic)
     }
 
     /// Drops the videos unused for longest once the folder outgrows its limit.
-    private func trim(keeping current: String) {
+    private func trim(keeping current: Set<String>) {
         let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
         let files = ((try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))) ?? [])
             .filter { $0.pathExtension == "mp4" }
@@ -141,9 +194,15 @@ final class MotionCoverStore {
                 (url: url, size: Int64($0.fileSize ?? 0), used: $0.contentModificationDate ?? .distantPast)
             } }
         var total = files.reduce(0) { $0 + $1.size }
-        for file in files.sorted(by: { $0.used < $1.used }) where total > Self.maximumBytes && file.url.lastPathComponent != current {
+        for file in files.sorted(by: { $0.used < $1.used }) where total > Self.maximumBytes && !current.contains(file.url.lastPathComponent) {
             try? FileManager.default.removeItem(at: file.url)
-            entries = entries.filter { $0.value.file != file.url.lastPathComponent }
+            // An entry that loses one cut keeps the other; losing both
+            // drops it so the album is looked up again when next played.
+            for key in entries.keys {
+                if entries[key]?.file == file.url.lastPathComponent { entries[key]?.file = nil }
+                if entries[key]?.squareFile == file.url.lastPathComponent { entries[key]?.squareFile = nil }
+            }
+            entries = entries.filter { $0.value.file != nil || $0.value.squareFile != nil || isCurrent($0.value) }
             total -= file.size
         }
     }
@@ -217,17 +276,22 @@ struct MotionCoverFetcher: Sendable {
         let (data, response) = try await session.data(from: address.url!)
         guard (response as? HTTPURLResponse)?.statusCode == 200,
               let decoded = try? JSONDecoder().decode(M8tecResponse.self, from: data),
-              let playlist = (decoded.url_tall ?? decoded.url).flatMap(URL.init(string:)),
-              playlist.scheme == "https",
               Self.sameName(decoded.album ?? "", track.album.name),
               Self.sameName(decoded.artist ?? "", artist) else { return nil }
+        func playlist(_ value: String?) -> URL? {
+            guard let url = value.flatMap(URL.init(string:)), url.scheme == "https" else { return nil }
+            return url
+        }
+        let tall = playlist(decoded.url_tall)
+        let square = playlist(decoded.url)
+        guard tall != nil || square != nil else { return nil }
         // The outcome's id becomes the cached file name, so it must be a
         // stable, filesystem-safe stand-in for the album.
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
         for byte in "\(artist)|\(track.album.name)".utf8 {
             hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
         }
-        return .video(albumID: "m8tec-\(String(hash, radix: 16))", playlist: playlist)
+        return .video(albumID: "m8tec-\(String(hash, radix: 16))", tall: tall, square: square)
     }
 
     /// The API fuzzy-matches editions ("Deluxe", "Remastered"), so accept a

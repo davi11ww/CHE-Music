@@ -622,12 +622,20 @@ struct AMDetailHeader<Artwork: View, Actions: View>: View {
     var phoneLayout = PhonePageLayout()
     @State private var availableWidth: CGFloat = 390
     @State private var derivedBase: Color?
+    /// How far the page is pulled past its top, in points. The scroll
+    /// view's own rubber-banding supplies the damping; the artwork zoom
+    /// below just follows it, Apple Music style.
+    @State private var overscroll: CGFloat = 0
 
     /// Status bar + navigation bar the artwork now runs under.
     private static var topBleed: CGFloat { 104 }
 
     private var base: Color { baseColor ?? derivedBase ?? .black }
     private var artworkHeight: CGFloat { min(availableWidth * 1.22, 540) + Self.topBleed }
+    /// Zoom that keeps the artwork's top pinned to the screen top while
+    /// its bottom edge rides down with the pulled content: scaling about
+    /// the bottom edge by this factor lifts the top by exactly the pull.
+    private var artworkZoom: CGFloat { (artworkHeight + overscroll) / artworkHeight }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -635,6 +643,7 @@ struct AMDetailHeader<Artwork: View, Actions: View>: View {
                 artwork()
                     .frame(width: availableWidth, height: artworkHeight)
                     .clipped()
+                    .scaleEffect(artworkZoom, anchor: .bottom)
                 // Dissolve into the base colour where the title sits.
                 LinearGradient(stops: [.init(color: .clear, location: 0.50),
                                        .init(color: base.opacity(0.78), location: 0.80),
@@ -642,10 +651,13 @@ struct AMDetailHeader<Artwork: View, Actions: View>: View {
                                startPoint: .top, endPoint: .bottom)
                     .allowsHitTesting(false)
                 // Status bar and back button stay visible on bright art.
+                // Pinned to the screen top while the page is pulled down,
+                // so the shading does not drift away from the status bar.
                 LinearGradient(colors: [.black.opacity(0.30), .clear],
                                startPoint: .top, endPoint: .bottom)
                     .frame(height: 130)
                     .frame(maxHeight: .infinity, alignment: .top)
+                    .offset(y: -overscroll)
                     .allowsHitTesting(false)
                 titleBlock
             }
@@ -669,6 +681,16 @@ struct AMDetailHeader<Artwork: View, Actions: View>: View {
                     .onAppear { availableWidth = geometry.size.width }
                     .onChange(of: geometry.size.width) { availableWidth = $0 }
             }
+        }
+        // The header bleeds to the screen top, so its resting global
+        // minY is 0 and any positive minY is pull-down overscroll.
+        // Scaling the artwork (a render transform) does not feed back
+        // into this layout frame, so the measurement stays stable.
+        .onGeometryChange(for: CGFloat.self) { geometry in
+            geometry.frame(in: .global).minY
+        } action: { minY in
+            let pull = max(0, minY)
+            if abs(pull - overscroll) > 0.5 { overscroll = pull }
         }
         .task(id: artworkURL) {
             guard baseColor == nil, let artworkURL,

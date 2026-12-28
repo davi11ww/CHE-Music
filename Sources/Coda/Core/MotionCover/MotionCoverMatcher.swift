@@ -5,7 +5,9 @@ import Foundation
 /// moving cover is worse than the right still one.
 struct MotionCoverMatcher: Sendable {
     enum Outcome: Equatable, Sendable {
-        case video(albumID: String, playlist: URL)
+        /// Both cuts Apple publishes: the tall 3:4 for phone headers and
+        /// the square 1:1 the lock screen asks for. Either may be absent.
+        case video(albumID: String, tall: URL?, square: URL?)
         /// The release was found and has no motion artwork.
         case noVideo
         case unmatched
@@ -31,7 +33,9 @@ struct MotionCoverMatcher: Sendable {
                 guard let album = AppleMusicPage.album(try await albumPage(id)),
                       Self.accepts(album, track: track, target: target) else { continue }
                 matched = true
-                if let playlist = album.tallVideo ?? album.squareVideo { return .video(albumID: album.id, playlist: playlist) }
+                if album.tallVideo != nil || album.squareVideo != nil {
+                    return .video(albumID: album.id, tall: album.tallVideo, square: album.squareVideo)
+                }
             }
             return nil
         }

@@ -50,14 +50,15 @@ struct MotionCoverTests {
             albums: ["1": Self.album("1", "Midnights", artist: "Taylor Swift", tracks: [("Anti-Hero", 200_690)], tall: true, square: true),
                      "2": Self.album("2", "Midnights (The Til Dawn Edition)", artist: "Taylor Swift", tracks: [("Anti-Hero", 200_690)], tall: true)])
         let found = try await matcher.find(Self.track("Anti-Hero", artist: "Taylor Swift", album: "Midnights", ms: 200_690))
-        #expect(found == .video(albumID: "1", playlist: URL(string: "https://mvod.test/1-tall.m3u8")!))
+        #expect(found == .video(albumID: "1", tall: URL(string: "https://mvod.test/1-tall.m3u8")!,
+                                square: URL(string: "https://mvod.test/1-square.m3u8")!))
     }
 
     @Test func fallsBackToTheSquareVideoAndReadsTraditionalTitles() async throws {
         let matcher = Self.matcher(search: ["葉惠美 周杰倫": Self.search(albums: [("5", "叶惠美", "周杰伦")])],
                                    albums: ["5": Self.album("5", "叶惠美", artist: "周杰伦", tracks: [("晴天", 269_000)], square: true)])
         let found = try await matcher.find(Self.track("晴天", artist: "周杰倫", album: "葉惠美", ms: 269_500))
-        #expect(found == .video(albumID: "5", playlist: URL(string: "https://mvod.test/5-square.m3u8")!))
+        #expect(found == .video(albumID: "5", tall: nil, square: URL(string: "https://mvod.test/5-square.m3u8")!))
     }
 
     @Test func anotherReleaseOfTheSongIsNotUsed() async throws {
