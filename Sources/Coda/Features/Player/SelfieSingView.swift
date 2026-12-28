@@ -15,6 +15,8 @@ struct SelfieSingView: View {
     @StateObject private var camera = SingCameraModel()
     @State private var recordingStartedAt: Date?
     @State private var recordPulse = false
+    @State private var countdown: Int?
+    @State private var countdownTask: Task<Void, Never>?
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -33,11 +35,33 @@ struct SelfieSingView: View {
                 bottomBar
             }
             closeButton
+            if let countdown {
+                // 3-2-1 before recording starts; tapping the record
+                // button again (or closing) cancels it.
+                Text("\(countdown)")
+                    .font(.system(size: 120, weight: .bold, design: .rounded))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.45), radius: 18, y: 6)
+                    .id(countdown)
+                    .transition(.scale(scale: 1.6).combined(with: .opacity))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .allowsHitTesting(false)
+            }
         }
         .ignoresSafeArea()
         .environment(\.colorScheme, .dark)
-        .task { await camera.start() }
-        .onDisappear { camera.stop() }
+        .task {
+            // Entering selfie-sing pauses the song where it is; it only
+            // plays again once recording actually starts.
+            if player.isPlaying { player.togglePlayPause() }
+            await camera.start()
+        }
+        .onDisappear {
+            countdownTask?.cancel()
+            countdownTask = nil
+            countdown = nil
+            camera.stop()
+        }
         .onChange(of: camera.isRecording) { recording in
             recordingStartedAt = recording ? Date() : nil
             if recording {
@@ -136,11 +160,35 @@ struct SelfieSingView: View {
 
     private var recordButton: some View {
         Button {
-            camera.toggleRecording(wasPlaying: player.isPlaying,
-                                   overlay: recordingOverlayContext) { [weak player] in
-                // Switching the audio session for the mic can pause the
-                // engine; bring the song back if it was playing.
-                if let player, !player.isPlaying { player.togglePlayPause() }
+            if camera.isRecording {
+                // Stop: pause the song again where it is; the finished
+                // video (with lyrics burned in) saves to Photos.
+                camera.stopRecording()
+                if player.isPlaying { player.togglePlayPause() }
+            } else if countdown != nil {
+                countdownTask?.cancel()
+                countdownTask = nil
+                withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+                    countdown = nil
+                }
+            } else {
+                // 3-second countdown, then recording and playback start
+                // together from the paused position.
+                countdownTask?.cancel()
+                countdownTask = Task { @MainActor in
+                    for value in [3, 2, 1] {
+                        withAnimation(.spring(response: 0.45, dampingFraction: 0.7)) {
+                            countdown = value
+                        }
+                        try? await Task.sleep(for: .seconds(1))
+                        if Task.isCancelled { return }
+                    }
+                    withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
+                        countdown = nil
+                    }
+                    camera.startRecording(overlay: recordingOverlayContext)
+                    if !player.isPlaying { player.togglePlayPause() }
+                }
             }
         } label: {
             ZStack {
@@ -287,7 +335,6 @@ final class SingCameraModel: NSObject, ObservableObject {
     private let movieOutput = AVCaptureMovieFileOutput()
     private var configured = false
     private var sessionCategoryChanged = false
-    private var resumePlayback: (() -> Void)?
     private var overlayContext: SingRecordingOverlayContext?
 
     func start() async {
@@ -298,6 +345,19 @@ final class SingCameraModel: NSObject, ObservableObject {
             return
         }
         permissionDenied = false
+        // Own the audio session explicitly: playAndRecord routed to the
+        // speaker, set up once when the page opens (the song is paused
+        // then), so neither the preview nor recording start has to
+        // switch categories mid-playback and interrupt the song.
+        do {
+            let audioSession = AVAudioSession.sharedInstance()
+            try audioSession.setCategory(.playAndRecord, mode: .default,
+                                         options: [.defaultToSpeaker, .allowBluetoothA2DP])
+            try audioSession.setActive(true)
+            sessionCategoryChanged = true
+        } catch {
+            ToastCenter.shared.show("无法开启麦克风录制")
+        }
         queue.async { [self] in
             if !configured { configure() }
             if !session.isRunning { session.startRunning() }
@@ -312,26 +372,15 @@ final class SingCameraModel: NSObject, ObservableObject {
         restoreAudioSession()
     }
 
-    func toggleRecording(wasPlaying: Bool,
-                         overlay: SingRecordingOverlayContext?,
-                         resumePlayback: @escaping () -> Void) {
-        if isRecording {
-            movieOutput.stopRecording()
-            return
-        }
-        guard configured else { return }
+    func stopRecording() {
+        if isRecording { movieOutput.stopRecording() }
+    }
+
+    func startRecording(overlay: SingRecordingOverlayContext?) {
+        guard configured, !isRecording else { return }
         overlayContext = overlay
-        self.resumePlayback = wasPlaying ? resumePlayback : nil
-        do {
-            let audioSession = AVAudioSession.sharedInstance()
-            try audioSession.setCategory(.playAndRecord, mode: .videoRecording,
-                                         options: [.defaultToSpeaker, .allowBluetooth])
-            try audioSession.setActive(true)
-            sessionCategoryChanged = true
-        } catch {
-            ToastCenter.shared.show("无法开启麦克风录制")
-            return
-        }
+        // The audio session was configured when the page opened; starting
+        // the movie output must not reconfigure it and interrupt playback.
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("coda-sing-\(Int(Date().timeIntervalSince1970)).mov")
         if let connection = movieOutput.connection(with: .video) {
@@ -343,12 +392,6 @@ final class SingCameraModel: NSObject, ObservableObject {
             }
         }
         movieOutput.startRecording(to: url, recordingDelegate: self)
-        // Give the category switch a beat, then restart the song if the
-        // switch paused it.
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(350))
-            self?.resumePlayback?()
-        }
     }
 
     private func restoreAudioSession() {
@@ -360,8 +403,6 @@ final class SingCameraModel: NSObject, ObservableObject {
             policy: mixing ? .default : .longFormAudio,
             options: mixing ? .mixWithOthers : [])
         try? AVAudioSession.sharedInstance().setActive(true)
-        resumePlayback?()
-        resumePlayback = nil
     }
 
     private static func request(_ type: AVMediaType) async -> Bool {
@@ -373,6 +414,9 @@ final class SingCameraModel: NSObject, ObservableObject {
     }
 
     private func configure() {
+        // Otherwise starting capture reconfigures the app audio session
+        // on its own and interrupts/ducks the song.
+        session.automaticallyConfiguresApplicationAudioSession = false
         session.beginConfiguration()
         session.sessionPreset = .high
         if let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front),
@@ -419,7 +463,6 @@ extension SingCameraModel: AVCaptureFileOutputRecordingDelegate {
                                 from connections: [AVCaptureConnection], error: Error?) {
         Task { @MainActor in
             self.isRecording = false
-            self.restoreAudioSession()
             guard error == nil else {
                 ToastCenter.shared.show("录制失败")
                 return

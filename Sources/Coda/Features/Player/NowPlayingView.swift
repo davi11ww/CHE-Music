@@ -992,15 +992,14 @@ struct NowPlayingView: View {
                 .layoutPriority(-1)
             Spacer(minLength: 12)
             HStack(spacing: Theme.Spacing.small) {
-                iPadPanelButton("music.mic", label: "伴唱与自拍自唱", selected: player.vocalLevel < 0.999) {
-                    showSelfieSing = true
-                }
-                .disabled(player.currentTrack == nil)
-                .accessibilityIdentifier("selfieSingButton")
-                .fullScreenCover(isPresented: $showSelfieSing) {
-                    SelfieSingView()
-                        .environmentObject(player)
-                }
+                // No selfie-sing shortcut here: it lives only in the …
+                // menu. The cover stays attached to the bar so the menu
+                // entry can present it.
+                Color.clear.frame(width: 0, height: 0)
+                    .fullScreenCover(isPresented: $showSelfieSing) {
+                        SelfieSingView()
+                            .environmentObject(player)
+                    }
                 iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
                     if let track = player.currentTrack, iPadComments?.trackID != track.id {
                         iPadComments = SongCommentsStore(track: track)
