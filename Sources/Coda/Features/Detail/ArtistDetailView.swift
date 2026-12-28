@@ -28,6 +28,16 @@ struct ArtistDetailView: View {
     var phoneLayout = PhonePageLayout()
     private var usesPhoneHeader: Bool { phoneLayout.isEnabled }
 
+    /// The Apple Music-style bleeding header is a phone layout; a compact
+    /// Mac window keeps the sidebar header.
+    private var usesAMLayout: Bool {
+        #if os(iOS)
+        usesPhoneHeader
+        #else
+        false
+        #endif
+    }
+
     init(artistID: Int) {
         self.artistID = artistID
     }
@@ -35,7 +45,7 @@ struct ArtistDetailView: View {
     var body: some View {
         Group {
             if let artist {
-                SongCollectionSplitPage {
+                SongCollectionSplitPage(bleedsToTop: usesAMLayout) {
                     profileHeader(artist)
                 } content: {
                     if !hotSongs.isEmpty {
@@ -74,6 +84,7 @@ struct ArtistDetailView: View {
             }
         }
         .modifier(DetailArtworkBackground(artworkURL: artist?.picUrl))
+        .preference(key: AppPageBleedKey.self, value: usesAMLayout && artist != nil)
         .loadingCrossfade(artist == nil && isLoading)
         .musicLibraryNavigationTitle(artist?.name ?? String(localized: "歌手"), enabled: true)
         #if os(iOS)
@@ -202,7 +213,22 @@ struct ArtistDetailView: View {
 
     @ViewBuilder
     private func profileHeader(_ artist: ArtistSummary) -> some View {
-        detailHeader(artist)
+        if usesAMLayout {
+            // Apple Music layout on the phone: the artist photo bleeds
+            // full-width to the top of the screen, name centred over its
+            // dissolving bottom edge, actions below — no square card on a
+            // plain background with empty space above it.
+            AMDetailHeader(artworkURL: artist.picUrl, title: artist.name,
+                           subtitle: artist.alias.isEmpty ? nil : artist.alias.joined(separator: " / "),
+                           metadata: catalogText(artist)) {
+                CachedAsyncImage(url: artist.picUrl?.resizedImageURL(1536), animated: false)
+                    .accessibilityHidden(true)
+            } actions: {
+                detailActions(artist)
+            }
+        } else {
+            detailHeader(artist)
+        }
     }
 
     private func detailHeader(_ artist: ArtistSummary) -> some View {

@@ -1,6 +1,9 @@
 import Combine
 import Foundation
 import MediaPlayer
+#if os(iOS)
+import Darwin
+#endif
 
 /// System Now Playing integration: media keys, Control Center, lock-screen metadata.
 @MainActor
@@ -148,6 +151,10 @@ final class NowPlayingManager {
         ]
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = .playing
+        NowPlayingParentFix.apply()
+        // The local origin may only exist once the system has taken the
+        // published info; point it at this app again on the next runloop.
+        DispatchQueue.main.async { NowPlayingParentFix.apply() }
         refreshLikeState()
 
         artworkTask?.cancel()
@@ -160,6 +167,7 @@ final class NowPlayingManager {
                 let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
                 self.info[MPMediaItemPropertyArtwork] = artwork
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
+                NowPlayingParentFix.apply()
             }
             if let image = await ImageCache.shared.image(for: url, onCachedImage: apply) {
                 apply(image)
@@ -172,6 +180,7 @@ final class NowPlayingManager {
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
+        NowPlayingParentFix.apply()
     }
 
     func clear() {
@@ -181,5 +190,58 @@ final class NowPlayingManager {
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped
         MPRemoteCommandCenter.shared().likeCommand.isActive = false
+    }
+}
+
+/// Tapping the song in the Dynamic Island, Control Center, or on the lock
+/// screen opens the app MediaRemote holds as the now-playing origin's
+/// parent application. That parent comes from the signing provisioning
+/// profile's App ID, so on a self-signed install whose bundle ID was kept
+/// as-is while the certificate carries a different App ID, the tap opens
+/// the signing tool — or nothing (upstream Coda #45/#49/#65/#117). Point
+/// the parent at the bundle ID actually installed on disk.
+///
+/// There is no public API for this; the two MediaRemote functions are
+/// resolved dynamically and every step fails silently, leaving stock
+/// behaviour untouched where they are unavailable. Same approach as
+/// YTMACE's fix for sideloaded installs.
+enum NowPlayingParentFix {
+    #if os(iOS)
+    private typealias GetLocalOrigin = @convention(c) () -> UnsafeMutableRawPointer?
+    private typealias SetParentApplication = @convention(c) (UnsafeMutableRawPointer, CFString) -> Void
+
+    /// The bundle ID in the installed Info.plist — signing tools may have
+    /// rewritten it after build time, so read the file, not the bundle.
+    private static let installedBundleID: String? = {
+        let plist = Bundle.main.bundlePath + "/Info.plist"
+        if let id = NSDictionary(contentsOfFile: plist)?["CFBundleIdentifier"] as? String,
+           !id.isEmpty {
+            return id
+        }
+        return Bundle.main.bundleIdentifier
+    }()
+
+    private static let mediaRemote: UnsafeMutableRawPointer? =
+        dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY)
+
+    private static let getLocalOrigin: GetLocalOrigin? = {
+        guard let mediaRemote, let symbol = dlsym(mediaRemote, "MRMediaRemoteGetLocalOrigin")
+        else { return nil }
+        return unsafeBitCast(symbol, to: GetLocalOrigin.self)
+    }()
+
+    private static let setParentApplication: SetParentApplication? = {
+        guard let mediaRemote, let symbol = dlsym(mediaRemote, "MRMediaRemoteSetParentApplication")
+        else { return nil }
+        return unsafeBitCast(symbol, to: SetParentApplication.self)
+    }()
+    #endif
+
+    static func apply() {
+        #if os(iOS)
+        guard let installedBundleID, let getLocalOrigin, let setParentApplication,
+              let origin = getLocalOrigin() else { return }
+        setParentApplication(origin, installedBundleID as CFString)
+        #endif
     }
 }

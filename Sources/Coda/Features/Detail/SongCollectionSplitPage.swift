@@ -28,14 +28,19 @@ extension EnvironmentValues {
 ///   single vertical scroll layout with the hero above the tracks.
 struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
     var phoneLayout = PhonePageLayout()
+    /// Phone only: the header artwork runs under the status bar and the
+    /// floating back button, Apple Music style, instead of starting below
+    /// the navigation bar with an empty band above it.
+    var bleedsToTop = false
     private let callerFile: StaticString
     private let callerLine: UInt
     @ViewBuilder var sidebar: () -> Sidebar
     @ViewBuilder var content: () -> Content
 
-    init(file: StaticString = #fileID, line: UInt = #line,
+    init(bleedsToTop: Bool = false, file: StaticString = #fileID, line: UInt = #line,
          @ViewBuilder sidebar: @escaping () -> Sidebar,
          @ViewBuilder content: @escaping () -> Content) {
+        self.bleedsToTop = bleedsToTop
         self.callerFile = file
         self.callerLine = line
         self.sidebar = sidebar
@@ -65,6 +70,7 @@ struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
             #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
             #endif
+            .modifier(BleedToTop(enabled: bleedsToTop))
         } else {
             GeometryReader { geometry in
                 let leftWidth = Self.sidebarWidth(for: geometry.size.width)
@@ -101,5 +107,25 @@ struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
                 .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
             }
         }
+    }
+}
+
+/// Lets a phone page's header artwork bleed under the status bar and the
+/// floating back button. The header itself adds the bar's height back into
+/// its artwork, so the composition below it does not move.
+private struct BleedToTop: ViewModifier {
+    let enabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if enabled {
+            content.ignoresSafeArea(.container, edges: .top)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
     }
 }

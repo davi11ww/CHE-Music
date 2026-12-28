@@ -1,6 +1,7 @@
 // Adapted from MeloX's PlaylistDetailContent.swift at
 // 9c2f87b57b54ddbab76a4a53736f4840719a0947 (GPL-3.0-only).
 // Copyright MeloX contributors. See ThirdPartyNotices/MeloX.md.
+import Foundation
 import SwiftUI
 
 /// Shared collection header: search above the hero on both iPhone and iPad,
@@ -594,5 +595,130 @@ struct MusicLibraryActionSkeleton: View {
         }
         .frame(maxWidth: 328)
         .padding(.horizontal, usesWideDetailHeader ? 0 : phoneLayout.contentInset)
+    }
+}
+
+/// Apple Music-style phone detail header: the artwork (motion video or
+/// still) bleeds full-width to the top of the screen under the floating
+/// back button, the title block sits centred over its dissolving bottom
+/// edge, and the action row follows on the artwork's own colour, fading
+/// into the page background. Used by the album and artist pages on the
+/// phone layout; wide windows keep the sidebar / iPad headers above.
+///
+/// The page must opt into `SongCollectionSplitPage(bleedsToTop:)` for the
+/// artwork to reach the top; the header adds the status-bar-plus-bar
+/// height back into the artwork so nothing below shifts.
+struct AMDetailHeader<Artwork: View, Actions: View>: View {
+    /// Colour the artwork dissolves into. Nil derives it from
+    /// `artworkURL`'s average colour, darkened until white text reads.
+    var baseColor: Color? = nil
+    var artworkURL: String? = nil
+    let title: String
+    var subtitle: String? = nil
+    var metadata: String? = nil
+    @ViewBuilder var artwork: () -> Artwork
+    @ViewBuilder var actions: () -> Actions
+
+    var phoneLayout = PhonePageLayout()
+    @State private var availableWidth: CGFloat = 390
+    @State private var derivedBase: Color?
+
+    /// Status bar + navigation bar the artwork now runs under.
+    private static var topBleed: CGFloat { 104 }
+
+    private var base: Color { baseColor ?? derivedBase ?? .black }
+    private var artworkHeight: CGFloat { min(availableWidth * 1.22, 540) + Self.topBleed }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack(alignment: .bottom) {
+                artwork()
+                    .frame(width: availableWidth, height: artworkHeight)
+                    .clipped()
+                // Dissolve into the base colour where the title sits.
+                LinearGradient(stops: [.init(color: .clear, location: 0.50),
+                                       .init(color: base.opacity(0.78), location: 0.80),
+                                       .init(color: base, location: 1)],
+                               startPoint: .top, endPoint: .bottom)
+                    .allowsHitTesting(false)
+                // Status bar and back button stay visible on bright art.
+                LinearGradient(colors: [.black.opacity(0.30), .clear],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: 130)
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .allowsHitTesting(false)
+                titleBlock
+            }
+            .frame(width: availableWidth, height: artworkHeight)
+
+            actions()
+                .padding(.top, Theme.Spacing.component)
+                .padding(.bottom, Theme.Spacing.small)
+                .frame(maxWidth: .infinity)
+                .background {
+                    LinearGradient(colors: [base, base.opacity(0)],
+                                   startPoint: .top, endPoint: .bottom)
+                }
+        }
+        .frame(maxWidth: .infinity)
+        .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
+        .background {
+            GeometryReader { geometry in
+                Color.clear
+                    .onAppear { availableWidth = geometry.size.width }
+                    .onChange(of: geometry.size.width) { availableWidth = $0 }
+            }
+        }
+        .task(id: artworkURL) {
+            guard baseColor == nil, let artworkURL,
+                  let url = URL(string: artworkURL),
+                  let assets = await DetailArtworkProvider.shared.assets(for: url),
+                  !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.45)) {
+                derivedBase = Self.readableBase(assets)
+            }
+        }
+    }
+
+    private var titleBlock: some View {
+        VStack(spacing: Theme.Spacing.tight) {
+            Text(title)
+                .font(.system(size: 28, weight: .bold))
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .minimumScaleFactor(0.8)
+                .accessibilityAddTraits(.isHeader)
+                .appMainTitle()
+            if let subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(.title3)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            if let metadata, !metadata.isEmpty {
+                Text(metadata)
+                    .font(Theme.Typography.secondary.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .padding(.top, Theme.Spacing.tight)
+            }
+        }
+        .padding(.horizontal, phoneLayout.contentInset)
+        .padding(.bottom, Theme.Spacing.component)
+        .frame(maxWidth: .infinity)
+    }
+
+    /// The artwork's average colour scaled down to a relative luminance
+    /// of 0.16, where white text keeps a contrast of 5:1.
+    private static func readableBase(_ assets: DetailArtworkAssets) -> Color {
+        let rgb = [assets.red, assets.green, assets.blue]
+        let linear = rgb.map { pow($0, 2.2) }
+        let luminance = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+        let scale = luminance > 0.16 ? pow(0.16 / luminance, 1 / 2.2) : 1
+        return Color(red: rgb[0] * scale, green: rgb[1] * scale, blue: rgb[2] * scale)
     }
 }

@@ -31,6 +31,16 @@ struct AlbumDetailView: View {
 
     private var isCompact: Bool { phoneLayout.isEnabled }
 
+    /// The Apple Music-style bleeding header is a phone layout; a compact
+    /// Mac window keeps the sidebar header and its search field.
+    private var usesAMLayout: Bool {
+        #if os(iOS)
+        isCompact
+        #else
+        false
+        #endif
+    }
+
     var phoneLayout = PhonePageLayout()
     private var usesPlaylistStyle: Bool { phoneLayout.isEnabled }
 
@@ -95,9 +105,28 @@ struct AlbumDetailView: View {
     private var onlineContent: some View {
         Group {
             if let album {
-                SongCollectionSplitPage {
+                SongCollectionSplitPage(bleedsToTop: usesAMLayout) {
                     albumHeader(album)
                 } content: {
+                    if usesAMLayout, let description = album.description, !description.isEmpty {
+                        // Apple Music puts the album note under the actions.
+                        Button { showFullDescription = true } label: {
+                            HStack(alignment: .top, spacing: Theme.Spacing.small) {
+                                Text(description)
+                                    .font(Theme.Typography.secondary)
+                                    .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.leading)
+                                    .lineLimit(3)
+                                Text("更多")
+                                    .font(Theme.Typography.secondary.weight(.semibold))
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, phoneLayout.contentInset)
+                        .accessibilityLabel("专辑简介")
+                    }
                     if !tracks.isEmpty {
                         if displayedTracks.isEmpty && !filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲",
@@ -108,6 +137,14 @@ struct AlbumDetailView: View {
                                             scrollsHorizontally: false,
                                             source: .album(albumID),
                                             context: .album(id: albumID, name: album.name))
+                        }
+                        if usesAMLayout {
+                            // No search field in the Apple Music-style
+                            // header; filtering lives below the tracks.
+                            PlaylistSearchBar(text: $filter, isFocused: $searchFocused,
+                                              placeholder: String(localized: "在专辑中搜索"))
+                                .padding(.horizontal, phoneLayout.contentInset)
+                                .aboveHorizontalScroller()
                         }
                     }
                     if !otherAlbums.isEmpty {
@@ -149,6 +186,7 @@ struct AlbumDetailView: View {
         }
         .loadingCrossfade(album == nil && isLoading)
         .musicLibraryArtworkBackground(album?.picUrl)
+        .preference(key: AppPageBleedKey.self, value: usesAMLayout && album != nil)
         .musicLibraryNavigationTitle(album?.name ?? String(localized: "专辑"), enabled: true)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -226,14 +264,11 @@ struct AlbumDetailView: View {
     private func albumHeader(_ album: AlbumDetail) -> some View {
         Group {
             #if os(iOS)
-            if isCompact, settings.motionCoverEnabled, let cover = motionCover.cover,
-               motionCover.isFor(tracks.first) {
-                // The motion artwork replaces the still header outright,
-                // Apple Music style: no separate banner above a duplicated
-                // square cover.
-                motionAlbumHeader(album, cover: cover)
-                    .id(cover.url)
-                    .transition(.opacity)
+            if isCompact {
+                // Apple Music layout on the phone, motion artwork or
+                // still: full-bleed header art, centred title block, no
+                // search field in the header.
+                phoneAlbumHeader(album)
             } else {
                 playlistHeader(album)
             }
@@ -261,59 +296,36 @@ struct AlbumDetailView: View {
     }
 
     #if os(iOS)
-    /// Album header when tall motion artwork exists: the video is the
-    /// header artwork, full-bleed to the top, with title and artist over
-    /// its dissolving bottom edge; actions and search follow below on the
-    /// artwork's own colour, fading into the page background.
-    private func motionAlbumHeader(_ album: AlbumDetail, cover: MotionCover) -> some View {
-        VStack(spacing: 0) {
-            ZStack(alignment: .bottomLeading) {
+    /// Phone album header in Apple Music's layout. Tall motion artwork
+    /// when the album has it, the still cover full-bleed otherwise; either
+    /// way the art runs to the top of the screen and the centred title
+    /// block sits over its dissolving bottom edge.
+    @ViewBuilder
+    private func phoneAlbumHeader(_ album: AlbumDetail) -> some View {
+        let metadata = album.publishTime > 0
+            ? "\(tracks.count) 首歌曲 · \(totalDuration) · \(Formatters.date(fromMS: album.publishTime))"
+            : "\(tracks.count) 首歌曲 · \(totalDuration)"
+        if settings.motionCoverEnabled, let cover = motionCover.cover,
+           motionCover.isFor(tracks.first) {
+            AMDetailHeader(baseColor: cover.base, title: album.name,
+                           subtitle: album.artist?.name,
+                           metadata: metadata) {
                 AlbumMotionCover(cover: cover)
-                VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-                    Text(album.name)
-                        .font(Theme.Typography.detailTitle)
-                        .lineLimit(2)
-                        .accessibilityAddTraits(.isHeader)
-                    HStack(spacing: Theme.Spacing.small) {
-                        if let avatarURL = album.artist?.picUrl {
-                            CachedAsyncImage(url: avatarURL.resizedImageURL(80), animated: false) {
-                                Image(systemName: "person.crop.circle.fill")
-                                    .resizable()
-                                    .foregroundStyle(.secondary)
-                            }
-                            .frame(width: 24, height: 24)
-                            .clipShape(Circle())
-                            .accessibilityHidden(true)
-                        }
-                        Text(album.artist?.name ?? String(localized: "专辑"))
-                            .font(Theme.Typography.secondary)
-                            .lineLimit(1)
-                    }
-                    Text(album.publishTime > 0 ? "\(tracks.count) 首歌曲 · \(totalDuration) · \(Formatters.date(fromMS: album.publishTime))" : "\(tracks.count) 首歌曲 · \(totalDuration)")
-                        .font(Theme.Typography.secondary.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.72))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, phoneLayout.contentInset)
-                .padding(.bottom, Theme.Spacing.section)
-            }
-
-            VStack(spacing: Theme.Spacing.component) {
+            } actions: {
                 albumActions(album)
-                PlaylistSearchBar(text: $filter, isFocused: $searchFocused,
-                                  placeholder: String(localized: "在专辑中搜索"))
-                    .padding(.horizontal, phoneLayout.contentInset)
             }
-            .padding(.top, Theme.Spacing.component)
-            .padding(.bottom, Theme.Spacing.small)
-            .background {
-                LinearGradient(colors: [cover.base, cover.base.opacity(0)],
-                               startPoint: .top, endPoint: .bottom)
+            .id(cover.url)
+            .transition(.opacity)
+        } else {
+            AMDetailHeader(artworkURL: album.picUrl, title: album.name,
+                           subtitle: album.artist?.name,
+                           metadata: metadata) {
+                CachedAsyncImage(url: album.picUrl?.resizedImageURL(1536), animated: false)
+                    .accessibilityHidden(true)
+            } actions: {
+                albumActions(album)
             }
         }
-        .environment(\.colorScheme, .dark)
     }
     #endif
 
