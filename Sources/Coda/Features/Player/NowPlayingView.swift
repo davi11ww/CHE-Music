@@ -81,6 +81,11 @@ struct NowPlayingView: View {
     @State private var showVocalCapsule = false
     @State private var ktvRailShown = false
     @State private var ktvTrackPulse = 0
+    /// Measured global Y of the KTV MV card's bottom edge. The lyric
+    /// viewport and the right rail anchor below this, so neither can
+    /// slide up behind / into the MV in either controls state or
+    /// mid-transition (the card grows when the controls collapse).
+    @State private var ktvMVBottom: CGFloat = 0
     @State private var ambientDrift = false
     #endif
     @State private var showLyricsOnMobile = false
@@ -97,6 +102,13 @@ struct NowPlayingView: View {
                     .ignoresSafeArea()
                 #endif
                 backdrop(size: geo.size)
+                    #if os(iOS)
+                    .onPreferenceChange(KTVMVBottomKey.self) { bottom in
+                        if bottom > 0, abs(bottom - ktvMVBottom) > 0.5 {
+                            ktvMVBottom = bottom
+                        }
+                    }
+                    #endif
 
                 #if os(iOS)
                 if usesPortraitLayout(size: geo.size) {
@@ -336,6 +348,13 @@ struct NowPlayingView: View {
                             .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
                             .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
                             .offset(y: bandTop)
+                            .background {
+                                GeometryReader { card in
+                                    Color.clear.preference(
+                                        key: KTVMVBottomKey.self,
+                                        value: card.frame(in: .global).maxY)
+                                }
+                            }
                             .animation(reducePlayerMotion ? nil : .spring(response: 0.55, dampingFraction: 0.85), value: portraitControlsCollapsed)
                         }
                         if let cover = motionCover.cover, usesPortraitLayout(size: size),
@@ -1388,7 +1407,10 @@ struct NowPlayingView: View {
     /// the vocal capsule, clear of the lyrics, progress bar and the
     /// bottom utility bar.
     private var ktvRightRail: some View {
-        VStack(spacing: 12) {
+        // Natural height 290 (3×52 discs + 104 capsule + 3×10 gaps);
+        // the KTV layout scales this down when space under the MV is
+        // tight so the top disc never touches the card.
+        VStack(spacing: 10) {
             ktvRailButton(icon: "backward.fill", label: "上一首",
                           disabled: player.isFMMode, action: player.previous)
                 .modifier(KTVRailEntrance(index: 0, shown: ktvRailShown,
@@ -1400,7 +1422,7 @@ struct NowPlayingView: View {
                           action: player.next)
                 .modifier(KTVRailEntrance(index: 2, shown: ktvRailShown,
                                           reduced: reducePlayerMotion, sunk: portraitControlsCollapsed))
-            VocalLevelCapsule()
+            VocalLevelCapsule(height: 104)
                 .environmentObject(player)
                 .modifier(KTVRailEntrance(index: 3, shown: ktvRailShown,
                                           reduced: reducePlayerMotion, sunk: portraitControlsCollapsed))
@@ -1740,23 +1762,66 @@ struct NowPlayingView: View {
                 // buttons move to a right-hand rail above the vocal
                 // capsule. The lyric band ends above the bottom controls
                 // and the rail clears the utility bar, so nothing overlaps.
-                ZStack(alignment: .bottomTrailing) {
-                    // Lyrics sit right under the MV band, raised clear of
-                    // the progress bar instead of crowding it.
-                    VStack(spacing: 0) {
-                        SingOverlayLyrics(lyricsHeight: portraitControlsCollapsed ? 470 : 220, showsTrackHeader: false)
-                            .padding(.trailing, 76)
-                            .id(player.currentTrack?.id)
-                        Spacer(minLength: 0)
+                GeometryReader { panel in
+                    // Anchor everything below the MV card's measured
+                    // bottom edge (+16 gap): the lyric viewport's top
+                    // boundary and the rail's top both clear the MV in
+                    // the shown and collapsed states and throughout
+                    // the spring between them (the card grows as the
+                    // controls collapse, and the measured edge follows
+                    // it frame by frame).
+                    let mvBottom = ktvMVBottom > 0 ? ktvMVBottom
+                        : panel.frame(in: .global).minY + 242
+                    let topInset = max(0, mvBottom - panel.frame(in: .global).minY + 16)
+                    // Lyrics extend down to the controls block's top
+                    // edge — no dead band above the progress bar — and
+                    // keep extending to the bottom when it hides.
+                    let bottomReserve = portraitControlsCollapsed
+                        ? 20 : portraitControlsHeight + 14
+                    let lyricsHeight = max(150, panel.size.height - topInset - bottomReserve)
+                    // The rail (natural height 290) compresses just
+                    // enough that its top clears the MV when the
+                    // controls float it up; anchored bottom-trailing
+                    // so it still rides the controls' spring.
+                    // Size the rail against the shown-state MV edge
+                    // (the card is 1.28× taller while collapsed, but
+                    // then the rail has sunk 118pt with the controls,
+                    // so it needs no extra compression — and must not
+                    // visibly shrink just because the controls hid).
+                    let shownTopInset = topInset - (portraitControlsCollapsed
+                        ? 0.28 * (panel.size.width + 32) * 9 / 16 : 0)
+                    let railAvailable = panel.size.height - shownTopInset
+                        - (portraitControlsHeight + 10)
+                    let railScale = min(1, max(0.82, railAvailable / 290))
+                    ZStack(alignment: .bottomTrailing) {
+                        VStack(spacing: 0) {
+                            SingOverlayLyrics(lyricsHeight: lyricsHeight, showsTrackHeader: false)
+                                // Passed lines fade out inside the
+                                // viewport, below the MV — never as
+                                // half-glyphs peeking from behind it.
+                                .mask {
+                                    LinearGradient(
+                                        stops: [.init(color: .clear, location: 0),
+                                                .init(color: .black, location: min(0.5, 20 / lyricsHeight)),
+                                                .init(color: .black, location: max(0.5, 1 - 24 / lyricsHeight)),
+                                                .init(color: .clear, location: 1)],
+                                        startPoint: .top, endPoint: .bottom)
+                                }
+                                .clipped()
+                                .padding(.trailing, 76)
+                                .id(player.currentTrack?.id)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.top, topInset)
+                        // The rail itself is not keyed to the track, so it
+                        // stays put across songs and animates its state
+                        // changes instead of being recreated hard-cut.
+                        ktvRightRail
+                            .scaleEffect(railScale, anchor: .bottomTrailing)
+                            .padding(.trailing, 10)
+                            .padding(.bottom, portraitControlsHeight + 10)
                     }
-                    .padding(.top, portraitControlsCollapsed ? 288 : 230)
                     .animation(reducePlayerMotion ? nil : .spring(response: 0.55, dampingFraction: 0.85), value: portraitControlsCollapsed)
-                    // The rail itself is not keyed to the track, so it
-                    // stays put across songs and animates its state
-                    // changes instead of being recreated hard-cut.
-                    ktvRightRail
-                        .padding(.trailing, 10)
-                        .padding(.bottom, portraitControlsHeight + 10)
                 }
             } else {
                 MelismaLyricsColumn(lyrics: lyrics)
@@ -2685,6 +2750,15 @@ private struct DesktopPlayerHandle: View {
 #endif
 
 #if os(iOS)
+/// Global Y of the KTV MV card's bottom edge, reported by the backdrop
+/// so the lyric viewport and right rail can anchor clear of it.
+private struct KTVMVBottomKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 /// Staggered slide-and-fade entrance for one item of the KTV right rail.
 private struct KTVRailEntrance: ViewModifier {
     let index: Int
