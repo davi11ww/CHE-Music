@@ -81,6 +81,7 @@ struct NowPlayingView: View {
     @State private var showVocalCapsule = false
     @State private var ktvRailShown = false
     @State private var ktvTrackPulse = 0
+    @State private var ambientDrift = false
     #endif
     @State private var showLyricsOnMobile = false
     private enum IPadPanel { case lyrics, queue, comments }
@@ -402,6 +403,14 @@ struct NowPlayingView: View {
             }
             .frame(width: size.width, height: size.height)
             .clipped()
+            // Slow breathing drift so the blurred backdrop visibly
+            // flows instead of sitting static — gentle, never beat-led.
+            .scaleEffect(ambientDrift && !reducePlayerMotion ? 1.06 : 1)
+            .offset(y: ambientDrift && !reducePlayerMotion ? -14 : 0)
+            .animation(reducePlayerMotion ? nil
+                : .easeInOut(duration: 9).repeatForever(autoreverses: true),
+                       value: ambientDrift)
+            .onAppear { ambientDrift = true }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
             .transition(.opacity)
@@ -412,8 +421,8 @@ struct NowPlayingView: View {
     private var backdropConfiguration: BackdropConfiguration {
         BackdropConfiguration(
             saturation: 1.60, dimAmount: 0.38, shadowLift: 0.06,
-            brightness: 0.95, blurScale: 0.90, foldIntensity: 0.55,
-            flowSpeed: reducePlayerMotion ? 0 : 0.60,
+            brightness: 0.95, blurScale: 0.90, foldIntensity: 0.78,
+            flowSpeed: reducePlayerMotion ? 0 : 1.10,
             audioReactivity: 0, crossfadeDuration: 1.0,
             preferredFramesPerSecond: 30, pauseWhenIdle: true)
     }
