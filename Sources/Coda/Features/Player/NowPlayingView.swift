@@ -1188,8 +1188,24 @@ struct NowPlayingView: View {
         let coverSize = max(0, min(layout.playerWidth, contentHeight - rowHeight))
         let content = HStack(spacing: 0) {
             VStack(spacing: 0) {
-                artworkView(size: coverSize, swipesTracks: true)
-                    .accessibilityIdentifier("landscapePlayerArtwork")
+                // KTV in landscape: no cover — the MV card takes the
+                // cover's place (16:9, centred in the cover's square),
+                // crossfading/scaling with the cover on toggle and
+                // rotation. No MV shows the cover base + 无 MV note
+                // inside the card, clearly, not lost in the backdrop.
+                ZStack {
+                    if isKTVLyrics {
+                        ktvMVCard(width: coverSize, height: coverSize * 9 / 16)
+                            .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                    } else {
+                        artworkView(size: coverSize, swipesTracks: true)
+                            .accessibilityIdentifier("landscapePlayerArtwork")
+                            .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                    }
+                }
+                .frame(width: coverSize, height: coverSize)
+                .animation(reducePlayerMotion ? nil
+                    : .spring(response: 0.55, dampingFraction: 0.85), value: isKTVLyrics)
                 Spacer(minLength: metadataSpacing)
                 NowPlayingTrackInfoRow(onOpenDestination: openTrackDestination,
                                        largeMetadata: true, movesMoreToDeviceRow: true,
@@ -1751,6 +1767,40 @@ struct NowPlayingView: View {
                     let railAvailable = panel.size.height
                         - (mvTop + mvHeight + gap) - railEffectiveBottom
                     let railScale = min(1, max(0.55, railAvailable / 290))
+                    // Landscape: the MV card moves to the left column
+                    // (where the cover sits in plain-lyrics mode) and
+                    // this panel is lyrics + rail only, shifted right
+                    // clear of the rail. Panel aspect decides, so
+                    // rotation crossfades between the two arrangements.
+                    let landscapePanel = panel.size.width > panel.size.height * 0.85
+                    if landscapePanel {
+                        let landscapeLyricsHeight = max(120, panel.size.height - bottomReserve)
+                        let landscapeRailScale = min(1, max(0.55,
+                            (panel.size.height - railEffectiveBottom) / 290))
+                        ZStack(alignment: .bottomTrailing) {
+                            SingOverlayLyrics(lyricsHeight: landscapeLyricsHeight,
+                                              showsTrackHeader: false)
+                                .mask {
+                                    LinearGradient(
+                                        stops: [.init(color: .clear, location: 0),
+                                                .init(color: .black, location: min(0.5, 20 / landscapeLyricsHeight)),
+                                                .init(color: .black, location: max(0.5, 1 - 24 / landscapeLyricsHeight)),
+                                                .init(color: .clear, location: 1)],
+                                        startPoint: .top, endPoint: .bottom)
+                                }
+                                .clipped()
+                                .padding(.trailing, 76)
+                                .id(player.currentTrack?.id)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity,
+                                       alignment: .topLeading)
+                            ktvRightRail
+                                .scaleEffect(landscapeRailScale, anchor: .bottomTrailing)
+                                .padding(.trailing, 10)
+                                .padding(.bottom, railBottom)
+                        }
+                        .animation(reducePlayerMotion ? nil : .spring(response: 0.55, dampingFraction: 0.85), value: portraitControlsCollapsed)
+                        .transition(.opacity)
+                    } else {
                     ZStack(alignment: .bottomTrailing) {
                         VStack(spacing: 0) {
                             ktvMVCard(width: mvWidth, height: mvHeight)
@@ -1783,7 +1833,11 @@ struct NowPlayingView: View {
                             .padding(.bottom, railBottom)
                     }
                     .animation(reducePlayerMotion ? nil : .spring(response: 0.55, dampingFraction: 0.85), value: portraitControlsCollapsed)
+                    .transition(.opacity)
+                    }
                 }
+                .animation(reducePlayerMotion ? nil : .spring(response: 0.55, dampingFraction: 0.85),
+                           value: isKTVLyrics)
             } else {
                 MelismaLyricsColumn(lyrics: lyrics)
                     .id(player.currentTrack?.id)
