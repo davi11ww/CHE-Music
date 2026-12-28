@@ -224,18 +224,131 @@ struct AlbumDetailView: View {
 
     @ViewBuilder
     private func albumHeader(_ album: AlbumDetail) -> some View {
-        VStack(spacing: 0) {
+        Group {
             #if os(iOS)
             if isCompact, settings.motionCoverEnabled, let cover = motionCover.cover,
                motionCover.isFor(tracks.first) {
-                AlbumMotionCover(cover: cover)
+                // The motion artwork replaces the still header outright,
+                // Apple Music style: no separate banner above a duplicated
+                // square cover.
+                motionAlbumHeader(album, cover: cover)
                     .id(cover.url)
                     .transition(.opacity)
+            } else {
+                playlistHeader(album)
             }
-            #endif
+            #else
             playlistHeader(album)
+            #endif
         }
         .animation(.easeInOut(duration: 0.45), value: motionCoverURL)
+        .sheet(isPresented: $showFullDescription) {
+            NavigationStack {
+                ScenePreservingScrollView {
+                    Text(album.description ?? "").padding(Theme.Spacing.phonePage)
+                }
+                .navigationTitle("专辑简介")
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { showFullDescription = false }
+                    }
+                }
+            }
+        }
+    }
+
+    #if os(iOS)
+    /// Album header when tall motion artwork exists: the video is the
+    /// header artwork, full-bleed to the top, with title and artist over
+    /// its dissolving bottom edge; actions and search follow below on the
+    /// artwork's own colour, fading into the page background.
+    private func motionAlbumHeader(_ album: AlbumDetail, cover: MotionCover) -> some View {
+        VStack(spacing: 0) {
+            ZStack(alignment: .bottomLeading) {
+                AlbumMotionCover(cover: cover)
+                VStack(alignment: .leading, spacing: Theme.Spacing.small) {
+                    Text(album.name)
+                        .font(Theme.Typography.detailTitle)
+                        .lineLimit(2)
+                        .accessibilityAddTraits(.isHeader)
+                    HStack(spacing: Theme.Spacing.small) {
+                        if let avatarURL = album.artist?.picUrl {
+                            CachedAsyncImage(url: avatarURL.resizedImageURL(80), animated: false) {
+                                Image(systemName: "person.crop.circle.fill")
+                                    .resizable()
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(width: 24, height: 24)
+                            .clipShape(Circle())
+                            .accessibilityHidden(true)
+                        }
+                        Text(album.artist?.name ?? String(localized: "专辑"))
+                            .font(Theme.Typography.secondary)
+                            .lineLimit(1)
+                    }
+                    Text(album.publishTime > 0 ? "\(tracks.count) 首歌曲 · \(totalDuration) · \(Formatters.date(fromMS: album.publishTime))" : "\(tracks.count) 首歌曲 · \(totalDuration)")
+                        .font(Theme.Typography.secondary.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.72))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, phoneLayout.contentInset)
+                .padding(.bottom, Theme.Spacing.section)
+            }
+
+            VStack(spacing: Theme.Spacing.component) {
+                albumActions(album)
+                PlaylistSearchBar(text: $filter, isFocused: $searchFocused,
+                                  placeholder: String(localized: "在专辑中搜索"))
+                    .padding(.horizontal, phoneLayout.contentInset)
+            }
+            .padding(.top, Theme.Spacing.component)
+            .padding(.bottom, Theme.Spacing.small)
+            .background {
+                LinearGradient(colors: [cover.base, cover.base.opacity(0)],
+                               startPoint: .top, endPoint: .bottom)
+            }
+        }
+        .environment(\.colorScheme, .dark)
+    }
+    #endif
+
+    @ViewBuilder
+    private func albumActions(_ album: AlbumDetail) -> some View {
+        PlaylistPrimaryActions(
+            isSaved: isSubscribed, canSave: provider.supports(.collectionAlbums) && account.isLoggedIn(on: provider) && !isLoading,
+            canPlay: !displayedTracks.isEmpty, isSaving: isSubscribing,
+            onToggleSaved: toggleSubscribe,
+            onPlayAll: {
+                player.play(tracks: displayedTracks, source: .album(albumID),
+                            context: .album(id: albumID, name: album.name))
+            },
+            saveAccessibilityLabel: isSubscribed ? String(localized: "取消收藏专辑") : String(localized: "收藏专辑"),
+            saveAccessibilityIdentifier: "albumSubscribe"
+        ) {
+            Menu {
+                if let artist = album.artist {
+                    NavigationLink(value: Destination.artist(artist.id)) {
+                        Label("查看歌手", systemImage: "person.fill")
+                    }
+                }
+                if let description = album.description, !description.isEmpty {
+                    Button { showFullDescription = true } label: {
+                        Label("专辑简介", systemImage: "text.alignleft")
+                    }
+                }
+                PlatformPageMenu(page: page(album), replace: replaceDestination)
+                DownloadCollectionButton(tracks: tracks, owner: "album:\(albumID)",
+                                         name: album.name, menuPresentation: true)
+            } label: { PlaylistMoreLabel() }
+            .preparesPlatforms(of: page(album))
+            .accessibilityLabel("更多操作")
+            .accessibilityIdentifier("albumMoreActions")
+        }
     }
 
     private var motionCoverURL: URL? {
@@ -256,52 +369,7 @@ struct AlbumDetailView: View {
             filter: $filter, searchFocused: $searchFocused,
             searchPlaceholder: String(localized: "在专辑中搜索")
         ) {
-            PlaylistPrimaryActions(
-                isSaved: isSubscribed, canSave: provider.supports(.collectionAlbums) && account.isLoggedIn(on: provider) && !isLoading,
-                canPlay: !displayedTracks.isEmpty, isSaving: isSubscribing,
-                onToggleSaved: toggleSubscribe,
-                onPlayAll: {
-                    player.play(tracks: displayedTracks, source: .album(albumID),
-                                context: .album(id: albumID, name: album.name))
-                },
-                saveAccessibilityLabel: isSubscribed ? String(localized: "取消收藏专辑") : String(localized: "收藏专辑"),
-                saveAccessibilityIdentifier: "albumSubscribe"
-            ) {
-                Menu {
-                    if let artist = album.artist {
-                        NavigationLink(value: Destination.artist(artist.id)) {
-                            Label("查看歌手", systemImage: "person.fill")
-                        }
-                    }
-                    if let description = album.description, !description.isEmpty {
-                        Button { showFullDescription = true } label: {
-                            Label("专辑简介", systemImage: "text.alignleft")
-                        }
-                    }
-                    PlatformPageMenu(page: page(album), replace: replaceDestination)
-                    DownloadCollectionButton(tracks: tracks, owner: "album:\(albumID)",
-                                             name: album.name, menuPresentation: true)
-                } label: { PlaylistMoreLabel() }
-                .preparesPlatforms(of: page(album))
-                .accessibilityLabel("更多操作")
-                .accessibilityIdentifier("albumMoreActions")
-            }
-        }
-        .sheet(isPresented: $showFullDescription) {
-            NavigationStack {
-                ScenePreservingScrollView {
-                    Text(album.description ?? "").padding(Theme.Spacing.phonePage)
-                }
-                .navigationTitle("专辑简介")
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
-                .toolbar {
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("完成") { showFullDescription = false }
-                    }
-                }
-            }
+            albumActions(album)
         }
     }
 

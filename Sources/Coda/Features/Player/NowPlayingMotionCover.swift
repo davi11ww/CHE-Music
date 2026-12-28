@@ -119,26 +119,40 @@ struct NowPlayingMotionCover: View {
     }
 }
 
-/// The tall motion artwork as the album page's header banner, dissolving
-/// into its own colour at the bottom. Pauses with the app; leaving the page
-/// dismantles the player.
+/// The tall motion artwork as the album page's header artwork itself,
+/// dissolving into its own colour at the bottom where the album title sits.
+/// Pauses with the app; leaving the page dismantles the player.
 struct AlbumMotionCover: View {
     let cover: MotionCover
     @Environment(\.scenePhase) private var scenePhase
     @State private var ready = false
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            cover.base
-            LoopingVideo(url: cover.url, playing: scenePhase == .active, onReady: { ready = true })
-                .opacity(ready ? 1 : 0)
-                .animation(.easeInOut(duration: 0.45), value: ready)
-            LinearGradient(colors: [.clear, cover.base],
-                           startPoint: UnitPoint(x: 0.5, y: 0.72), endPoint: .bottom)
+        GeometryReader { geometry in
+            // Shorter than the artwork's 3:4 so the header, actions and
+            // search together stay close to the still header's height; the
+            // video fills and crops like Apple Music's album header.
+            let height = min(geometry.size.width * 1.18, 520)
+            ZStack(alignment: .bottom) {
+                cover.base
+                LoopingVideo(url: cover.url, playing: scenePhase == .active, onReady: { ready = true })
+                    .frame(width: geometry.size.width, height: height)
+                    .opacity(ready ? 1 : 0)
+                    .animation(.easeInOut(duration: 0.45), value: ready)
+                LinearGradient(stops: [.init(color: .clear, location: 0.55),
+                                       .init(color: cover.base.opacity(0.72), location: 0.82),
+                                       .init(color: cover.base, location: 1)],
+                               startPoint: .top, endPoint: .bottom)
+                // Back button and status bar stay visible on a bright video.
+                LinearGradient(colors: [.black.opacity(0.28), .clear], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 110)
+                    .frame(maxHeight: .infinity, alignment: .top)
+            }
+            .frame(width: geometry.size.width, height: height)
+            .clipped()
         }
-        .aspectRatio(3 / 4, contentMode: .fit)
-        .frame(maxWidth: .infinity, maxHeight: 560)
-        .clipped()
+        .aspectRatio(1 / 1.18, contentMode: .fit)
+        .frame(maxWidth: .infinity, maxHeight: 520)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
