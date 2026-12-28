@@ -41,6 +41,13 @@ struct AboutSections: View {
             }
             .pageFormNavigationRow()
 
+            Section {
+                Text(verbatim: "Muse.哈吉米")
+                Text(verbatim: "GPT6.3Astra")
+            } header: {
+                Text("致谢")
+            }
+
             Button {
                 showsDisclaimer = true
             } label: {
