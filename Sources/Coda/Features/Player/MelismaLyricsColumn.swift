@@ -61,8 +61,19 @@ struct MelismaLyricsColumn: View {
         if overlayStyle {
             config.layout.focusPosition = 0.04
             config.layout.focusOffset = 0
-            config.layout.hidesPassedLines = true
+            // Passed lines stay rendered (they scroll out under the
+            // top fade): hiding them made sung lines vanish outright
+            // and left nothing to scroll back to.
+            config.layout.hidesPassedLines = false
             config.appearance.contentOpacity = 1
+            // Over bright MV footage the default long-note glow
+            // (exposure 5, plus-lighter) saturates into a visible
+            // white box around some glyphs; keep it gentler here.
+            config.effects.glowExposure = 2.2
+            config.effects.glowRadiusScale = 0.7
+            // Pin the CJK face so rare characters resolve through
+            // PingFang's coverage instead of an arbitrary fallback.
+            config.typography.cjkFontFamily = "PingFang SC"
         }
         config.content.showsTranslation = settings.showLyricsTranslation
         config.content.showsRomanization = settings.lyricsAnnotation == .romaji
@@ -152,6 +163,17 @@ struct MelismaLyricsColumn: View {
     }
 
     #if os(iOS)
+    private func applyScrollControlsToggle() {
+        guard let lyricsInterface else { return }
+        if scrollAccumulation > 90, lyricsInterface.isVisible {
+            lyricsInterface.onVisibilityChange(false)
+            scrollAccumulation = 0
+        } else if scrollAccumulation < -24, !lyricsInterface.isVisible {
+            lyricsInterface.onVisibilityChange(true)
+            scrollAccumulation = 0
+        }
+    }
+
     /// Preserve the portrait player's hide/show-controls-on-scroll
     /// behaviour that the native scroll view used to provide.
     private func handleUserScroll(_ event: LyricsScrollEvent) {
@@ -164,14 +186,17 @@ struct MelismaLyricsColumn: View {
             // Finger swiping up (toward later lyrics) tucks the controls
             // away; a short downward swipe pops them straight back out —
             // no long drag needed to reach the playback bar again.
-            if scrollAccumulation > 90, lyricsInterface.isVisible {
-                lyricsInterface.onVisibilityChange(false)
-                scrollAccumulation = 0
-            } else if scrollAccumulation < -24, !lyricsInterface.isVisible {
-                lyricsInterface.onVisibilityChange(true)
-                scrollAccumulation = 0
+            // In the KTV overlay the toggle also resizes the MV card
+            // and the lyric viewport, so firing it mid-drag fought
+            // the gesture and made scrolling feel stuck; there it
+            // waits for the finger to lift (see .ended).
+            if !overlayStyle {
+                applyScrollControlsToggle()
             }
         case .ended:
+            if overlayStyle {
+                applyScrollControlsToggle()
+            }
             scrollAccumulation = 0
         @unknown default:
             break
@@ -192,6 +217,36 @@ struct MelismaLyricsColumn: View {
             playing: player.lyricsClockIsAdvancing
         )
         lastSyncedTime = nil
+    }
+
+    /// Lyric feeds occasionally embed emoji, private-use codepoints or
+    /// stray control characters. The Metal glyph atlas rasterises
+    /// alpha masks, and colour-font / missing glyphs come out as
+    /// solid white boxes, so swap anything without a normal outline
+    /// glyph for a musical note (or drop pure formatting scalars).
+    static func sanitized(_ text: String) -> String {
+        var result = ""
+        result.reserveCapacity(text.count)
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0x200B...0x200F, 0x202A...0x202E, 0x2060...0x2064,
+                 0xFE00...0xFE0F, 0xFEFF, 0x00AD:
+                continue // zero-width / bidi / variation selectors
+            case 0xE000...0xF8FF, 0xF0000...0xFFFFD, 0x100000...0x10FFFD:
+                result.append("♪") // private use: no glyph anywhere
+            default:
+                if scalar.properties.isEmojiPresentation
+                    || (scalar.properties.isEmoji && scalar.value > 0xFFFF) {
+                    result.append("♪")
+                } else if scalar.properties.generalCategory == .control
+                            && scalar != "\n" && scalar != "\t" {
+                    continue
+                } else {
+                    result.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        return result
     }
 
     static func document(from lyrics: ParsedLyrics, title: String?) -> LyricsDocument {
@@ -234,7 +289,7 @@ struct MelismaLyricsColumn: View {
         var translations: [LyricTextLayer] = []
         if let translation = line.translation ?? display?.translation,
            !translation.isEmpty {
-            translations.append(LyricTextLayer(language: "zh-Hans", text: translation))
+            translations.append(LyricTextLayer(language: "zh-Hans", text: sanitized(translation)))
         }
         var romanizations: [LyricTextLayer] = []
         if !line.romanizationSyllables.isEmpty {
@@ -242,21 +297,21 @@ struct MelismaLyricsColumn: View {
                 language: "ja-Latn",
                 words: line.romanizationSyllables.map {
                     MelismaModel.LyricWord(
-                        text: $0.text,
+                        text: sanitized($0.text),
                         range: LyricRange(max(0, $0.startTime), max($0.endTime, $0.startTime))
                     )
                 }
             ))
         } else if let romanization = line.romanization ?? display?.romaji,
                   !romanization.isEmpty {
-            romanizations.append(LyricTextLayer(language: "ja-Latn", text: romanization))
+            romanizations.append(LyricTextLayer(language: "ja-Latn", text: sanitized(romanization)))
         }
 
         let isDuet = line.agent?.alignment == .flipped
         let agent = line.agent?.identifier ?? ""
 
         let mainWords = line.syllables.isEmpty
-            ? [MelismaModel.LyricWord(text: line.text, range: range)]
+            ? [MelismaModel.LyricWord(text: sanitized(line.text), range: range)]
             : words(from: line.syllables, furigana: display?.furigana)
         return MelismaModel.LyricLine(
             range: range,
@@ -280,10 +335,10 @@ struct MelismaLyricsColumn: View {
         let range = LyricRange(start, max(end, start))
         var translations: [LyricTextLayer] = []
         if let translation = vocal.translation, !translation.isEmpty {
-            translations.append(LyricTextLayer(language: "zh-Hans", text: translation))
+            translations.append(LyricTextLayer(language: "zh-Hans", text: sanitized(translation)))
         }
         let backgroundWords = vocal.syllables.isEmpty
-            ? [MelismaModel.LyricWord(text: vocal.text, range: range)]
+            ? [MelismaModel.LyricWord(text: sanitized(vocal.text), range: range)]
             : words(from: vocal.syllables, furigana: nil)
         return MelismaModel.LyricLine(
             range: range,
@@ -316,7 +371,7 @@ struct MelismaLyricsColumn: View {
                 if accumulated == segment.text, let ruby = segment.ruby, let lastIndex {
                     let syllable = syllables[lastIndex]
                     rubyBySyllable[lastIndex] = RubySyllable(
-                        text: ruby,
+                        text: sanitized(ruby),
                         range: LyricRange(
                             max(0, syllable.startTime),
                             max(syllable.endTime, syllable.startTime)
@@ -327,7 +382,7 @@ struct MelismaLyricsColumn: View {
         }
         return syllables.enumerated().map { index, syllable in
             MelismaModel.LyricWord(
-                text: syllable.text,
+                text: sanitized(syllable.text),
                 range: LyricRange(
                     max(0, syllable.startTime),
                     max(syllable.endTime, syllable.startTime)
