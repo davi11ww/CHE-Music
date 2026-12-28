@@ -21,6 +21,38 @@
     <array>
         <string>audio</string>
     </array>
+    <!-- Scene manifest: without it the system has no declared window scene
+         to activate, and tapping the song in the Dynamic Island / Control
+         Center Now Playing surface does not bring the app forward. SwiftUI's
+         WindowGroup supplies the scene itself; this only declares it.
+         Scripts/configure-ios.sh adds the CarPlay role to this manifest. -->
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key>
+        <false/>
+        <key>UISceneConfigurations</key>
+        <dict>
+            <key>UIWindowSceneSessionRoleApplication</key>
+            <array>
+                <dict>
+                    <key>UISceneConfigurationName</key>
+                    <string>Default Configuration</string>
+                </dict>
+            </array>
+        </dict>
+    </dict>
+    <!-- coda://nowplaying opens the player (handled in IOSMainWindow). -->
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>wow.caicai.coda</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>coda</string>
+            </array>
+        </dict>
+    </array>
     <!-- .codaplugin packages (Settings ▸ 插件 ▸ 从文件安装). Without this the
          file picker sees them as an unknown type and greys them out. -->
     <key>UTExportedTypeDeclarations</key>

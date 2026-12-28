@@ -60,9 +60,7 @@ generate_carplay_overlay() {
   # at build time.
   "$PLISTBUDDY" \
     -c "Add :UISupportsCarPlay bool true" \
-    -c "Add :UIApplicationSceneManifest dict" \
-    -c "Add :UIApplicationSceneManifest:UIApplicationSupportsMultipleScenes bool true" \
-    -c "Add :UIApplicationSceneManifest:UISceneConfigurations dict" \
+    -c "Set :UIApplicationSceneManifest:UIApplicationSupportsMultipleScenes true" \
     -c "Add :UIApplicationSceneManifest:UISceneConfigurations:CPTemplateApplicationSceneSessionRoleApplication array" \
     -c "Add :UIApplicationSceneManifest:UISceneConfigurations:CPTemplateApplicationSceneSessionRoleApplication:0 dict" \
     -c "Add :UIApplicationSceneManifest:UISceneConfigurations:CPTemplateApplicationSceneSessionRoleApplication:0:UISceneConfigurationName string CarPlay" \

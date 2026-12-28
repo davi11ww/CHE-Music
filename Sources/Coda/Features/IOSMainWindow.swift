@@ -861,6 +861,13 @@ public struct IOSMainWindow: View {
 
     public var body: some View {
         presentationRoot
+            // coda://nowplaying (registered in Info.plist) lands on the
+            // player, e.g. from a Live Activity or widget tap.
+            .onOpenURL { url in
+                guard url.scheme == "coda", url.host == "nowplaying",
+                      player.hasCurrentTrack else { return }
+                player.showNowPlaying = true
+            }
             .environment(\.nowPlayingTransitionNamespace, nowPlayingTransition)
             .modifier(PlayerChromeGate { showsNowPlaying in
                 OfflinePlaybackAlert(player: player, onDownloads: { openDestination(.downloaded) }, enabled: !showsNowPlaying)
