@@ -1,4 +1,7 @@
 import MelismaBackground
+#if os(iOS)
+import MelismaControls
+#endif
 import SwiftUI
 
 #if os(iOS)
@@ -80,7 +83,6 @@ struct NowPlayingView: View {
     @State private var showSelfieSing = false
     @State private var showVocalCapsule = false
     @State private var ktvRailShown = false
-    @State private var ktvTrackPulse = 0
     @State private var ambientDrift = false
     #endif
     @State private var showLyricsOnMobile = false
@@ -1369,7 +1371,7 @@ struct NowPlayingView: View {
         // the KTV layout scales this down when space under the MV is
         // tight so the top disc never touches the card.
         VStack(spacing: 10) {
-            ktvRailButton(icon: "backward.fill", label: "上一首",
+            ktvRailButton(direction: .previous,
                           disabled: player.isFMMode, action: player.previous)
                 .modifier(KTVRailEntrance(index: 0, shown: ktvRailShown,
                                           reduced: reducePlayerMotion,
@@ -1378,7 +1380,7 @@ struct NowPlayingView: View {
                 .modifier(KTVRailEntrance(index: 1, shown: ktvRailShown,
                                           reduced: reducePlayerMotion,
                                           sinkOffset: ktvRailSinkOffset))
-            ktvRailButton(icon: "forward.fill", label: "下一首",
+            ktvRailButton(direction: .next,
                           action: player.next)
                 .modifier(KTVRailEntrance(index: 2, shown: ktvRailShown,
                                           reduced: reducePlayerMotion,
@@ -1398,62 +1400,38 @@ struct NowPlayingView: View {
             }
         }
         .onDisappear { ktvRailShown = false }
-        .onChange(of: player.currentTrack?.id) { _ in
-            // Track change: a soft pulse through the rail instead of a
-            // hard state cut.
-            ktvTrackPulse += 1
-        }
     }
 
-    /// One round rail button whose disc and glyph press together with a
-    /// spring squash and rebound, AM-style.
-    private func ktvRailButton(icon: String, label: String,
+    /// KTV rail transport on MelismaControls: the skip buttons run
+    /// the library's three-arrow relay and the play/pause button its
+    /// symbol morph, over the same frosted disc as before.
+    private var ktvMelismaConfig: MelismaControls.ControlConfiguration {
+        .cheMusic(hitSize: 52, playSymbolSize: 30, skipSymbolSize: 46)
+    }
+
+    private func ktvRailButton(direction: MelismaControls.SkipDirection,
                                disabled: Bool = false,
                                action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 24, weight: .semibold))
-                .foregroundStyle(.white)
-                .modifier(PlayerSymbolBounce(trigger: ktvTrackPulse))
-                .frame(width: 52, height: 52)
-                .background(.white.opacity(0.14), in: Circle())
-                .contentShape(Circle())
-        }
-        .buttonStyle(KTVRailButtonStyle(reduced: reducePlayerMotion))
-        .disabled(disabled)
-        .opacity(disabled ? 0.35 : 1)
-        .animation(reducePlayerMotion ? nil : .easeInOut(duration: 0.25), value: disabled)
-        .accessibilityLabel(label)
+        MelismaControls.SkipButton(direction: direction,
+                                   isEnabled: !disabled,
+                                   configuration: ktvMelismaConfig,
+                                   action: action)
+            .frame(width: 52, height: 52)
+            .background(.white.opacity(0.14), in: Circle())
     }
 
     private var ktvPlayPauseButton: some View {
-        Button(action: player.togglePlayPause) {
-            ZStack {
-                if player.showsPlaybackLoading {
-                    ProgressView().tint(.white)
-                        .transition(.scale(scale: 0.6).combined(with: .opacity))
-                } else {
-                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 30, weight: .semibold))
-                        .foregroundStyle(.white)
-                        // Play/pause glyph morphs in place.
-                        .modifier(PlayerSymbolTransition(
-                            symbol: player.isPlaying ? "pause.fill" : "play.fill"))
-                        .transition(.scale(scale: 0.6).combined(with: .opacity))
-                }
+        ZStack {
+            MelismaControls.PlayPauseButton(isPlaying: player.isPlaying,
+                                            configuration: ktvMelismaConfig,
+                                            action: player.togglePlayPause)
+                .opacity(player.showsPlaybackLoading ? 0 : 1)
+            if player.showsPlaybackLoading {
+                ProgressView().tint(.white)
             }
-            .frame(width: 52, height: 52)
-            .background(.white.opacity(0.14), in: Circle())
-            .contentShape(Circle())
-            .animation(reducePlayerMotion ? nil
-                : .spring(response: 0.38, dampingFraction: 0.72),
-                       value: player.isPlaying)
-            .animation(reducePlayerMotion ? nil : .easeInOut(duration: 0.25),
-                       value: player.showsPlaybackLoading)
         }
-        .buttonStyle(KTVRailButtonStyle(reduced: reducePlayerMotion))
-        .accessibilityLabel(player.showsPlaybackLoading ? "正在加载"
-            : (player.isPlaying ? "暂停" : "播放"))
+        .frame(width: 52, height: 52)
+        .background(.white.opacity(0.14), in: Circle())
         .accessibilityIdentifier("ktvPlayPauseButton")
     }
     #endif
@@ -2747,20 +2725,4 @@ private struct KTVRailEntrance: ViewModifier {
     }
 }
 
-/// Press feedback for the KTV rail discs: the whole disc squashes with a
-/// spring and rebounds on release, instead of only the glyph shrinking
-/// inside a static circle.
-private struct KTVRailButtonStyle: ButtonStyle {
-    let reduced: Bool
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed && !reduced ? 0.86 : 1)
-            .brightness(configuration.isPressed ? 0.08 : 0)
-            .animation(reduced ? nil
-                : .spring(response: configuration.isPressed ? 0.22 : 0.42,
-                          dampingFraction: configuration.isPressed ? 0.7 : 0.55),
-                       value: configuration.isPressed)
-    }
-}
 #endif

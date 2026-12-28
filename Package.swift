@@ -59,6 +59,7 @@ let package = Package(
                 .product(name: "MelismaKit", package: "melismakit"),
                 .product(name: "MelismaModel", package: "melismakit"),
                 .product(name: "MelismaBackground", package: "melismakit"),
+                .product(name: "MelismaControls", package: "melismakit"),
             ],
             path: "Sources/Coda",
             exclude: ["Resources"],

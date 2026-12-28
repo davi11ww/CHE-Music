@@ -1,4 +1,24 @@
 import SwiftUI
+#if os(iOS)
+import MelismaControls
+
+extension MelismaControls.ControlConfiguration {
+    /// CHE Music transport styling on MelismaControls: white symbols
+    /// (black-and-white theme), Chinese VoiceOver labels, and the
+    /// library's own press/morph/relay motion.
+    static func cheMusic(hitSize: CGFloat, playSymbolSize: CGFloat,
+                         skipSymbolSize: CGFloat) -> Self {
+        MelismaControls.ControlConfiguration(
+            metrics: MelismaControls.ControlMetrics(
+                hitSize: hitSize, playSymbolSize: playSymbolSize,
+                skipSymbolSize: skipSymbolSize, spacing: 0),
+            style: MelismaControls.ControlStyle(
+                tintColor: MelismaControls.ControlColor(Color.white)),
+            accessibilityLabels: MelismaControls.ControlAccessibilityLabels(
+                play: "播放", pause: "暂停", previous: "上一首", next: "下一首"))
+    }
+}
+#endif
 
 /// Window-owned chrome delegates all content and sizing to the shared dock.
 #if os(macOS)
@@ -1020,6 +1040,34 @@ struct PlayerTransportControls: View {
             ) {
                 if player.isFMMode { player.fmTrash() } else { cycleOrder() }
             }
+            #if os(iOS)
+            // MelismaControls transport: play/pause symbol morph with
+            // the 40ms handoff, three-arrow skip relay, press springs.
+            let melismaConfig = MelismaControls.ControlConfiguration.cheMusic(
+                hitSize: min(width / 5, height),
+                playSymbolSize: 38 * glyphScale,
+                skipSymbolSize: 52 * glyphScale)
+            MelismaControls.SkipButton(direction: .previous,
+                                       isEnabled: !player.isFMMode,
+                                       configuration: melismaConfig,
+                                       action: player.previous)
+                .frame(width: width / 5, height: height)
+            ZStack {
+                MelismaControls.PlayPauseButton(isPlaying: player.isPlaying,
+                                                configuration: melismaConfig,
+                                                action: player.togglePlayPause)
+                    .opacity(player.showsPlaybackLoading ? 0 : 1)
+                if player.showsPlaybackLoading {
+                    ProgressView().tint(.white)
+                }
+            }
+            .frame(width: width / 5, height: height)
+            .accessibilityIdentifier("iPadPlayPauseButton")
+            MelismaControls.SkipButton(direction: .next,
+                                       configuration: melismaConfig,
+                                       action: player.next)
+                .frame(width: width / 5, height: height)
+            #else
             PlayerTransportButton(icon: "backward.fill", label: "上一首", size: 28 * glyphScale,
                                   width: width / 5, height: height, disabled: player.isFMMode, action: player.previous)
             PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
@@ -1028,6 +1076,7 @@ struct PlayerTransportControls: View {
                 .accessibilityIdentifier("iPadPlayPauseButton")
             PlayerTransportButton(icon: "forward.fill", label: "下一首", size: 28 * glyphScale,
                                   width: width / 5, height: height, action: player.next)
+            #endif
             PlayerTransportButton(icon: player.repeatMode == .one ? "repeat.1" : "repeat",
                                   label: "循环模式", size: 17 * glyphScale, width: width / 5, height: height,
                                   active: player.repeatMode != .off, disabled: player.isFMMode,
