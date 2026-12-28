@@ -58,6 +58,7 @@ let package = Package(
                 .product(name: "Sparkle", package: "Sparkle", condition: .when(platforms: [.macOS])),
                 .product(name: "MelismaKit", package: "melismakit"),
                 .product(name: "MelismaModel", package: "melismakit"),
+                .product(name: "MelismaBackground", package: "melismakit"),
             ],
             path: "Sources/Coda",
             exclude: ["Resources"],

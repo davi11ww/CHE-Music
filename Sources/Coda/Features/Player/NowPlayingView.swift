@@ -1,3 +1,4 @@
+import MelismaBackground
 import SwiftUI
 
 #if os(iOS)
@@ -212,15 +213,28 @@ struct NowPlayingView: View {
         #else
         let immersive = false
         #endif
-        // The flowing background rests while the motion cover hides it.
-        return NowPlayingFluidBackground(artwork: artworkImage, artworkKey: player.currentTrack?.album.picUrl,
-                                         colors: colors, playing: player.isPlaying && !immersive)
+        // Apple Music-style fluid backdrop from MelismaBackground: colours
+        // drawn from the cover, slowly flowing, crossfading on track change.
+        // No audio reactivity — the background never kneads to the beat.
+        // It rests while the motion cover hides it.
+        // The platform-image initializer keeps artwork identity stable
+        // across body passes, so crossfades fire only on real cover changes.
+        let backdropArtwork: MelismaBackdropView
+        if let artworkImage {
+            backdropArtwork = MelismaBackdropView(artwork: artworkImage, configuration: backdropConfiguration,
+                                                  isPlaying: player.isPlaying && !immersive)
+        } else {
+            backdropArtwork = MelismaBackdropView(artwork: nil, configuration: backdropConfiguration,
+                                                  isPlaying: player.isPlaying && !immersive)
+        }
+        return backdropArtwork
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
             .environment(\.colorScheme, backgroundColorScheme)
             #if os(iOS)
             .overlay {
                 if let cover = motionCover.cover, usesPortraitLayout(size: size) {
-                    // Mounted but paused behind the lyrics, so returning to the
-                    // artwork shows a frame at once.
                     NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying,
                                           onReady: { motionCover.markReady(cover) })
                         .opacity(immersive ? 1 : 0)
@@ -231,6 +245,15 @@ struct NowPlayingView: View {
             }
             .animation(.easeInOut(duration: 0.45), value: motionCover.cover)
             #endif
+    }
+
+    private var backdropConfiguration: BackdropConfiguration {
+        BackdropConfiguration(
+            saturation: 1.60, dimAmount: 0.38, shadowLift: 0.06,
+            brightness: 0.95, blurScale: 0.90, foldIntensity: 0.55,
+            flowSpeed: reducePlayerMotion ? 0 : 0.60,
+            audioReactivity: 0, crossfadeDuration: 1.0,
+            preferredFramesPerSecond: 30, pauseWhenIdle: true)
     }
 
     #if os(iOS)
