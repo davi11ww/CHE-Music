@@ -640,18 +640,6 @@ struct NowPlayingView: View {
                     // As on Mac, lyrics, comments, queue and playlist panels
                     // start at the header's leading edge with no own gutter.
                     .environment(\.nowPlayingFlushPanelEdges, true)
-                    .overlay(alignment: .bottomTrailing) {
-                        if iPadPanel == .lyrics && playlistTrack == nil && !isKTVLyrics {
-                            iPadLyricsAnnotationButtons
-                                .offset(y: portraitControlsCollapsed ? 64 : -portraitControlsHeight)
-                                .scaleEffect(portraitControlsCollapsed ? 0.82 : 1)
-                                .opacity(portraitControlsCollapsed ? 0 : 1)
-                                .allowsHitTesting(!portraitControlsCollapsed)
-                                .accessibilityHidden(portraitControlsCollapsed)
-                                .animation(portraitInterfaceAnimation(duration: 0.24,
-                                    delay: portraitControlsCollapsed ? 0.10 : 0), value: portraitControlsCollapsed)
-                        }
-                    }
                     .layoutPriority(-1)
                     .scaleEffect(!lyricsVisible && !reducePlayerMotion ? 0.90 : 1)
                     .animation(PortraitPageMotion.lyricsSpatial(reduced: reducePlayerMotion), value: lyricsVisible)
@@ -687,6 +675,24 @@ struct NowPlayingView: View {
             }
             .allowsHitTesting(!showsFullControls || !portraitControlsCollapsed)
             .accessibilityHidden(showsFullControls && portraitControlsCollapsed)
+
+            // Annotation floaters (伴唱 / 罗马音 / 翻译) live above the
+            // controls layer, raised clear of its frosted backdrop — as a
+            // panel overlay they were drawn under the frost and the
+            // gradient swallowed the lower buttons.
+            if iPadPanel == .lyrics && playlistTrack == nil && !isKTVLyrics {
+                iPadLyricsAnnotationButtons
+                    .padding(.trailing, max(0, (width - contentWidth) / 2))
+                    .padding(.bottom, portraitControlsHeight + 72)
+                    .offset(y: portraitControlsCollapsed ? 64 : 0)
+                    .scaleEffect(portraitControlsCollapsed ? 0.82 : 1)
+                    .opacity(portraitControlsCollapsed ? 0 : 1)
+                    .allowsHitTesting(!portraitControlsCollapsed)
+                    .accessibilityHidden(portraitControlsCollapsed)
+                    .animation(portraitInterfaceAnimation(duration: 0.24,
+                        delay: portraitControlsCollapsed ? 0.10 : 0), value: portraitControlsCollapsed)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+            }
         }
         .frame(width: width)
         .background {

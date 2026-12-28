@@ -219,6 +219,10 @@ private struct AppNavigationBarBackground: ViewModifier {
     func body(content: Content) -> some View {
         titleTracking(content)
             #if os(iOS)
+            // Every page, not just album/artist: content dissolves under
+            // the navigation bar with the soft scroll edge, Apple Music
+            // style — never the hard separator line under the bar.
+            .modifier(SoftTopScrollEdge())
             .toolbarRole(.navigationStack)
             .toolbar(phoneLayout.isEnabled && !phoneLandscapeChrome ? .visible : .hidden, for: .navigationBar)
             .modifier(PhoneNavigationGlass(backgroundColor: pageBackground, bleedsToTop: pageBleeds))
@@ -264,6 +268,20 @@ private struct AppNavigationBarBackground: ViewModifier {
 }
 
 #if os(iOS)
+/// iOS 26 scroll views default to a hard edge under the bar — a visible
+/// separator line. The soft style dissolves content into the bar instead.
+/// Applied at the navigation root so every page inherits it.
+private struct SoftTopScrollEdge: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.scrollEdgeEffectStyle(.soft, for: .top)
+        } else {
+            content
+        }
+    }
+}
+
 /// Decorate the system bar on older releases; UIKit still owns layout,
 /// titles, buttons, scroll-edge transitions and the back gesture.
 private struct PhoneNavigationGlass: ViewModifier {
@@ -343,20 +361,20 @@ private final class NavigationGlassController: UIViewController {
                 .withAlphaComponent(0.45)
             appearance.shadowColor = .clear
         } else {
+            // Same dissolve as bleeding pages, everywhere: plain material,
+            // no face-highlight gradient and no shadow line under the bar.
             appearance.backgroundEffect = UIBlurEffect(style: dark
                 ? .systemUltraThinMaterialDark : .systemUltraThinMaterialLight)
-            appearance.backgroundColor = (dark ? UIColor.black : .white)
-                .withAlphaComponent(GlassSurfaceStyle.faceOpacity(dark: dark))
-            appearance.backgroundImage = faceHighlight()
-            appearance.shadowColor = UIColor.white.withAlphaComponent(
-                GlassSurfaceStyle.highlightOpacity(dark: dark) * 0.35)
+            appearance.backgroundColor = (pageBackground ?? (dark ? .black : .white))
+                .withAlphaComponent(0.45)
+            appearance.shadowColor = .clear
         }
         bar.standardAppearance = appearance
-        // At the scroll edge, match the page without a material tint or seam.
-        // A page whose artwork bleeds under the bar keeps the edge
-        // transparent so the artwork reaches the top of the screen.
+        // At the scroll edge the bar is transparent on every page, so
+        // content meets it without a seam or separator line; only
+        // reduced transparency keeps an opaque page-coloured edge.
         let scrollEdge = UINavigationBarAppearance()
-        if bleedsToTop && !reduceTransparency {
+        if !reduceTransparency {
             scrollEdge.configureWithTransparentBackground()
         } else {
             scrollEdge.configureWithOpaqueBackground()
@@ -368,21 +386,6 @@ private final class NavigationGlassController: UIViewController {
         bar.compactScrollEdgeAppearance = scrollEdge
     }
 
-    private func faceHighlight() -> UIImage {
-        let size = CGSize(width: 2, height: 128)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        return UIGraphicsImageRenderer(size: size, format: format).image { renderer in
-            let colors = [UIColor.white.withAlphaComponent(dark ? 0.07 : 0.18).cgColor,
-                          UIColor.white.withAlphaComponent(0.01).cgColor,
-                          UIColor.black.withAlphaComponent(dark ? 0.06 : 0.02).cgColor]
-            if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                                         colors: colors as CFArray, locations: [0, 0.5, 1]) {
-                renderer.cgContext.drawLinearGradient(gradient, start: .zero,
-                    end: CGPoint(x: 0, y: size.height), options: [])
-            }
-        }.resizableImage(withCapInsets: .zero, resizingMode: .stretch)
-    }
 }
 
 #endif
