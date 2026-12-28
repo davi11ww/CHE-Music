@@ -265,6 +265,25 @@ struct NowPlayingView: View {
                         if isKTVLyrics {
                             let bandTop = full.size.height * 0.205
                             let bandHeight = full.size.width * 9 / 16
+                            if let mvURL = musicVideo.videoURL {
+                                SyncedMusicVideoView(url: mvURL,
+                                                     playing: player.isPlaying && player.showNowPlaying,
+                                                     position: { player.livePlaybackTime + musicVideo.syncOffset },
+                                                     loops: musicVideo.loopsPreview)
+                                    .frame(width: full.size.width, height: bandHeight * 1.6)
+                                    .scaleEffect(1.15)
+                                    .blur(radius: 42)
+                                    .saturation(1.2)
+                                    .mask {
+                                        LinearGradient(stops: [.init(color: .clear, location: 0),
+                                                               .init(color: .black, location: 0.30),
+                                                               .init(color: .black, location: 0.70),
+                                                               .init(color: .clear, location: 1)],
+                                                       startPoint: .top, endPoint: .bottom)
+                                    }
+                                    .offset(y: bandTop - bandHeight * 0.3)
+                                    .transition(.opacity)
+                            }
                             Group {
                                 if let mvURL = musicVideo.videoURL {
                                     SyncedMusicVideoView(url: mvURL,
@@ -300,7 +319,9 @@ struct NowPlayingView: View {
                             .frame(width: full.size.width, height: bandHeight)
                             .clipped()
                             .mask {
-                                LinearGradient(stops: [.init(color: .black, location: 0.86),
+                                LinearGradient(stops: [.init(color: .clear, location: 0),
+                                                       .init(color: .black, location: 0.14),
+                                                       .init(color: .black, location: 0.86),
                                                        .init(color: .clear, location: 1)],
                                                startPoint: .top, endPoint: .bottom)
                             }
