@@ -257,57 +257,59 @@ struct NowPlayingView: View {
                 GeometryReader { full in
                     ZStack(alignment: .top) {
                         ktvAmbientBackdrop(size: full.size, immersive: immersive)
-                        // KTV with a real MV: it is the big picture in the
-                        // upper-middle, muted and synced to the song,
-                        // reaching the very top edge of the screen.
-                        if isKTVLyrics, !immersive, let mvURL = musicVideo.videoURL {
-                            SyncedMusicVideoView(url: mvURL,
-                                                 playing: player.isPlaying && player.showNowPlaying,
-                                                 position: { player.livePlaybackTime + musicVideo.syncOffset },
-                                                 loops: musicVideo.loopsPreview)
-                                .frame(width: full.size.width, height: full.size.height * 0.54)
-                                .clipped()
-                                .mask {
-                                    LinearGradient(stops: [.init(color: .black, location: 0.74),
-                                                           .init(color: .clear, location: 0.99)],
-                                                   startPoint: .top, endPoint: .bottom)
+                        // KTV picture band: only the strip under the song
+                        // header plays the MV (16:9, full width); it never
+                        // spreads into the lyric area or the background.
+                        // The blurred ambient layer behind it is the only
+                        // full-screen continuation.
+                        if isKTVLyrics {
+                            let bandTop = full.size.height * 0.205
+                            let bandHeight = full.size.width * 9 / 16
+                            Group {
+                                if let mvURL = musicVideo.videoURL {
+                                    SyncedMusicVideoView(url: mvURL,
+                                                         playing: player.isPlaying && player.showNowPlaying,
+                                                         position: { player.livePlaybackTime + musicVideo.syncOffset },
+                                                         loops: musicVideo.loopsPreview)
+                                        .transition(.opacity)
+                                } else {
+                                    // No MV: cover base with an explicit
+                                    // 无 MV note — the motion cover does
+                                    // not pose as an MV here.
+                                    ZStack {
+                                        if let artworkImage {
+                                            Image(platformImage: artworkImage)
+                                                .resizable()
+                                                .aspectRatio(contentMode: .fill)
+                                        }
+                                        Color.black.opacity(0.35)
+                                        if musicVideo.lookupFinished {
+                                            VStack(spacing: 8) {
+                                                Image(systemName: "film")
+                                                    .font(.system(size: 30, weight: .light))
+                                                Text("无 MV")
+                                                    .font(.headline)
+                                            }
+                                            .foregroundStyle(.white.opacity(0.85))
+                                            .shadow(color: .black.opacity(0.5), radius: 8, y: 2)
+                                        }
+                                    }
+                                    .transition(.opacity)
                                 }
-                                .overlay(alignment: .top) {
-                                    // Status bar and grabber stay readable
-                                    // on a bright MV frame.
-                                    LinearGradient(colors: [.black.opacity(0.30), .clear],
-                                                   startPoint: .top, endPoint: .bottom)
-                                        .frame(height: 120)
-                                        .allowsHitTesting(false)
-                                }
-                                .transition(.opacity)
-                        }
-                        // KTV without animated artwork: the still cover is
-                        // the big picture in the upper-middle, lyrics below.
-                        if isKTVLyrics, !immersive, musicVideo.videoURL == nil,
-                           motionCover.cover == nil, let artworkImage {
-                            Image(platformImage: artworkImage)
-                                .resizable()
-                                .aspectRatio(contentMode: .fill)
-                                .frame(width: full.size.width, height: full.size.height * 0.54)
-                                .clipped()
-                                .overlay(Color.black.opacity(0.18))
-                                .mask {
-                                    LinearGradient(stops: [.init(color: .black, location: 0.70),
-                                                           .init(color: .clear, location: 0.98)],
-                                                   startPoint: .top, endPoint: .bottom)
-                                }
-                                .overlay(alignment: .top) {
-                                    LinearGradient(colors: [.black.opacity(0.30), .clear],
-                                                   startPoint: .top, endPoint: .bottom)
-                                        .frame(height: 120)
-                                        .allowsHitTesting(false)
-                                }
+                            }
+                            .frame(width: full.size.width, height: bandHeight)
+                            .clipped()
+                            .mask {
+                                LinearGradient(stops: [.init(color: .black, location: 0.86),
+                                                       .init(color: .clear, location: 1)],
+                                               startPoint: .top, endPoint: .bottom)
+                            }
+                            .offset(y: bandTop)
                         }
                         if let cover = motionCover.cover, usesPortraitLayout(size: size),
-                           !(isKTVLyrics && musicVideo.videoURL != nil) {
+                           !isKTVLyrics {
                             NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying,
-                                                  heightFraction: isKTVLyrics ? 0.54 : 1,
+                                                  heightFraction: 1,
                                                   onReady: { motionCover.markReady(cover) })
                                 .opacity(immersive ? 1 : 0)
                                 .animation(.easeInOut(duration: 0.45), value: immersive)
@@ -409,7 +411,7 @@ struct NowPlayingView: View {
     /// is ready the still cover stays. KTV lyrics keep it full-screen too.
     private func showsMotionCover(size: CGSize) -> Bool {
         motionCover.isReady(for: player.currentTrack)
-            && (portraitShowsArtwork || isKTVLyrics) && usesPortraitLayout(size: size)
+            && portraitShowsArtwork && usesPortraitLayout(size: size)
     }
 
     private var currentArtworkURL: URL? {
@@ -1699,13 +1701,15 @@ struct NowPlayingView: View {
                 // capsule. The lyric band ends above the bottom controls
                 // and the rail clears the utility bar, so nothing overlaps.
                 ZStack(alignment: .bottomTrailing) {
+                    // Lyrics sit right under the MV band, raised clear of
+                    // the progress bar instead of crowding it.
                     VStack(spacing: 0) {
-                        Spacer()
                         SingOverlayLyrics(lyricsHeight: 220, showsTrackHeader: false)
                             .padding(.trailing, 76)
                             .id(player.currentTrack?.id)
+                        Spacer(minLength: 0)
                     }
-                    .padding(.bottom, portraitControlsHeight + 10)
+                    .padding(.top, 248)
                     // The rail itself is not keyed to the track, so it
                     // stays put across songs and animates its state
                     // changes instead of being recreated hard-cut.

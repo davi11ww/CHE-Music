@@ -8,6 +8,9 @@ import SwiftUI
 @MainActor
 final class MusicVideoModel: ObservableObject {
     @Published private(set) var videoURL: URL?
+    /// True once the lookup for the current song has settled, so the
+    /// KTV page can say 无 MV instead of guessing while searching.
+    @Published private(set) var lookupFinished = false
     /// Apple preview clips are 30 seconds and loop; full MVs sync.
     @Published private(set) var loopsPreview = false
     /// MVs often carry a story intro the song lacks; this much of the
@@ -21,12 +24,14 @@ final class MusicVideoModel: ObservableObject {
         guard let track else {
             lookupKey = nil
             videoURL = nil
+            lookupFinished = false
             return
         }
         let key = "\(track.artistNames)|\(track.name)".lowercased()
         guard key != lookupKey else { return }
         lookupKey = key
         videoURL = nil
+        lookupFinished = false
         loopsPreview = false
         syncOffset = 0
         lookupTask?.cancel()
@@ -47,6 +52,7 @@ final class MusicVideoModel: ObservableObject {
         }
     }
     private func apply(_ result: MusicVideoLookup.Result?) {
+        lookupFinished = true
         videoURL = result?.url
         loopsPreview = result?.loopsPreview ?? false
         syncOffset = result?.syncOffset ?? 0
