@@ -266,7 +266,7 @@ struct NowPlayingView: View {
                         if isKTVLyrics {
                             let bandTop = full.size.height * 0.205
                             let bandWidth = full.size.width - 32
-                            let bandHeight = bandWidth * 9 / 16
+                            let bandHeight = bandWidth * 9 / 16 * (portraitControlsCollapsed ? 1.28 : 1)
                             if let mvURL = musicVideo.videoURL {
                                 SyncedMusicVideoView(url: mvURL,
                                                      playing: player.isPlaying && player.showNowPlaying,
@@ -336,6 +336,7 @@ struct NowPlayingView: View {
                             .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
                             .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
                             .offset(y: bandTop)
+                            .animation(reducePlayerMotion ? nil : .spring(response: 0.55, dampingFraction: 0.85), value: portraitControlsCollapsed)
                         }
                         if let cover = motionCover.cover, usesPortraitLayout(size: size),
                            !isKTVLyrics {
@@ -878,7 +879,7 @@ struct NowPlayingView: View {
     @ViewBuilder
     private func portraitArtworkLink(size: CGFloat, expanded: Bool) -> some View {
         Button {
-            withAnimation(PortraitPageMotion.artwork(reduced: reducePlayerMotion)) {
+            withAnimation(PortraitPageMotion.artwork(reduced: reducePlayerMotion, sunk: portraitControlsCollapsed)) {
                 showsSingleColumnLyrics = expanded
                 if !expanded { iPadPanel = .lyrics; playlistTrack = nil }
             }
@@ -894,7 +895,7 @@ struct NowPlayingView: View {
             DragGesture(minimumDistance: 24)
                 .onEnded { value in
                     guard expanded, value.translation.height > 60 else { return }
-                    withAnimation(PortraitPageMotion.artwork(reduced: reducePlayerMotion)) {
+                    withAnimation(PortraitPageMotion.artwork(reduced: reducePlayerMotion, sunk: portraitControlsCollapsed)) {
                         showsSingleColumnLyrics = true
                     }
                     registerPortraitControlsActivity()
@@ -1391,18 +1392,18 @@ struct NowPlayingView: View {
             ktvRailButton(icon: "backward.fill", label: "上一首",
                           disabled: player.isFMMode, action: player.previous)
                 .modifier(KTVRailEntrance(index: 0, shown: ktvRailShown,
-                                          reduced: reducePlayerMotion))
+                                          reduced: reducePlayerMotion, sunk: portraitControlsCollapsed))
             ktvPlayPauseButton
                 .modifier(KTVRailEntrance(index: 1, shown: ktvRailShown,
-                                          reduced: reducePlayerMotion))
+                                          reduced: reducePlayerMotion, sunk: portraitControlsCollapsed))
             ktvRailButton(icon: "forward.fill", label: "下一首",
                           action: player.next)
                 .modifier(KTVRailEntrance(index: 2, shown: ktvRailShown,
-                                          reduced: reducePlayerMotion))
+                                          reduced: reducePlayerMotion, sunk: portraitControlsCollapsed))
             VocalLevelCapsule()
                 .environmentObject(player)
                 .modifier(KTVRailEntrance(index: 3, shown: ktvRailShown,
-                                          reduced: reducePlayerMotion))
+                                          reduced: reducePlayerMotion, sunk: portraitControlsCollapsed))
         }
         .onAppear {
             // Entering KTV: the rail slides in from the right, staggered.
@@ -1434,7 +1435,7 @@ struct NowPlayingView: View {
                 .background(.white.opacity(0.14), in: Circle())
                 .contentShape(Circle())
         }
-        .buttonStyle(KTVRailButtonStyle(reduced: reducePlayerMotion))
+        .buttonStyle(KTVRailButtonStyle(reduced: reducePlayerMotion, sunk: portraitControlsCollapsed))
         .disabled(disabled)
         .opacity(disabled ? 0.35 : 1)
         .animation(reducePlayerMotion ? nil : .easeInOut(duration: 0.25), value: disabled)
@@ -1466,7 +1467,7 @@ struct NowPlayingView: View {
             .animation(reducePlayerMotion ? nil : .easeInOut(duration: 0.25),
                        value: player.showsPlaybackLoading)
         }
-        .buttonStyle(KTVRailButtonStyle(reduced: reducePlayerMotion))
+        .buttonStyle(KTVRailButtonStyle(reduced: reducePlayerMotion, sunk: portraitControlsCollapsed))
         .accessibilityLabel(player.showsPlaybackLoading ? "正在加载"
             : (player.isPlaying ? "暂停" : "播放"))
         .accessibilityIdentifier("ktvPlayPauseButton")
@@ -1743,12 +1744,13 @@ struct NowPlayingView: View {
                     // Lyrics sit right under the MV band, raised clear of
                     // the progress bar instead of crowding it.
                     VStack(spacing: 0) {
-                        SingOverlayLyrics(lyricsHeight: 220, showsTrackHeader: false)
+                        SingOverlayLyrics(lyricsHeight: portraitControlsCollapsed ? 470 : 220, showsTrackHeader: false)
                             .padding(.trailing, 76)
                             .id(player.currentTrack?.id)
                         Spacer(minLength: 0)
                     }
-                    .padding(.top, 230)
+                    .padding(.top, portraitControlsCollapsed ? 288 : 230)
+                    .animation(reducePlayerMotion ? nil : .spring(response: 0.55, dampingFraction: 0.85), value: portraitControlsCollapsed)
                     // The rail itself is not keyed to the track, so it
                     // stays put across songs and animates its state
                     // changes instead of being recreated hard-cut.
@@ -2688,16 +2690,25 @@ private struct KTVRailEntrance: ViewModifier {
     let index: Int
     let shown: Bool
     let reduced: Bool
+    /// The bottom playback controls are hidden: the rail sinks with
+    /// them on the same spring, staggered per item, and floats back up
+    /// when the controls return.
+    var sunk: Bool = false
 
     func body(content: Content) -> some View {
         content
             .opacity(shown ? 1 : 0)
-            .offset(x: shown || reduced ? 0 : 34)
+            .offset(x: shown || reduced ? 0 : 34,
+                    y: sunk && !reduced ? 118 : 0)
             .scaleEffect(shown || reduced ? 1 : 0.8)
             .animation(reduced ? nil
-                : .spring(response: 0.5, dampingFraction: 0.82)
-                    .delay(Double(index) * 0.06),
+                : .spring(response: 0.55, dampingFraction: 0.85)
+                    .delay(Double(index) * 0.045),
                        value: shown)
+            .animation(reduced ? nil
+                : .spring(response: 0.55, dampingFraction: 0.85)
+                    .delay(Double(index) * 0.045),
+                       value: sunk)
     }
 }
 
