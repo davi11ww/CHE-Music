@@ -284,25 +284,6 @@ struct NowPlayingView: View {
                             let bandTop = full.size.height * 0.205
                             let bandWidth = full.size.width - 32
                             let bandHeight = bandWidth * 9 / 16 * (portraitControlsCollapsed ? 1.28 : 1)
-                            if let mvURL = musicVideo.videoURL {
-                                SyncedMusicVideoView(url: mvURL,
-                                                     playing: player.isPlaying && player.showNowPlaying,
-                                                     position: { player.livePlaybackTime + musicVideo.syncOffset },
-                                                     loops: musicVideo.loopsPreview)
-                                    .frame(width: full.size.width, height: bandHeight * 1.6)
-                                    .scaleEffect(1.15)
-                                    .blur(radius: 42)
-                                    .saturation(1.2)
-                                    .mask {
-                                        LinearGradient(stops: [.init(color: .clear, location: 0),
-                                                               .init(color: .black, location: 0.30),
-                                                               .init(color: .black, location: 0.70),
-                                                               .init(color: .clear, location: 1)],
-                                                       startPoint: .top, endPoint: .bottom)
-                                    }
-                                    .offset(y: bandTop - bandHeight * 0.3)
-                                    .transition(.opacity)
-                            }
                             Group {
                                 if let mvURL = musicVideo.videoURL {
                                     SyncedMusicVideoView(url: mvURL,
@@ -391,13 +372,17 @@ struct NowPlayingView: View {
     @ViewBuilder
     private func ktvAmbientBackdrop(size: CGSize, immersive: Bool) -> some View {
         if isKTVLyrics {
+            // The picture is laid out 200pt larger than the screen on
+            // every side (centred, then clipped): a blur fades to
+            // transparent at its layer's bounds, so a screen-sized
+            // layer left a visible boundary where the blur ran out.
             ZStack {
                 if let mvURL = musicVideo.videoURL {
                     SyncedMusicVideoView(url: mvURL,
                                          playing: player.isPlaying && player.showNowPlaying,
                                          position: { player.livePlaybackTime + musicVideo.syncOffset },
                                          loops: musicVideo.loopsPreview)
-                        .frame(width: size.width, height: size.height)
+                        .frame(width: size.width + 200, height: size.height + 200)
                         .scaleEffect(1.35)
                         .blur(radius: 70)
                         .saturation(1.25)
@@ -405,7 +390,7 @@ struct NowPlayingView: View {
                     LoopingVideo(url: cover.url,
                                  playing: player.isPlaying && player.showNowPlaying,
                                  onReady: {})
-                        .frame(width: size.width, height: size.height)
+                        .frame(width: size.width + 200, height: size.height + 200)
                         .scaleEffect(1.35)
                         .blur(radius: 70)
                         .saturation(1.25)
@@ -413,7 +398,7 @@ struct NowPlayingView: View {
                     Image(platformImage: artworkImage)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
-                        .frame(width: size.width, height: size.height)
+                        .frame(width: size.width + 200, height: size.height + 200)
                         .scaleEffect(1.35)
                         .blur(radius: 70)
                         .saturation(1.25)
