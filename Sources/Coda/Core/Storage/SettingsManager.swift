@@ -142,6 +142,23 @@ enum LyricsFontSize: String, CaseIterable, Identifiable {
     }
 }
 
+/// Lyrics page style: the standard MelismaKit column, or KTV — the
+/// animated artwork fills the screen like an MV and transparent lyrics
+/// overlay the bottom, as in Selfie Sing.
+enum LyricsStyle: String, CaseIterable, Identifiable {
+    case standard
+    case ktv
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .standard: return String(localized: "标准歌词")
+        case .ktv: return String(localized: "KTV 样式")
+        }
+    }
+}
+
 /// Where playback looks for a stream once nothing local plays.
 enum PlaybackSourceMode: String, CaseIterable, Identifiable, Sendable {
     /// The platforms' own interfaces and the custom sources, asked at once.
@@ -252,6 +269,7 @@ final class SettingsManager: ObservableObject {
         static let showRomaji = "settings.showLyricsRomaji"  // migrated to `annotation`
         static let annotation = "settings.lyricsAnnotation"
         static let lyricsFontSize = "settings.lyricsFontSize"
+        static let lyricsStyle = "settings.lyricsStyle"
         static let verbatimLyrics = "settings.verbatimLyrics"
         static let volume = "settings.volume"
         static let fmMode = "settings.fmMode"
@@ -467,6 +485,11 @@ final class SettingsManager: ObservableObject {
         didSet { RunLog.setting("歌词大小", oldValue, lyricsFontSize); UserDefaults.standard.set(lyricsFontSize.rawValue, forKey: Keys.lyricsFontSize) }
     }
 
+    /// Standard lyrics column or KTV overlay style, from the … menu.
+    @Published var lyricsStyle: LyricsStyle {
+        didSet { RunLog.setting("歌词样式", oldValue, lyricsStyle); UserDefaults.standard.set(lyricsStyle.rawValue, forKey: Keys.lyricsStyle) }
+    }
+
     /// Karaoke-style word-by-word highlighting when the song has verbatim
     /// (yrc) lyrics; falls back to line highlighting when it doesn't.
     @Published private(set) var verbatimLyrics = true
@@ -578,6 +601,7 @@ final class SettingsManager: ObservableObject {
         lyricsAnnotation = annotation
         defaults.set(annotation.rawValue, forKey: Keys.annotation)
         lyricsFontSize = defaults.string(forKey: Keys.lyricsFontSize).flatMap(LyricsFontSize.init) ?? .standard
+        lyricsStyle = defaults.string(forKey: Keys.lyricsStyle).flatMap(LyricsStyle.init) ?? .standard
         defaults.set(true, forKey: Keys.verbatimLyrics)
         Keys.legacySourceKeys.forEach(defaults.removeObject(forKey:))
         autoCheckUpdates = defaults.object(forKey: Keys.autoCheckUpdates) as? Bool ?? true

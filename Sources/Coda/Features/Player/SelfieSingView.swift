@@ -3,12 +3,12 @@ import AVFoundation
 import Photos
 import SwiftUI
 
-/// Apple Music Sing / 自拍自唱, Coda's version: front-camera preview over
-/// the top half, synced lyrics below, a red record button, and the vocal
-/// level capsule at the bottom right. Recording captures camera + mic
-/// (the song reaches the mic through the speaker, karaoke-style; with
-/// headphones only the voice is recorded) and saves to Photos. Nothing
-/// is uploaded; leaving the page releases the camera.
+/// Apple Music Sing / 自拍自唱, Coda's version: the front camera fills
+/// the screen, song info sits lower-left, transparent lyrics overlay the
+/// bottom, with a red record button and the vocal level capsule.
+/// Recording captures camera + mic (the song reaches the mic through the
+/// speaker, karaoke-style; with headphones only the voice is recorded)
+/// and saves to Photos. Nothing is uploaded; leaving releases the camera.
 struct SelfieSingView: View {
     @EnvironmentObject private var player: PlayerService
     @Environment(\.dismiss) private var dismiss
@@ -16,19 +16,22 @@ struct SelfieSingView: View {
     @State private var recordingStartedAt: Date?
 
     var body: some View {
-        GeometryReader { geometry in
-            ZStack(alignment: .top) {
-                background
-                cameraPreview(height: geometry.size.height * 0.52)
-                VStack(spacing: 0) {
-                    Spacer()
-                        .frame(height: geometry.size.height * 0.50)
-                    trackHeader
-                    lyrics
-                    bottomBar
-                }
-                closeButton
+        ZStack(alignment: .top) {
+            cameraPreview
+            // Readability gradient only; the lyrics themselves are
+            // transparent over the picture.
+            LinearGradient(stops: [.init(color: .clear, location: 0.45),
+                                   .init(color: .black.opacity(0.45), location: 0.72),
+                                   .init(color: .black.opacity(0.78), location: 1)],
+                           startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            VStack(spacing: 0) {
+                Spacer()
+                SingOverlayLyrics()
+                bottomBar
             }
+            closeButton
         }
         .ignoresSafeArea()
         .environment(\.colorScheme, .dark)
@@ -39,24 +42,8 @@ struct SelfieSingView: View {
         }
     }
 
-    private var background: some View {
-        ZStack {
-            Color.black
-            if let url = player.currentTrack?.album.picUrl?.resizedImageURL(768) {
-                CachedAsyncImage(url: url, animated: false)
-                    .blur(radius: 60)
-                    .opacity(0.55)
-            }
-            LinearGradient(stops: [.init(color: .clear, location: 0.42),
-                                   .init(color: .black.opacity(0.55), location: 0.62),
-                                   .init(color: .black.opacity(0.88), location: 1)],
-                           startPoint: .top, endPoint: .bottom)
-        }
-        .ignoresSafeArea()
-    }
-
     @ViewBuilder
-    private func cameraPreview(height: CGFloat) -> some View {
+    private var cameraPreview: some View {
         ZStack {
             Color.black
             if camera.permissionDenied {
@@ -70,19 +57,12 @@ struct SelfieSingView: View {
                         .foregroundStyle(.white.opacity(0.6))
                 }
                 .foregroundStyle(.white.opacity(0.85))
-                .padding(.top, 60)
+                .padding(.bottom, 220)
             } else {
                 SingCameraPreview(session: camera.session)
             }
-            // Dissolve the preview's bottom edge into the lyrics area.
-            LinearGradient(stops: [.init(color: .clear, location: 0.72),
-                                   .init(color: .black.opacity(0.85), location: 1)],
-                           startPoint: .top, endPoint: .bottom)
-                .allowsHitTesting(false)
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: height)
-        .clipped()
+        .ignoresSafeArea()
     }
 
     private var closeButton: some View {
@@ -115,64 +95,6 @@ struct SelfieSingView: View {
     private static func elapsed(from start: Date, to now: Date) -> String {
         let seconds = max(0, Int(now.timeIntervalSince(start)))
         return String(format: "%d:%02d", seconds / 60, seconds % 60)
-    }
-
-    private var trackHeader: some View {
-        HStack(spacing: 14) {
-            CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(192), animated: false)
-                .frame(width: 56, height: 56)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            VStack(alignment: .leading, spacing: 3) {
-                Text(player.currentTrack?.name ?? "")
-                    .font(.title3.weight(.bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Text(player.currentTrack?.artistNames ?? "")
-                    .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.65))
-                    .lineLimit(1)
-            }
-            Spacer()
-        }
-        .padding(.horizontal, 24)
-    }
-
-    private var lyrics: some View {
-        let lines = (player.lyrics?.synchronizedLines ?? []).filter {
-            !$0.text.trimmingCharacters(in: .whitespaces).isEmpty
-        }
-        return TimelineView(.periodic(from: .now, by: 0.25)) { _ in
-            let time = player.livePlaybackTime
-            let current = lines.lastIndex(where: { $0.time <= time }) ?? -1
-            ScrollViewReader { proxy in
-                ScrollView(showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
-                            Text(line.text)
-                                .font(.system(size: index == current ? 30 : 26, weight: .bold))
-                                .foregroundStyle(.white.opacity(index == current ? 1 : 0.38))
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .id(line.id)
-                                .onTapGesture { player.seek(to: line.time) }
-                        }
-                        if lines.isEmpty {
-                            Text("暂无歌词")
-                                .font(.title3.weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.5))
-                        }
-                    }
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 18)
-                }
-                .onChange(of: current) { index in
-                    guard lines.indices.contains(index) else { return }
-                    withAnimation(.easeInOut(duration: 0.35)) {
-                        proxy.scrollTo(lines[index].id, anchor: .center)
-                    }
-                }
-            }
-        }
-        .frame(maxHeight: .infinity)
     }
 
     private var bottomBar: some View {
@@ -259,6 +181,85 @@ struct SelfieSingView: View {
             .accessibilityValue("\(Int((player.vocalLevel * 100).rounded()))%")
         }
     }
+}
+
+
+/// The shared overlay layout of Selfie Sing and the KTV lyrics style:
+/// cover + title lower-left, transparent synced lyrics over the picture
+/// (text shadow, no panel), current line highlighted. Font size follows
+/// the … menu's lyric size step.
+struct SingOverlayLyrics: View {
+    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var settings = SettingsManager.shared
+    var lyricsHeight: CGFloat = 240
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            trackHeader
+            lyrics
+        }
+        .shadow(color: .black.opacity(0.55), radius: 8, y: 2)
+    }
+
+    private var trackHeader: some View {
+        HStack(spacing: 14) {
+            CachedAsyncImage(url: player.currentTrack?.album.picUrl?.resizedImageURL(192), animated: false)
+                .frame(width: 56, height: 56)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(player.currentTrack?.name ?? "")
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text(player.currentTrack?.artistNames ?? "")
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.65))
+                    .lineLimit(1)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 24)
+    }
+
+    private var lyrics: some View {
+        let lines = (player.lyrics?.synchronizedLines ?? []).filter {
+            !$0.text.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        return TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+            let time = player.livePlaybackTime
+            let current = lines.lastIndex(where: { $0.time <= time }) ?? -1
+            ScrollViewReader { proxy in
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
+                            Text(line.text)
+                                .font(.system(size: (index == current ? 32 : 27) * settings.lyricsFontSize.scale,
+                                              weight: .bold))
+                                .foregroundStyle(.white.opacity(index == current ? 1 : 0.38))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .id(line.id)
+                                .onTapGesture { player.seek(to: line.time) }
+                        }
+                        if lines.isEmpty {
+                            Text("暂无歌词")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.5))
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 18)
+                }
+                .onChange(of: current) { index in
+                    guard lines.indices.contains(index) else { return }
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        proxy.scrollTo(lines[index].id, anchor: .center)
+                    }
+                }
+            }
+        }
+        .frame(height: lyricsHeight)
+    }
+
 }
 
 /// Front camera + mic capture for Selfie Sing. The session runs only

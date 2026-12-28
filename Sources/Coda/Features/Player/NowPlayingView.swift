@@ -235,6 +235,16 @@ struct NowPlayingView: View {
             .environment(\.colorScheme, backgroundColorScheme)
             #if os(iOS)
             .overlay {
+                // KTV without animated artwork: the still cover fills the
+                // screen as the MV picture instead.
+                if isKTVLyrics, !immersive, let artworkImage {
+                    Image(platformImage: artworkImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: size.width, height: size.height)
+                        .clipped()
+                        .overlay(Color.black.opacity(0.25))
+                }
                 if let cover = motionCover.cover, usesPortraitLayout(size: size) {
                     NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying,
                                           onReady: { motionCover.markReady(cover) })
@@ -268,10 +278,19 @@ struct NowPlayingView: View {
         UIDevice.current.userInterfaceIdiom == .phone && settings.motionCoverEnabled && !reducePlayerMotion
     }
 
+    /// KTV lyrics style on the phone lyrics page: the animated artwork
+    /// fills the screen like an MV, transparent lyrics overlay it.
+    private var isKTVLyrics: Bool {
+        settings.lyricsStyle == .ktv && showsSingleColumnLyrics
+            && iPadPanel == .lyrics && playlistTrack == nil
+            && UIDevice.current.userInterfaceIdiom == .phone
+    }
+
     /// The artwork page is filled by the motion cover. Until its first frame
-    /// is ready the still cover stays.
+    /// is ready the still cover stays. KTV lyrics keep it full-screen too.
     private func showsMotionCover(size: CGSize) -> Bool {
-        motionCover.isReady(for: player.currentTrack) && portraitShowsArtwork && usesPortraitLayout(size: size)
+        motionCover.isReady(for: player.currentTrack)
+            && (portraitShowsArtwork || isKTVLyrics) && usesPortraitLayout(size: size)
     }
 
     private var currentArtworkURL: URL? {
@@ -1371,10 +1390,25 @@ struct NowPlayingView: View {
     @ViewBuilder
     private var lyricsColumn: some View {
         if let lyrics = player.lyrics, !lyrics.isEmpty {
+            #if os(iOS)
+            if isKTVLyrics {
+                // KTV style: transparent lyrics over the full-screen
+                // animated artwork, same overlay as Selfie Sing.
+                VStack(spacing: 0) {
+                    Spacer()
+                    SingOverlayLyrics(lyricsHeight: 300)
+                }
+                .id(player.currentTrack?.id)
+            } else {
+                MelismaLyricsColumn(lyrics: lyrics)
+                    .id(player.currentTrack?.id)
+            }
+            #else
             // MelismaKit renders the Apple Music-style lyric animation
             // (word sweep, long-tone glow, background vocals, duets).
             MelismaLyricsColumn(lyrics: lyrics)
                 .id(player.currentTrack?.id)
+            #endif
         } else if player.lyrics?.isInstrumental == true {
             VStack(spacing: 10) {
                 Image(systemName: "music.quarternote.3")
@@ -1719,6 +1753,7 @@ struct NowPlayingTrackMoreMenu: View {
         if showsLyricsAdjustment {
             lyricsTimingControls
             lyricsFontSizeMenu
+            lyricsStyleMenu
         }
         #if os(iOS)
         Divider()
@@ -1769,6 +1804,7 @@ struct NowPlayingTrackMoreMenu: View {
         if showsLyricsAdjustment {
             lyricsTimingControls
             lyricsFontSizeMenu
+            lyricsStyleMenu
         }
 
         Divider()
@@ -1825,6 +1861,28 @@ struct NowPlayingTrackMoreMenu: View {
             }
         } label: {
             Label("歌词大小：\(settings.lyricsFontSize.displayName)", systemImage: "textformat.size")
+        }
+    }
+
+    /// Standard lyrics or the KTV overlay style; persists.
+    private var lyricsStyleMenu: some View {
+        Menu {
+            ForEach(LyricsStyle.allCases) { style in
+                Button {
+                    settings.lyricsStyle = style
+                    #if os(macOS)
+                    showsMorePopover = false
+                    #endif
+                } label: {
+                    if settings.lyricsStyle == style {
+                        Label(style.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(style.displayName)
+                    }
+                }
+            }
+        } label: {
+            Label("歌词样式：\(settings.lyricsStyle.displayName)", systemImage: "tv")
         }
     }
 
