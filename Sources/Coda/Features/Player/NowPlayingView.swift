@@ -654,8 +654,7 @@ struct NowPlayingView: View {
                 singleColumnTrackHeader(width: contentWidth)
                 .offset(y: showsArtwork && !reducePlayerMotion ? 40 : 0)
                 .opacity(showsArtwork ? 0 : 1)
-                .animation(PortraitPageMotion.header(presented: !showsArtwork, reduced: reducePlayerMotion,
-                                          sinkOffset: ktvRailSinkOffset),
+                .animation(PortraitPageMotion.header(presented: !showsArtwork, reduced: reducePlayerMotion),
                            value: showsArtwork)
 
                 // Pages crossfade only while the panel is on screen; a page
@@ -679,11 +678,9 @@ struct NowPlayingView: View {
                     .environment(\.nowPlayingFlushPanelEdges, true)
                     .layoutPriority(-1)
                     .scaleEffect(!lyricsVisible && !reducePlayerMotion ? 0.90 : 1)
-                    .animation(PortraitPageMotion.lyricsSpatial(reduced: reducePlayerMotion,
-                                          sinkOffset: ktvRailSinkOffset), value: lyricsVisible)
+                    .animation(PortraitPageMotion.lyricsSpatial(reduced: reducePlayerMotion), value: lyricsVisible)
                     .opacity(lyricsVisible ? 1 : 0)
-                    .animation(PortraitPageMotion.opacity(reduced: reducePlayerMotion,
-                                          sinkOffset: ktvRailSinkOffset), value: lyricsVisible)
+                    .animation(PortraitPageMotion.opacity(reduced: reducePlayerMotion), value: lyricsVisible)
             }
             .frame(width: contentWidth)
             .allowsHitTesting(!showsArtwork)
@@ -856,8 +853,7 @@ struct NowPlayingView: View {
             NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: player.isPlaying)
                 .frame(width: displayedFrame.width, height: displayedFrame.height)
                 .position(x: displayedFrame.midX, y: displayedFrame.midY)
-                .animation(PortraitPageMotion.artwork(reduced: reducePlayerMotion,
-                                          sinkOffset: ktvRailSinkOffset), value: expanded)
+                .animation(PortraitPageMotion.artwork(reduced: reducePlayerMotion), value: expanded)
                 .animation(reducePlayerMotion ? nil : PortraitPageMotion.smooth(duration: 0.48),
                            value: player.isPlaying)
                 // The motion cover takes over the page; the still cover comes
@@ -877,8 +873,7 @@ struct NowPlayingView: View {
     @ViewBuilder
     private func portraitArtworkLink(size: CGFloat, expanded: Bool) -> some View {
         Button {
-            withAnimation(PortraitPageMotion.artwork(reduced: reducePlayerMotion,
-                                          sinkOffset: ktvRailSinkOffset)) {
+            withAnimation(PortraitPageMotion.artwork(reduced: reducePlayerMotion)) {
                 showsSingleColumnLyrics = expanded
                 if !expanded { iPadPanel = .lyrics; playlistTrack = nil }
             }
@@ -894,8 +889,7 @@ struct NowPlayingView: View {
             DragGesture(minimumDistance: 24)
                 .onEnded { value in
                     guard expanded, value.translation.height > 60 else { return }
-                    withAnimation(PortraitPageMotion.artwork(reduced: reducePlayerMotion,
-                                          sinkOffset: ktvRailSinkOffset)) {
+                    withAnimation(PortraitPageMotion.artwork(reduced: reducePlayerMotion)) {
                         showsSingleColumnLyrics = true
                     }
                     registerPortraitControlsActivity()
@@ -1458,8 +1452,7 @@ struct NowPlayingView: View {
                 .background(.white.opacity(0.14), in: Circle())
                 .contentShape(Circle())
         }
-        .buttonStyle(KTVRailButtonStyle(reduced: reducePlayerMotion,
-                                          sinkOffset: ktvRailSinkOffset))
+        .buttonStyle(KTVRailButtonStyle(reduced: reducePlayerMotion))
         .disabled(disabled)
         .opacity(disabled ? 0.35 : 1)
         .animation(reducePlayerMotion ? nil : .easeInOut(duration: 0.25), value: disabled)
@@ -1491,8 +1484,7 @@ struct NowPlayingView: View {
             .animation(reducePlayerMotion ? nil : .easeInOut(duration: 0.25),
                        value: player.showsPlaybackLoading)
         }
-        .buttonStyle(KTVRailButtonStyle(reduced: reducePlayerMotion,
-                                          sinkOffset: ktvRailSinkOffset))
+        .buttonStyle(KTVRailButtonStyle(reduced: reducePlayerMotion))
         .accessibilityLabel(player.showsPlaybackLoading ? "正在加载"
             : (player.isPlaying ? "暂停" : "播放"))
         .accessibilityIdentifier("ktvPlayPauseButton")
