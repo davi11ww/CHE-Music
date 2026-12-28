@@ -18,7 +18,7 @@ env:
 
 jobs:
   build-ipa:
-    runs-on: macos-26 # Intel queue timing out; arm64 runner
+    runs-on: macos-15 # macos-26 arm queue repeatedly failed to acquire a runner
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -28,9 +28,9 @@ jobs:
       - name: Check pinned Xcode
         run: |
           if [ ! -d "$DEVELOPER_DIR" ]; then
-            echo "Pinned Xcode missing, falling back to the newest Xcode 26 on this runner" >&2
-            ls -d /Applications/Xcode_26*.app
-            DEVELOPER_DIR="$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)/Contents/Developer"
+            echo "Pinned Xcode missing, falling back to the newest Xcode on this runner" >&2
+            ls -d /Applications/Xcode*.app
+            DEVELOPER_DIR="$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)/Contents/Developer"
             echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
             export DEVELOPER_DIR
           fi
