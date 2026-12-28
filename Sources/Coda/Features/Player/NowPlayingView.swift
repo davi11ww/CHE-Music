@@ -879,7 +879,7 @@ struct NowPlayingView: View {
     @ViewBuilder
     private func portraitArtworkLink(size: CGFloat, expanded: Bool) -> some View {
         Button {
-            withAnimation(PortraitPageMotion.artwork(reduced: reducePlayerMotion, sunk: portraitControlsCollapsed)) {
+            withAnimation(PortraitPageMotion.artwork(reduced: reducePlayerMotion)) {
                 showsSingleColumnLyrics = expanded
                 if !expanded { iPadPanel = .lyrics; playlistTrack = nil }
             }
@@ -895,7 +895,7 @@ struct NowPlayingView: View {
             DragGesture(minimumDistance: 24)
                 .onEnded { value in
                     guard expanded, value.translation.height > 60 else { return }
-                    withAnimation(PortraitPageMotion.artwork(reduced: reducePlayerMotion, sunk: portraitControlsCollapsed)) {
+                    withAnimation(PortraitPageMotion.artwork(reduced: reducePlayerMotion)) {
                         showsSingleColumnLyrics = true
                     }
                     registerPortraitControlsActivity()
@@ -1435,7 +1435,7 @@ struct NowPlayingView: View {
                 .background(.white.opacity(0.14), in: Circle())
                 .contentShape(Circle())
         }
-        .buttonStyle(KTVRailButtonStyle(reduced: reducePlayerMotion, sunk: portraitControlsCollapsed))
+        .buttonStyle(KTVRailButtonStyle(reduced: reducePlayerMotion))
         .disabled(disabled)
         .opacity(disabled ? 0.35 : 1)
         .animation(reducePlayerMotion ? nil : .easeInOut(duration: 0.25), value: disabled)
@@ -1467,7 +1467,7 @@ struct NowPlayingView: View {
             .animation(reducePlayerMotion ? nil : .easeInOut(duration: 0.25),
                        value: player.showsPlaybackLoading)
         }
-        .buttonStyle(KTVRailButtonStyle(reduced: reducePlayerMotion, sunk: portraitControlsCollapsed))
+        .buttonStyle(KTVRailButtonStyle(reduced: reducePlayerMotion))
         .accessibilityLabel(player.showsPlaybackLoading ? "正在加载"
             : (player.isPlaying ? "暂停" : "播放"))
         .accessibilityIdentifier("ktvPlayPauseButton")
