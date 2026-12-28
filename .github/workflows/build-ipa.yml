@@ -18,7 +18,7 @@ env:
 
 jobs:
   build-ipa:
-    runs-on: macos-26-intel # Apple-silicon runners are scarce; Intel builds arm64 fine
+    runs-on: macos-26 # Intel queue timing out; arm64 runner
     steps:
       - uses: actions/checkout@v4
         with:
