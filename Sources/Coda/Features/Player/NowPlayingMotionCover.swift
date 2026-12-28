@@ -101,7 +101,14 @@ struct NowPlayingMotionCover: View {
             // Apple's phone cut is 3:4; a square video is cropped to it.
             let height = min(width * 4 / 3, geometry.size.height * heightFraction)
             ZStack(alignment: .top) {
-                cover.base
+                // Full-height artwork page dissolves into the cover's own
+                // colour. KTV (heightFraction < 1) sits over the page's
+                // blurred ambient copy of the picture instead, so a solid
+                // base here would cut the page into bands — leave it clear
+                // and let the blurred continuation show through.
+                if heightFraction >= 1 {
+                    cover.base
+                }
                 LoopingVideo(url: cover.url, playing: playing, onReady: onReady)
                     .frame(width: width, height: height)
                     .mask {

@@ -6,6 +6,8 @@ import SwiftUI
 /// Just the bar — no frame around it, no percentage text above it.
 struct VocalLevelCapsule: View {
     @EnvironmentObject private var player: PlayerService
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isDragging = false
     var height: CGFloat = 116
 
     var body: some View {
@@ -24,13 +26,20 @@ struct VocalLevelCapsule: View {
         }
         .frame(width: 54, height: height)
         .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
+        // The capsule swells slightly under the finger and springs back
+        // on release; the fill itself already springs to the level.
+        .scaleEffect(isDragging && !reduceMotion ? 1.06 : 1)
+        .animation(reduceMotion ? nil
+            : .spring(response: 0.35, dampingFraction: 0.65), value: isDragging)
         .contentShape(Capsule())
         .gesture(
             DragGesture(minimumDistance: 0)
                 .onChanged { value in
+                    isDragging = true
                     let level = 1 - value.location.y / height
                     player.vocalLevel = Float(min(1, max(0, level)))
                 }
+                .onEnded { _ in isDragging = false }
         )
         .accessibilityLabel("原唱人声大小")
         .accessibilityValue("\(Int((player.vocalLevel * 100).rounded()))%")

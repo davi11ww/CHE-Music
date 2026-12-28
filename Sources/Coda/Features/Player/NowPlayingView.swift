@@ -79,6 +79,8 @@ struct NowPlayingView: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var playerVoiceOverEnabled
     @State private var showSelfieSing = false
     @State private var showVocalCapsule = false
+    @State private var ktvRailShown = false
+    @State private var ktvTrackPulse = 0
     #endif
     @State private var showLyricsOnMobile = false
     private enum IPadPanel { case lyrics, queue, comments }
@@ -244,53 +246,136 @@ struct NowPlayingView: View {
             .environment(\.colorScheme, backgroundColorScheme)
             #if os(iOS)
             .overlay {
-                // KTV with a real MV: it is the big picture in the
-                // upper-middle, muted and synced to the song.
-                if isKTVLyrics, !immersive, let mvURL = musicVideo.videoURL {
+                // One full-bleed picture layer, edge to edge: the sharp
+                // MV / motion cover / still cover sits in the upper half
+                // and dissolves into a blurred copy of the same picture
+                // that fills the whole screen behind it — status-bar area
+                // and home-indicator area included — so the page is a
+                // single continuous backdrop with no solid bands and no
+                // hard gradient seams. The lyrics and controls live on
+                // that same blurred continuation below.
+                GeometryReader { full in
+                    ZStack(alignment: .top) {
+                        ktvAmbientBackdrop(size: full.size, immersive: immersive)
+                        // KTV with a real MV: it is the big picture in the
+                        // upper-middle, muted and synced to the song,
+                        // reaching the very top edge of the screen.
+                        if isKTVLyrics, !immersive, let mvURL = musicVideo.videoURL {
+                            SyncedMusicVideoView(url: mvURL,
+                                                 playing: player.isPlaying && player.showNowPlaying,
+                                                 position: { player.livePlaybackTime + musicVideo.syncOffset },
+                                                 loops: musicVideo.loopsPreview)
+                                .frame(width: full.size.width, height: full.size.height * 0.54)
+                                .clipped()
+                                .mask {
+                                    LinearGradient(stops: [.init(color: .black, location: 0.74),
+                                                           .init(color: .clear, location: 0.99)],
+                                                   startPoint: .top, endPoint: .bottom)
+                                }
+                                .overlay(alignment: .top) {
+                                    // Status bar and grabber stay readable
+                                    // on a bright MV frame.
+                                    LinearGradient(colors: [.black.opacity(0.30), .clear],
+                                                   startPoint: .top, endPoint: .bottom)
+                                        .frame(height: 120)
+                                        .allowsHitTesting(false)
+                                }
+                                .transition(.opacity)
+                        }
+                        // KTV without animated artwork: the still cover is
+                        // the big picture in the upper-middle, lyrics below.
+                        if isKTVLyrics, !immersive, musicVideo.videoURL == nil,
+                           motionCover.cover == nil, let artworkImage {
+                            Image(platformImage: artworkImage)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: full.size.width, height: full.size.height * 0.54)
+                                .clipped()
+                                .overlay(Color.black.opacity(0.18))
+                                .mask {
+                                    LinearGradient(stops: [.init(color: .black, location: 0.70),
+                                                           .init(color: .clear, location: 0.98)],
+                                                   startPoint: .top, endPoint: .bottom)
+                                }
+                                .overlay(alignment: .top) {
+                                    LinearGradient(colors: [.black.opacity(0.30), .clear],
+                                                   startPoint: .top, endPoint: .bottom)
+                                        .frame(height: 120)
+                                        .allowsHitTesting(false)
+                                }
+                        }
+                        if let cover = motionCover.cover, usesPortraitLayout(size: size),
+                           !(isKTVLyrics && musicVideo.videoURL != nil) {
+                            NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying,
+                                                  heightFraction: isKTVLyrics ? 0.54 : 1,
+                                                  onReady: { motionCover.markReady(cover) })
+                                .opacity(immersive ? 1 : 0)
+                                .animation(.easeInOut(duration: 0.45), value: immersive)
+                                .id(cover.url)
+                                .transition(.opacity)
+                        }
+                    }
+                    .frame(width: full.size.width, height: full.size.height)
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            }
+            .animation(.easeInOut(duration: 0.45), value: motionCover.cover)
+            .animation(.easeInOut(duration: 0.45), value: musicVideo.videoURL)
+            #endif
+    }
+
+    #if os(iOS)
+    /// KTV's ambient layer: the playing picture itself, blurred and
+    /// stretched over the entire screen, so the area above the MV, the
+    /// lyric/button half below it, and both safe areas are one continuous
+    /// blurred continuation of what is playing — never a solid band.
+    @ViewBuilder
+    private func ktvAmbientBackdrop(size: CGSize, immersive: Bool) -> some View {
+        if isKTVLyrics {
+            ZStack {
+                if let mvURL = musicVideo.videoURL {
                     SyncedMusicVideoView(url: mvURL,
                                          playing: player.isPlaying && player.showNowPlaying,
                                          position: { player.livePlaybackTime + musicVideo.syncOffset },
                                          loops: musicVideo.loopsPreview)
-                        .frame(width: size.width, height: size.height * 0.54)
-                        .clipped()
-                        .mask {
-                            LinearGradient(stops: [.init(color: .black, location: 0.78),
-                                                   .init(color: .clear, location: 0.99)],
-                                           startPoint: .top, endPoint: .bottom)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-                        .transition(.opacity)
-                }
-                // KTV without animated artwork: the still cover is the
-                // big picture in the upper-middle, lyrics below it.
-                if isKTVLyrics, !immersive, musicVideo.videoURL == nil, let artworkImage {
+                        .frame(width: size.width, height: size.height)
+                        .scaleEffect(1.35)
+                        .blur(radius: 70)
+                        .saturation(1.25)
+                } else if let cover = motionCover.cover {
+                    LoopingVideo(url: cover.url,
+                                 playing: player.isPlaying && player.showNowPlaying,
+                                 onReady: {})
+                        .frame(width: size.width, height: size.height)
+                        .scaleEffect(1.35)
+                        .blur(radius: 70)
+                        .saturation(1.25)
+                } else if let artworkImage {
                     Image(platformImage: artworkImage)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
-                        .frame(width: size.width, height: size.height * 0.54)
-                        .clipped()
-                        .overlay(Color.black.opacity(0.25))
-                        .mask {
-                            LinearGradient(stops: [.init(color: .black, location: 0.72),
-                                                   .init(color: .clear, location: 0.98)],
-                                           startPoint: .top, endPoint: .bottom)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .frame(width: size.width, height: size.height)
+                        .scaleEffect(1.35)
+                        .blur(radius: 70)
+                        .saturation(1.25)
                 }
-                if let cover = motionCover.cover, usesPortraitLayout(size: size),
-                   !(isKTVLyrics && musicVideo.videoURL != nil) {
-                    NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying,
-                                          heightFraction: isKTVLyrics ? 0.54 : 1,
-                                          onReady: { motionCover.markReady(cover) })
-                        .opacity(immersive ? 1 : 0)
-                        .animation(.easeInOut(duration: 0.45), value: immersive)
-                        .id(cover.url)
-                        .transition(.opacity)
-                }
+                // One readability veil over the whole blurred picture,
+                // deepening toward the lyrics and controls. It spans the
+                // full height so there is no seam where it starts or ends.
+                LinearGradient(stops: [.init(color: .black.opacity(0.22), location: 0),
+                                       .init(color: .black.opacity(0.36), location: 0.45),
+                                       .init(color: .black.opacity(0.60), location: 1)],
+                               startPoint: .top, endPoint: .bottom)
             }
-            .animation(.easeInOut(duration: 0.45), value: motionCover.cover)
-            #endif
+            .frame(width: size.width, height: size.height)
+            .clipped()
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .transition(.opacity)
+        }
     }
+    #endif
 
     private var backdropConfiguration: BackdropConfiguration {
         BackdropConfiguration(
@@ -810,7 +895,13 @@ struct NowPlayingView: View {
                                            .init(color: .black, location: 1)],
                                    startPoint: .top, endPoint: .bottom)
                 }
-                .scaleEffect(x: 1.7, y: 1.22, anchor: .bottom)
+                // Run the frost past the bottom safe area to the screen
+                // edge; stopping at the controls' own bottom left a
+                // lighter band under the toolbar (home-indicator strip).
+                // The taller scale keeps the faded top edge above the
+                // progress bar after the downward shift.
+                .scaleEffect(x: 1.7, y: 1.38, anchor: .bottom)
+                .offset(y: 52)
                 .opacity(portraitControlsCollapsed ? 0 : 1)
                 .offset(y: portraitControlsCollapsed && !reducePlayerMotion ? 70 : 0)
                 .animation(portraitInterfaceAnimation(duration: 0.34), value: portraitControlsCollapsed)
@@ -1251,26 +1342,88 @@ struct NowPlayingView: View {
     /// bottom utility bar.
     private var ktvRightRail: some View {
         VStack(spacing: 12) {
-            PlayerTransportButton(icon: "backward.fill", label: "上一首",
-                                  size: 24, width: 52, height: 52,
-                                  disabled: player.isFMMode, action: player.previous)
-                .background(.white.opacity(0.14), in: Circle())
-                .contentShape(Circle())
-            PlayerPlayPauseButton(isPlaying: player.isPlaying,
-                                  isLoading: player.showsPlaybackLoading,
-                                  size: 34, width: 52, height: 52,
-                                  action: player.togglePlayPause)
-                .background(.white.opacity(0.14), in: Circle())
-                .contentShape(Circle())
-                .accessibilityIdentifier("ktvPlayPauseButton")
-            PlayerTransportButton(icon: "forward.fill", label: "下一首",
-                                  size: 24, width: 52, height: 52,
-                                  action: player.next)
-                .background(.white.opacity(0.14), in: Circle())
-                .contentShape(Circle())
+            ktvRailButton(icon: "backward.fill", label: "上一首",
+                          disabled: player.isFMMode, action: player.previous)
+                .modifier(KTVRailEntrance(index: 0, shown: ktvRailShown,
+                                          reduced: reducePlayerMotion))
+            ktvPlayPauseButton
+                .modifier(KTVRailEntrance(index: 1, shown: ktvRailShown,
+                                          reduced: reducePlayerMotion))
+            ktvRailButton(icon: "forward.fill", label: "下一首",
+                          action: player.next)
+                .modifier(KTVRailEntrance(index: 2, shown: ktvRailShown,
+                                          reduced: reducePlayerMotion))
             VocalLevelCapsule()
                 .environmentObject(player)
+                .modifier(KTVRailEntrance(index: 3, shown: ktvRailShown,
+                                          reduced: reducePlayerMotion))
         }
+        .onAppear {
+            // Entering KTV: the rail slides in from the right, staggered.
+            ktvRailShown = false
+            withAnimation(reducePlayerMotion ? nil
+                : .spring(response: 0.5, dampingFraction: 0.82)) {
+                ktvRailShown = true
+            }
+        }
+        .onDisappear { ktvRailShown = false }
+        .onChange(of: player.currentTrack?.id) { _ in
+            // Track change: a soft pulse through the rail instead of a
+            // hard state cut.
+            ktvTrackPulse += 1
+        }
+    }
+
+    /// One round rail button whose disc and glyph press together with a
+    /// spring squash and rebound, AM-style.
+    private func ktvRailButton(icon: String, label: String,
+                               disabled: Bool = false,
+                               action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 24, weight: .semibold))
+                .foregroundStyle(.white)
+                .modifier(PlayerSymbolBounce(trigger: ktvTrackPulse))
+                .frame(width: 52, height: 52)
+                .background(.white.opacity(0.14), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(KTVRailButtonStyle(reduced: reducePlayerMotion))
+        .disabled(disabled)
+        .opacity(disabled ? 0.35 : 1)
+        .animation(reducePlayerMotion ? nil : .easeInOut(duration: 0.25), value: disabled)
+        .accessibilityLabel(label)
+    }
+
+    private var ktvPlayPauseButton: some View {
+        Button(action: player.togglePlayPause) {
+            ZStack {
+                if player.showsPlaybackLoading {
+                    ProgressView().tint(.white)
+                        .transition(.scale(scale: 0.6).combined(with: .opacity))
+                } else {
+                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 30, weight: .semibold))
+                        .foregroundStyle(.white)
+                        // Play/pause glyph morphs in place.
+                        .modifier(PlayerSymbolTransition(
+                            symbol: player.isPlaying ? "pause.fill" : "play.fill"))
+                        .transition(.scale(scale: 0.6).combined(with: .opacity))
+                }
+            }
+            .frame(width: 52, height: 52)
+            .background(.white.opacity(0.14), in: Circle())
+            .contentShape(Circle())
+            .animation(reducePlayerMotion ? nil
+                : .spring(response: 0.38, dampingFraction: 0.72),
+                       value: player.isPlaying)
+            .animation(reducePlayerMotion ? nil : .easeInOut(duration: 0.25),
+                       value: player.showsPlaybackLoading)
+        }
+        .buttonStyle(KTVRailButtonStyle(reduced: reducePlayerMotion))
+        .accessibilityLabel(player.showsPlaybackLoading ? "正在加载"
+            : (player.isPlaying ? "暂停" : "播放"))
+        .accessibilityIdentifier("ktvPlayPauseButton")
     }
     #endif
 
@@ -1545,13 +1698,16 @@ struct NowPlayingView: View {
                         Spacer()
                         SingOverlayLyrics(lyricsHeight: 220, showsTrackHeader: false)
                             .padding(.trailing, 76)
+                            .id(player.currentTrack?.id)
                     }
                     .padding(.bottom, portraitControlsHeight + 10)
+                    // The rail itself is not keyed to the track, so it
+                    // stays put across songs and animates its state
+                    // changes instead of being recreated hard-cut.
                     ktvRightRail
                         .padding(.trailing, 10)
                         .padding(.bottom, portraitControlsHeight + 10)
                 }
-                .id(player.currentTrack?.id)
             } else {
                 MelismaLyricsColumn(lyrics: lyrics)
                     .id(player.currentTrack?.id)
@@ -2474,6 +2630,43 @@ private struct DesktopPlayerHandle: View {
             .accessibilityHint("向下拖动或点按以收起")
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { close() }
+    }
+}
+#endif
+
+#if os(iOS)
+/// Staggered slide-and-fade entrance for one item of the KTV right rail.
+private struct KTVRailEntrance: ViewModifier {
+    let index: Int
+    let shown: Bool
+    let reduced: Bool
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(shown ? 1 : 0)
+            .offset(x: shown || reduced ? 0 : 34)
+            .scaleEffect(shown || reduced ? 1 : 0.8)
+            .animation(reduced ? nil
+                : .spring(response: 0.5, dampingFraction: 0.82)
+                    .delay(Double(index) * 0.06),
+                       value: shown)
+    }
+}
+
+/// Press feedback for the KTV rail discs: the whole disc squashes with a
+/// spring and rebounds on release, instead of only the glyph shrinking
+/// inside a static circle.
+private struct KTVRailButtonStyle: ButtonStyle {
+    let reduced: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed && !reduced ? 0.86 : 1)
+            .brightness(configuration.isPressed ? 0.08 : 0)
+            .animation(reduced ? nil
+                : .spring(response: configuration.isPressed ? 0.22 : 0.42,
+                          dampingFraction: configuration.isPressed ? 0.7 : 0.55),
+                       value: configuration.isPressed)
     }
 }
 #endif
