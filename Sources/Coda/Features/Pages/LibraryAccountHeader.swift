@@ -239,8 +239,11 @@ struct LibraryAccountHeader: View {
 
     private func functionLabel(icon: String, title: String, count: Int?) -> some View {
         VStack(spacing: 3) {
+            // Fixed icon slot: short glyphs (ellipsis) otherwise sit
+            // lower and crowd the title while taller icons align.
             Image(systemName: icon)
                 .font(.system(size: 21, weight: .semibold))
+                .frame(height: 26)
             HStack(spacing: 3) {
                 Text(title)
                     .font(.system(size: 13, weight: .medium))
