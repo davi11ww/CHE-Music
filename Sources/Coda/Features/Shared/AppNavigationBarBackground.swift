@@ -255,8 +255,16 @@ private struct AppNavigationBarBackground: ViewModifier {
             }
             .backgroundPreferenceValue(AppTabRootTitleBoundsKey.self) { anchor in
                 GeometryReader { viewport in
+                    // The large title is lifted 36pt into the bar row,
+                    // so its bottom edge crossing the page top (0)
+                    // still leaves most of it visible in the bar —
+                    // the inline title appeared after ~5pt of scroll
+                    // and overlapped it. Only call it hidden once the
+                    // title has scrolled up through the bar row.
                     Color.clear.preference(key: AppMainTitleHiddenKey.self,
-                        value: anchor.map { viewport[$0].maxY <= 0 })
+                        value: anchor.map {
+                            viewport[$0].maxY <= -AppTabRootTitleHeader.barOverlap + 8
+                        })
                 }
             }
             .onPreferenceChange(AppMainTitleHiddenKey.self) { mainTitleHidden = $0 }
