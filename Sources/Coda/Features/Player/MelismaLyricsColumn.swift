@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Apple Music-style lyrics rendered by MelismaKit
+// (https://github.com/kmgcc/melismakit, AGPL-3.0).
+// See ThirdPartyNotices/MelismaKit.md.
+import MelismaKit
+import MelismaModel
+import SwiftUI
+
+/// Now-playing lyrics column backed by MelismaKit: word-by-word sweep,
+/// long-tone emphasis, background-vocal expansion, duet alignment,
+/// translation/romanization sub-lines and interlude dots.
+///
+/// Coda's own models stay the source of truth; this view only maps
+/// `ParsedLyrics` into a MelismaKit `LyricsDocument` and feeds the
+/// controller the player's clock. MelismaKit requires iOS 18+, which is
+/// why this fork's iOS deployment target is 18 (macOS 15 already matches).
+struct MelismaLyricsColumn: View {
+    let lyrics: ParsedLyrics
+
+    /// Only clock sampling and tap-to-seek need the player. Observing it
+    /// would re-run this body on unrelated updates; the sampling task
+    /// reads live values instead, like `AppleMusicLyricsColumn` does.
+    private var player: PlayerService { .shared }
+    @EnvironmentObject private var settings: SettingsManager
+    @Environment(\.nowPlayingLyricsPresented) private var isPresented
+    #if os(iOS)
+    @Environment(\.nowPlayingLyricsInterface) private var lyricsInterface
+    @Environment(\.nowPlayingLyricsInitialFocusPrepared) private var onInitialFocusPrepared
+    #endif
+
+    @State private var controller = LyricsController()
+    @State private var installedLyrics: ParsedLyrics?
+    @State private var lastSyncedTime: TimeInterval?
+    @State private var lastMediaDuration: TimeInterval?
+    #if os(iOS)
+    @State private var scrollAccumulation: Double = 0
+    #endif
+
+    private var configuration: LyricsConfiguration {
+        var config = LyricsConfiguration()
+        config.content.showsTranslation = settings.showLyricsTranslation
+        config.content.showsRomanization = settings.lyricsAnnotation == .romaji
+        config.content.showsRuby = settings.lyricsAnnotation == .furigana
+        config.content.preferredTranslationLanguage = "zh-Hans"
+        // Coda's now-playing page always sits on dark artwork-derived
+        // backgrounds, so keep the bright-ink palette regardless of the
+        // window appearance.
+        config.appearance.palette = .dark
+        return config
+    }
+
+    var body: some View {
+        LyricsPlayer(controller: controller, configuration: configuration)
+            .onLineTap { event in
+                // event.seekTime is on the lyric timeline; convert back to
+                // media time before handing it to the player.
+                player.seek(to: event.seekTime - player.lyricsTimeOffset)
+                controller.synchronize(
+                    time: event.seekTime,
+                    playing: player.isPlaying,
+                    rate: 1,
+                    seek: true,
+                    motion: .cascade
+                )
+                lastSyncedTime = event.seekTime
+            }
+            #if os(iOS)
+            .onUserScroll { event in
+                handleUserScroll(event)
+            }
+            #endif
+            .accessibilityIdentifier("syncedLyricsScroll")
+            .onAppear {
+                installIfNeeded()
+                #if os(iOS)
+                DispatchQueue.main.async { onInitialFocusPrepared?() }
+                #endif
+            }
+            .onChange(of: lyrics) { _ in
+                installIfNeeded()
+            }
+            .task(id: isPresented) {
+                guard isPresented else { return }
+                installIfNeeded()
+                await sampleClock()
+            }
+    }
+
+    // MARK: - Clock
+
+    /// MelismaKit extrapolates between samples, so 10 Hz sampling of the
+    /// live playback position is plenty and keeps SwiftUI out of the loop.
+    private func sampleClock() async {
+        while !Task.isCancelled {
+            let time = player.livePlaybackTime + player.lyricsTimeOffset
+            let playing = player.isPlaying
+            if let duration = mediaDuration, duration != lastMediaDuration {
+                lastMediaDuration = duration
+                controller.setMediaDuration(duration)
+            }
+            // A jump the extrapolation cannot explain is a seek (scrubber,
+            // queue change); resync immediately instead of sweeping across.
+            let jumped = lastSyncedTime.map { abs(time - $0) > 1.5 } ?? false
+            controller.synchronize(
+                time: time,
+                playing: playing,
+                rate: 1,
+                seek: jumped,
+                motion: .immediate
+            )
+            lastSyncedTime = time
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    private var mediaDuration: TimeInterval? {
+        player.duration > 0 ? player.duration : nil
+    }
+
+    #if os(iOS)
+    /// Preserve the portrait player's hide/show-controls-on-scroll
+    /// behaviour that the native scroll view used to provide.
+    private func handleUserScroll(_ event: LyricsScrollEvent) {
+        guard let lyricsInterface else { return }
+        switch event.phase {
+        case .began:
+            scrollAccumulation = 0
+        case .changed:
+            scrollAccumulation += event.delta
+            if scrollAccumulation > 200, lyricsInterface.isVisible {
+                lyricsInterface.onVisibilityChange(false)
+                scrollAccumulation = 0
+            } else if scrollAccumulation < -200, !lyricsInterface.isVisible {
+                lyricsInterface.onVisibilityChange(true)
+                scrollAccumulation = 0
+            }
+        case .ended:
+            scrollAccumulation = 0
+        @unknown default:
+            break
+        }
+    }
+    #endif
+
+    // MARK: - Document mapping
+
+    private func installIfNeeded() {
+        guard installedLyrics != lyrics else { return }
+        installedLyrics = lyrics
+        lastMediaDuration = mediaDuration
+        controller.install(
+            document: Self.document(from: lyrics, title: player.currentTrack?.name),
+            mediaDuration: mediaDuration,
+            time: player.livePlaybackTime + player.lyricsTimeOffset,
+            playing: player.isPlaying
+        )
+        lastSyncedTime = nil
+    }
+
+    static func document(from lyrics: ParsedLyrics, title: String?) -> LyricsDocument {
+        let timeline = lyrics.synchronizedLines
+        let groups: [LyricGroup] = timeline.enumerated().compactMap { index, line in
+            guard !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return nil
+            }
+            let display = lyrics.lines.indices.contains(index) ? lyrics.lines[index] : nil
+            let nextTime = timeline.indices.contains(index + 1) ? timeline[index + 1].time : nil
+            let main = melismaLine(
+                from: line,
+                display: display,
+                nextLineTime: nextTime
+            )
+            let background = line.backgroundVocal.map { vocal in
+                melismaBackgroundLine(from: vocal, agent: line.agent)
+            }
+            return LyricGroup(main: main, background: background)
+        }
+        let wordTimed = timeline.contains { !$0.syllables.isEmpty }
+        return LyricsDocument(
+            groups: groups,
+            title: title,
+            declaredTimingMode: wordTimed ? .word : .line
+        )
+    }
+
+    private static func melismaLine(
+        from line: TimedLyricLine,
+        display: LyricLine?,
+        nextLineTime: TimeInterval?
+    ) -> MelismaModel.LyricLine {
+        let start = max(0, line.time)
+        let syllableEnd = line.syllables.map(\.endTime).max()
+        let authoredEnd = line.duration.map { start + max(0, $0) } ?? syllableEnd
+        let end = authoredEnd ?? nextLineTime ?? (start + 5)
+        let range = LyricRange(start, max(end, start))
+
+        var translations: [LyricTextLayer] = []
+        if let translation = line.translation ?? display?.translation,
+           !translation.isEmpty {
+            translations.append(LyricTextLayer(language: "zh-Hans", text: translation))
+        }
+        var romanizations: [LyricTextLayer] = []
+        if !line.romanizationSyllables.isEmpty {
+            romanizations.append(LyricTextLayer(
+                language: "ja-Latn",
+                words: line.romanizationSyllables.map {
+                    MelismaModel.LyricWord(
+                        text: $0.text,
+                        range: LyricRange(max(0, $0.startTime), max($0.endTime, $0.startTime))
+                    )
+                }
+            ))
+        } else if let romanization = line.romanization ?? display?.romaji,
+                  !romanization.isEmpty {
+            romanizations.append(LyricTextLayer(language: "ja-Latn", text: romanization))
+        }
+
+        let isDuet = line.agent?.alignment == .flipped
+        let agent = line.agent?.identifier ?? ""
+
+        let mainWords = line.syllables.isEmpty
+            ? [MelismaModel.LyricWord(text: line.text, range: range)]
+            : words(from: line.syllables, furigana: display?.furigana)
+        return MelismaModel.LyricLine(
+            range: range,
+            words: mainWords,
+            translations: translations,
+            romanizations: romanizations,
+            isWordTimed: !line.syllables.isEmpty,
+            isDuet: isDuet,
+            agent: agent,
+            isEndEstimated: authoredEnd == nil
+        )
+    }
+
+    private static func melismaBackgroundLine(
+        from vocal: LyricBackgroundVocal,
+        agent: LyricAgent?
+    ) -> MelismaModel.LyricLine {
+        let start = max(0, vocal.time)
+        let syllableEnd = vocal.syllables.map(\.endTime).max()
+        let end = vocal.duration.map { start + max(0, $0) } ?? syllableEnd ?? (start + 5)
+        let range = LyricRange(start, max(end, start))
+        var translations: [LyricTextLayer] = []
+        if let translation = vocal.translation, !translation.isEmpty {
+            translations.append(LyricTextLayer(language: "zh-Hans", text: translation))
+        }
+        let backgroundWords = vocal.syllables.isEmpty
+            ? [MelismaModel.LyricWord(text: vocal.text, range: range)]
+            : words(from: vocal.syllables, furigana: nil)
+        return MelismaModel.LyricLine(
+            range: range,
+            words: backgroundWords,
+            translations: translations,
+            isWordTimed: !vocal.syllables.isEmpty,
+            isBackground: true,
+            agent: agent?.identifier ?? ""
+        )
+    }
+
+    /// Map timed syllables to MelismaKit words, attaching furigana ruby to
+    /// the syllable that completes each annotated segment when the segment
+    /// boundaries line up with syllable boundaries.
+    private static func words(
+        from syllables: [LyricSyllable],
+        furigana: [RubySegment]?
+    ) -> [MelismaModel.LyricWord] {
+        var rubyBySyllable: [Int: RubySyllable] = [:]
+        if let furigana {
+            var syllableIndex = 0
+            for segment in furigana {
+                var accumulated = ""
+                var lastIndex: Int?
+                while syllableIndex < syllables.count, accumulated.count < segment.text.count {
+                    accumulated += syllables[syllableIndex].text
+                    lastIndex = syllableIndex
+                    syllableIndex += 1
+                }
+                if accumulated == segment.text, let ruby = segment.ruby, let lastIndex {
+                    let syllable = syllables[lastIndex]
+                    rubyBySyllable[lastIndex] = RubySyllable(
+                        text: ruby,
+                        range: LyricRange(
+                            max(0, syllable.startTime),
+                            max(syllable.endTime, syllable.startTime)
+                        )
+                    )
+                }
+            }
+        }
+        return syllables.enumerated().map { index, syllable in
+            MelismaModel.LyricWord(
+                text: syllable.text,
+                range: LyricRange(
+                    max(0, syllable.startTime),
+                    max(syllable.endTime, syllable.startTime)
+                ),
+                ruby: rubyBySyllable[index].map { [$0] } ?? []
+            )
+        }
+    }
+}

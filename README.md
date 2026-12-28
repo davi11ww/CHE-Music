@@ -9,7 +9,7 @@
 <p align="center">面向 Mac、iPhone 与 iPad 的原生 SwiftUI 音乐客户端。</p>
 
 <p align="center">
-  macOS 15+ · iOS / iPadOS 16+ · 开源免费
+  macOS 15+ · iOS / iPadOS 18+ · 开源免费
 </p>
 
 <p align="center">

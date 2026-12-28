@@ -24,6 +24,7 @@
 | [Mintcolour/bodian-music-api](https://github.com/Mintcolour/bodian-music-api)（提取自 [chthollyphile/folia-major](https://github.com/chthollyphile/folia-major)） | 0.1.2 | AGPL-3.0 | `Core/Decryption/LyricDecryption.swift`（`lrcx` 逐字时间还原） | [Bodian.md](Bodian.md) |
 | [sodahub-org/sodam](https://github.com/sodahub-org/sodam) | `a378433` | 见上游 NOTICE | `Features/Home/QishuiModeIcons` 图标 | [Qishui-API.md](Qishui-API.md) |
 | [lucide-icons/lucide](https://github.com/lucide-icons/lucide) | — | ISC | 播放器、歌词、收藏等按钮图标 | [Lucide.md](Lucide.md) |
+| [kmgcc/melismakit](https://github.com/kmgcc/melismakit) | 1.0.0 起（SPM） | AGPL-3.0-only | 正在播放页歌词渲染（`Features/Player/MelismaLyricsColumn.swift` 映射 Coda 歌词模型） | [MelismaKit.md](MelismaKit.md) |
 
 插件系统沿用了 [chthollyphile/folia-major](https://github.com/chthollyphile/folia-major)（AGPL-3.0）Folium 2 音源模组的能力 id、成员名与数据形状（`Core/Plugins`、`PluginSDK`）。
 

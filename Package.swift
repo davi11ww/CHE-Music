@@ -37,19 +37,27 @@ let cltTestingLinkerSettings: [LinkerSetting] = cltHasTesting
 let package = Package(
     name: "Coda",
     defaultLocalization: "zh-Hans",
-    platforms: [.macOS("15.0"), .iOS("16.0")],
+    // MelismaKit (Apple Music-style lyrics) requires iOS 18+; a Swift module
+    // built for iOS 18 cannot be imported by an iOS 16 deployment target, so
+    // this fork raises the iOS floor to 18. macOS stays at 15.
+    platforms: [.macOS("15.0"), .iOS("18.0")],
     products: [
         .executable(name: "Coda", targets: ["CodaLauncher"]),
         .library(name: "CodaCore", targets: ["CodaCore"]),
     ],
     dependencies: [
         .package(url: "https://github.com/sparkle-project/Sparkle", from: "2.9.5"),
+        // Apple Music-style animated lyrics. AGPL-3.0, same as Coda;
+        // see ThirdPartyNotices/MelismaKit.md.
+        .package(url: "https://github.com/kmgcc/melismakit.git", from: "1.0.0"),
     ],
     targets: [
         .target(
             name: "CodaCore",
             dependencies: [
                 .product(name: "Sparkle", package: "Sparkle", condition: .when(platforms: [.macOS])),
+                .product(name: "MelismaKit", package: "melismakit"),
+                .product(name: "MelismaModel", package: "melismakit"),
             ],
             path: "Sources/Coda",
             exclude: ["Resources"],

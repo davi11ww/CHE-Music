@@ -1338,7 +1338,9 @@ struct NowPlayingView: View {
     @ViewBuilder
     private var lyricsColumn: some View {
         if let lyrics = player.lyrics, !lyrics.isEmpty {
-            AppleMusicLyricsColumn(lyrics: lyrics)
+            // MelismaKit renders the Apple Music-style lyric animation
+            // (word sweep, long-tone glow, background vocals, duets).
+            MelismaLyricsColumn(lyrics: lyrics)
                 .id(player.currentTrack?.id)
         } else if player.lyrics?.isInstrumental == true {
             VStack(spacing: 10) {
