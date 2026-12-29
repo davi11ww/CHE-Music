@@ -20,9 +20,11 @@ struct ProfileDetailPage<Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
 
     init(artworkBackdropURL: String? = nil, usesArtworkBackdrop: Bool = false,
+         transparentBackground: Bool = false,
          @ViewBuilder content: @escaping () -> Content) {
         self.artworkBackdropURL = artworkBackdropURL
         self.usesArtworkBackdrop = usesArtworkBackdrop
+        self.transparentBackground = transparentBackground
         self.content = content
     }
 
