@@ -123,31 +123,71 @@ private struct AggregateFeaturedRow: View, Equatable {
                 .font(Theme.Typography.sectionTitle.bold())
                 .accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, phoneLayout.contentInset)
-            HorizontalPagingScrollView(itemCount: slots.count, resetKey: resetKey,
-                                       pageSize: 10, horizontalInset: phoneLayout.contentInset,
-                                       spacing: Theme.Spacing.control,
-                                       paginatesLocally: false) { visibleCount in
-                LazyHStack(spacing: Theme.Spacing.control) {
-                    ForEach(slots.prefix(visibleCount)) { slot in
-                        if let feature = slot.feature {
-                            AggregateFeatureCard(feature: feature)
-                                .equatable()
-                        } else {
-                            SkeletonView(cornerRadius: Theme.Radius.cover)
-                                .frame(width: FeaturedCard.width, height: FeaturedCard.height)
-                                .accessibilityElement(children: .ignore)
-                                .accessibilityLabel("正在加载推荐卡片")
-                        }
-                    }
-                }
-                .frame(height: FeaturedCard.height)
-            } placeholder: {
-                EmptyView()
-            }
-            .compatScrollClipDisabled()
+            LoopingFeaturedScroll(slots: slots, inset: phoneLayout.contentInset)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("aggregateFeaturedRow")
+    }
+}
+
+/// 「专属精选推荐」横滑无缝循环：卡片序列复制三份，从中间一份起步，
+/// 滑出中间区间就无感跳回等价位置——尾接头、头接尾，不回弹不重播。
+private struct LoopingFeaturedScroll: View {
+    let slots: [AggregateFeatureSlot]
+    let inset: CGFloat
+    @State private var position = ScrollPosition()
+    @State private var centered = false
+
+    private var pitch: CGFloat { FeaturedCard.width + Theme.Spacing.control }
+    private var sequenceWidth: CGFloat { pitch * CGFloat(max(slots.count, 1)) }
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(spacing: Theme.Spacing.control) {
+                ForEach(0..<3, id: \.self) { copy in
+                    ForEach(slots) { slot in
+                        card(slot).id("\(copy)-\(slot.id)")
+                    }
+                }
+            }
+            .padding(.horizontal, inset)
+            .frame(height: FeaturedCard.height)
+            .scrollTargetLayout()
+        }
+        .scrollPosition($position)
+        .scrollTargetBehavior(.viewAligned)
+        .compatScrollClipDisabled()
+        .onAppear {
+            guard !centered else { return }
+            centered = true
+            position.scrollTo(x: sequenceWidth)
+        }
+        .onChange(of: slots.count) { _, _ in
+            position.scrollTo(x: sequenceWidth)
+        }
+        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+            geometry.contentOffset.x
+        } action: { _, offset in
+            // Recenter by exactly one sequence: the visible cards are
+            // identical, so the jump is invisible even mid-fling.
+            if offset < sequenceWidth * 0.5 {
+                position.scrollTo(x: offset + sequenceWidth)
+            } else if offset > sequenceWidth * 1.5 {
+                position.scrollTo(x: offset - sequenceWidth)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func card(_ slot: AggregateFeatureSlot) -> some View {
+        if let feature = slot.feature {
+            AggregateFeatureCard(feature: feature).equatable()
+        } else {
+            SkeletonView(cornerRadius: Theme.Radius.cover)
+                .frame(width: FeaturedCard.width, height: FeaturedCard.height)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("正在加载推荐卡片")
+        }
     }
 }
 
@@ -239,8 +279,8 @@ private struct AggregateSection: Identifiable, Equatable {
         case loading(title: String)
         case songs([Track], title: String, page: AggregatePage)
         case scenes([QishuiListeningScene], isLoading: Bool)
-        case playlists([PlaylistSummary], slot: HomeDiscoverySlot)
-        case albums([AlbumSummary])
+        case playlists([PlaylistSummary], slot: HomeDiscoverySlot, longCards: Bool = false)
+        case albums([AlbumSummary], longCards: Bool = false)
         case artists([ArtistSummary])
     }
 
@@ -252,12 +292,52 @@ private struct AggregateSection: Identifiable, Equatable {
         lhs.id == rhs.id && lhs.home === rhs.home && lhs.content == rhs.content
     }
 
-    /// Qishui's listening modes, every platform's songs, then playlists, then albums and artists.
+    /// 一排专辑、一排歌曲交替往下；推荐歌手提前，不再沉底；靠后的
+    /// 专辑/歌单排换成长卡片（QQ 音乐专属乐流式竖长大卡）。
     /// `featured` playlists already have a card in the first row.
     @MainActor
     static func all(in homes: [AggregateProviderHome], featured: Set<Int>) -> [AggregateSection] {
         let sections = homes.flatMap { modules(of: $0, featured: featured) }
-        return (0...4).flatMap { group in sections.filter { $0.group == group } }
+            .filter { !$0.mentionsDataUsage }
+        func pick(_ match: (Content) -> Bool) -> [AggregateSection] {
+            sections.filter { match($0.content) }
+        }
+        var albums = pick { if case .albums = $0 { true } else { false } }
+        var songs = pick { if case .songs = $0 { true } else { false } }
+        var playlists = pick { if case .playlists = $0 { true } else { false } }
+        var artists = pick { if case .artists = $0 { true } else { false } }
+        let rest = pick {
+            switch $0 {
+            case .scenes, .failure, .loading: true
+            default: false
+            }
+        }
+        // Later album/playlist rows become long cards.
+        albums = albums.enumerated().map { index, section in
+            guard index >= 1, case .albums(let items, _) = section.content else { return section }
+            return AggregateSection(id: section.id, home: section.home,
+                                    content: .albums(items, longCards: true))
+        }
+        playlists = playlists.enumerated().map { index, section in
+            guard index >= 1, case .playlists(let items, let slot, _) = section.content else { return section }
+            return AggregateSection(id: section.id, home: section.home,
+                                    content: .playlists(items, slot: slot, longCards: true))
+        }
+        var ordered: [AggregateSection] = []
+        ordered += rest.filter { if case .scenes = $0.content { true } else { false } }
+        // 专辑 → 歌曲 → 歌手 → 歌单 → 歌曲 → 专辑 → 歌单(长卡) …
+        var round = 0
+        while !albums.isEmpty || !songs.isEmpty || !playlists.isEmpty || !artists.isEmpty {
+            if !albums.isEmpty { ordered.append(albums.removeFirst()) }
+            if !songs.isEmpty { ordered.append(songs.removeFirst()) }
+            if round == 0, !artists.isEmpty { ordered.append(artists.removeFirst()) }
+            if !playlists.isEmpty { ordered.append(playlists.removeFirst()) }
+            if !songs.isEmpty { ordered.append(songs.removeFirst()) }
+            round += 1
+        }
+        ordered += artists
+        ordered += rest.filter { if case .scenes = $0.content { false } else { true } }
+        return ordered
     }
 
     /// Sections of one kind are equally tall.
@@ -269,6 +349,16 @@ private struct AggregateSection: Identifiable, Equatable {
         case .playlists: return "home-playlists"
         case .albums: return "home-albums"
         case .artists: return "home-artists"
+        }
+    }
+
+    /// 「播放所需流量」一类文案不进推荐页。
+    var mentionsDataUsage: Bool {
+        switch content {
+        case .songs(_, let title, _), .loading(let title), .failure(let title, _):
+            title.contains("流量")
+        case .playlists, .albums, .artists, .scenes:
+            false
         }
     }
 
@@ -346,8 +436,12 @@ private struct AggregateSectionView: View, Equatable {
             case .failure(let title, let message): failure(title, message: message)
             case .loading(let title): loading(title)
             case .songs(let tracks, let title, let page): songs(tracks, title: title, page: page)
-            case .playlists(let playlists, let slot): playlistShelf(playlists, slot: slot)
-            case .albums(let albums): albumShelf(albums)
+            case .playlists(let playlists, let slot, let longCards):
+                if longCards { longCardShelf(playlists: playlists, slot: slot) }
+                else { playlistShelf(playlists, slot: slot) }
+            case .albums(let albums, let longCards):
+                if longCards { longCardShelf(albums: albums) }
+                else { albumShelf(albums) }
             case .artists(let artists): artistShelf(artists)
             }
         }
@@ -390,6 +484,51 @@ private struct AggregateSectionView: View, Equatable {
                 }
                 .buttonStyle(.interactiveCard)
             }
+        }
+    }
+
+
+    /// 竖长大卡（QQ 音乐专属乐流式）：两列，封面在上、标题/副标题在下，
+    /// 右下角播放钮，整卡可点进详情。
+    private func longCardShelf(playlists: [PlaylistSummary], slot: HomeDiscoverySlot) -> some View {
+        VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
+            AggregateSectionHeader(provider: provider, title: provider.homeTitle(for: slot)) {
+                openDestination(.aggregate(.discovery(provider, slot)))
+            }
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: Theme.Spacing.control),
+                                GridItem(.flexible(), spacing: Theme.Spacing.control)],
+                      spacing: Theme.Spacing.control) {
+                ForEach(Array(playlists.prefix(6))) { playlist in
+                    NavigationLink(value: Destination.playlist(playlist.id)) {
+                        HomeLongCard(coverURL: playlist.coverURL?.resizedImageURL(512),
+                                     title: playlist.name,
+                                     subtitle: playlist.copywriter ?? playlist.creator?.nickname
+                                         ?? (playlist.trackCount > 0 ? "\(playlist.trackCount) 首" : nil))
+                    }
+                    .buttonStyle(.interactiveCard)
+                }
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+        }
+    }
+
+    private func longCardShelf(albums: [AlbumSummary]) -> some View {
+        VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
+            AggregateSectionHeader(provider: provider, title: String(localized: "新碟上架")) {
+                openDestination(.aggregate(.albums(provider)))
+            }
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: Theme.Spacing.control),
+                                GridItem(.flexible(), spacing: Theme.Spacing.control)],
+                      spacing: Theme.Spacing.control) {
+                ForEach(Array(albums.prefix(6))) { album in
+                    NavigationLink(value: Destination.album(album.id)) {
+                        HomeLongCard(coverURL: album.picUrl?.resizedImageURL(512),
+                                     title: album.name, subtitle: album.artistName)
+                    }
+                    .buttonStyle(.interactiveCard)
+                }
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
         }
     }
 
@@ -440,6 +579,47 @@ private struct AggregateSectionView: View, Equatable {
             .frame(maxWidth: .infinity, minHeight: 64)
             .padding(.horizontal, Theme.Layout.contentInset)
         }
+    }
+}
+
+/// One long recommendation card: tall cover, title and subtitle below,
+/// play glyph on the cover's corner.
+private struct HomeLongCard: View {
+    let coverURL: URL?
+    let title: String
+    let subtitle: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack(alignment: .bottomTrailing) {
+                CachedAsyncImage(url: coverURL)
+                    .aspectRatio(0.92, contentMode: .fill)
+                    .frame(maxWidth: .infinity)
+                    .clipped()
+                Image(systemName: "play.circle.fill")
+                    .font(.system(size: 30))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                    .padding(10)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 52, alignment: .topLeading)
+            .padding(12)
+        }
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 }
 
