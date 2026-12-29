@@ -47,6 +47,7 @@ private struct QishuiSceneShelf: View {
         var mode: String?
         var isPending = false
         var isPlaying = false
+        var trackLine: String?
     }
 
     private var height: CGFloat {
@@ -62,9 +63,14 @@ private struct QishuiSceneShelf: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("qishuiListeningModes")
-        .onReceive(player.$pendingQishuiScene.combineLatest(player.$source, player.$isPlaying)
-            .map { pending, source, isPlaying in Self.playback(pending: pending, source: source, isPlaying: isPlaying) }
+        .onReceive(player.$pendingQishuiScene.combineLatest(player.$source, player.$isPlaying, player.$currentTrack)
+            .map { pending, source, isPlaying, track in
+                var value = Self.playback(pending: pending, source: source, isPlaying: isPlaying)
+                if let track { value.trackLine = "\(track.name)-\(track.artistNames)" }
+                return value
+            }
             .removeDuplicates()) { playback = $0 }
+        .animation(.spring(response: 0.5, dampingFraction: 0.85), value: playback.mode)
     }
 
     private var shelf: some View {
@@ -73,6 +79,13 @@ private struct QishuiSceneShelf: View {
                                           horizontalInset: Theme.Layout.contentInset,
                                           spacing: Self.spacing, paginatesLocally: false) { visibleCount in
             LazyHStack(alignment: .top, spacing: Self.spacing) {
+                // Selecting a mode shifts the cards right and the freed
+                // space shows "所选模式：歌曲-艺人", following playback.
+                if let mode = playback.mode,
+                   let scene = scenes.first(where: { $0.mode == mode }) {
+                    selectedModeCard(scene)
+                        .transition(.move(edge: .leading).combined(with: .opacity))
+                }
                 ForEach(0..<visibleCount, id: \.self) { column in
                     VStack(spacing: Self.spacing) {
                         ForEach(scenes.dropFirst(column * Self.rows).prefix(Self.rows)) { scene in card(scene) }
@@ -103,6 +116,34 @@ private struct QishuiSceneShelf: View {
             .padding(.horizontal, Theme.Layout.contentInset)
         }
         .compatScrollClipDisabled()
+    }
+
+    private func selectedModeCard(_ scene: QishuiListeningScene) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: playback.isPlaying ? "waveform" : "pause.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("所选模式")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            Text(scene.title)
+                .font(.system(size: 22, weight: .bold))
+                .lineLimit(1)
+            Text(playback.trackLine ?? "正在为你挑选歌曲…")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .padding(16)
+        .frame(width: 190, height: height, alignment: .topLeading)
+        .background(.ultraThinMaterial,
+                    in: RoundedRectangle(cornerRadius: ListeningModeCard.cornerRadius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: ListeningModeCard.cornerRadius, style: .continuous)
+                .strokeBorder(.primary.opacity(0.10), lineWidth: 0.8)
+        }
     }
 
     private func card(_ scene: QishuiListeningScene) -> some View {

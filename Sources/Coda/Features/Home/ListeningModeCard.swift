@@ -60,16 +60,19 @@ struct ListeningModeCard: View, Equatable {
     /// the shelf drop frames.
     private func face(side: CGFloat, shape: RoundedRectangle) -> some View {
         ZStack(alignment: .bottomLeading) {
-            ListeningModeBackdrop.image(of: mode)
-                .resizable()
-                .interpolation(.high)
+            // Black-and-white theme: no mood colours. Idle cards are
+            // dark gray glass; the selected mode inverts to white.
+            LinearGradient(colors: isCurrent
+                               ? [Color.white, Color(white: 0.88)]
+                               : [Color(white: 0.20), Color(white: 0.10)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
                 .frame(width: side, height: side)
             icon
                 .renderingMode(.template)
                 .resizable()
                 .scaledToFit()
                 .frame(width: 34 * scale, height: 34 * scale)
-                .shadow(color: .black.opacity(0.18), radius: 3, y: 1)
+
                 .padding(11 * scale)
                 .frame(width: side, height: side, alignment: .topLeading)
                 .accessibilityHidden(true)
@@ -78,21 +81,17 @@ struct ListeningModeCard: View, Equatable {
                 .lineLimit(2)
                 .minimumScaleFactor(0.8)
                 .multilineTextAlignment(.leading)
-                .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
+
                 .padding(.horizontal, 12 * scale)
                 .padding(.bottom, 11 * scale)
         }
-        .foregroundStyle(.white)
+        .foregroundStyle(isCurrent ? Color.black : Color.white)
         .frame(width: side, height: side)
         .clipShape(shape)
         .overlay {
             shape.strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
             // Inset, so the ring also reads against a light page.
-            if isCurrent {
-                RoundedRectangle(cornerRadius: Self.cornerRadius - 3, style: .continuous)
-                    .strokeBorder(.white.opacity(0.9), lineWidth: 1.5)
-                    .padding(3)
-            }
+
         }
         .drawingGroup()
     }
@@ -103,12 +102,12 @@ struct ListeningModeCard: View, Equatable {
         case .idle:
             EmptyView()
         case .loading:
-            ProgressView().controlSize(.small).tint(.white)
+            ProgressView().controlSize(.small).tint(isCurrent ? .black : .white)
                 #if os(macOS)
                 .colorScheme(.dark)
                 #endif
         case .current(let isPlaying):
-            PlayingIndicator(animating: isPlaying, color: .white)
+            PlayingIndicator(animating: isPlaying, color: isCurrent ? .black : .white)
         }
     }
 }
