@@ -300,13 +300,17 @@ struct NowPlayingView: View {
             // layer left a visible boundary where the blur ran out.
             ZStack {
                 if let mvURL = musicVideo.videoURL {
+                    // Rendered small, scaled up, then blurred: the
+                    // blur pass costs a fraction of the full-screen
+                    // one and looks identical under an 85pt-equivalent
+                    // blur. Shares the card's decoder (see MusicVideo).
                     SyncedMusicVideoView(url: mvURL,
                                          playing: player.isPlaying && player.showNowPlaying,
                                          position: { player.livePlaybackTime + musicVideo.syncOffset },
                                          loops: musicVideo.loopsPreview)
-                        .frame(width: size.width + 320, height: size.height + 320)
-                        .scaleEffect(1.35)
-                        .blur(radius: 85)
+                        .frame(width: 180, height: 320)
+                        .scaleEffect(max(size.width / 180, size.height / 320) * 1.35)
+                        .blur(radius: 28)
                         .saturation(1.25)
                 } else if let cover = motionCover.cover {
                     LoopingVideo(url: cover.url,

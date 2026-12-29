@@ -95,19 +95,45 @@ struct SyncedMusicVideoView: UIViewRepresentable {
         private var wantsPlaying = false
         private var loopsPreview = false
 
+        /// One decoder per URL, shared by every layer showing it: the
+        /// KTV card and its blurred backdrop used to decode the same
+        /// MV twice, which is what dropped frames.
+        private static var sharedPlayers: [URL: (player: AVPlayer, layers: Int)] = [:]
+
         func configure(url: URL) {
             guard url != currentURL else { return }
+            releaseShared()
             currentURL = url
-            let item = AVPlayerItem(url: url)
-            item.preferredForwardBufferDuration = 8
-            let player = AVPlayer(playerItem: item)
-            player.isMuted = true
-            player.automaticallyWaitsToMinimizeStalling = true
+            let player: AVPlayer
+            if var entry = Self.sharedPlayers[url] {
+                entry.layers += 1
+                Self.sharedPlayers[url] = entry
+                player = entry.player
+            } else {
+                let item = AVPlayerItem(url: url)
+                item.preferredForwardBufferDuration = 8
+                item.preferredPeakBitRate = 4_000_000
+                player = AVPlayer(playerItem: item)
+                player.isMuted = true
+                player.automaticallyWaitsToMinimizeStalling = true
+                Self.sharedPlayers[url] = (player, 1)
+            }
             self.player = player
             playerLayer.player = player
             playerLayer.videoGravity = .resizeAspectFill
             playerLayer.backgroundColor = UIColor.black.cgColor
             startSyncTimer()
+        }
+
+        private func releaseShared() {
+            guard let currentURL, var entry = Self.sharedPlayers[currentURL] else { return }
+            entry.layers -= 1
+            if entry.layers <= 0 {
+                entry.player.pause()
+                Self.sharedPlayers[currentURL] = nil
+            } else {
+                Self.sharedPlayers[currentURL] = entry
+            }
         }
 
         func sync(playing: Bool, loops: Bool, position: @escaping () -> TimeInterval) {
@@ -140,7 +166,8 @@ struct SyncedMusicVideoView: UIViewRepresentable {
             }
             if abs(current - target) > 1.2 {
                 player.seek(to: CMTime(seconds: max(0, target), preferredTimescale: 600),
-                            toleranceBefore: .zero, toleranceAfter: .zero)
+                            toleranceBefore: CMTime(seconds: 0.5, preferredTimescale: 600),
+                            toleranceAfter: CMTime(seconds: 0.5, preferredTimescale: 600))
             }
             if wantsPlaying, player.rate == 0 {
                 player.play()
@@ -152,7 +179,7 @@ struct SyncedMusicVideoView: UIViewRepresentable {
         func teardown() {
             syncTimer?.invalidate()
             syncTimer = nil
-            player?.pause()
+            releaseShared()
             player = nil
             currentURL = nil
         }
@@ -176,10 +203,63 @@ enum MusicVideoLookup {
 
     static func find(title: String, artist: String,
                      duration: TimeInterval, neteaseMVID: Int) async -> Result? {
+        // NetEase's own MV catalog first: full-length, direct mp4, and
+        // the Chinese catalog YouTube often misses. Then YouTube, then
+        // Apple's 30-second preview as the picture fallback.
+        if let full = await neteaseMV(title: title, artist: artist,
+                                      duration: duration, mvID: neteaseMVID) {
+            return full
+        }
         if let full = await youtubeMV(title: title, artist: artist, duration: duration) {
             return full
         }
         return await applePreview(title: title, artist: artist)
+    }
+
+    // MARK: - NetEase MV (full-length)
+
+    private static func neteaseMV(title: String, artist: String,
+                                  duration: TimeInterval, mvID: Int) async -> Result? {
+        var ids: [Int] = mvID > 0 ? [mvID] : []
+        if ids.isEmpty,
+           let json = try? await WeAPI.call("cloudsearch/get/web", [
+               "s": "\(title) \(artist)", "type": 1004, "offset": 0,
+               "total": true, "limit": 8,
+           ]),
+           let mvs = (json["result"] as? [String: Any])?["mvs"] as? [[String: Any]] {
+            for mv in mvs {
+                guard let id = (mv["id"] as? NSNumber)?.intValue,
+                      let name = mv["name"] as? String,
+                      matches(candidateTitle: name,
+                              candidateArtist: mv["artistName"] as? String ?? "",
+                              title: title, artist: artist)
+                else { continue }
+                let seconds = ((mv["duration"] as? NSNumber)?.doubleValue ?? 0) / 1000
+                if duration > 0, seconds > 0, seconds - duration > 90 || duration - seconds > 15 {
+                    continue
+                }
+                ids.append(id)
+                break
+            }
+        }
+        for id in ids {
+            guard let json = try? await WeAPI.call("mv/detail", ["id": "\(id)"]),
+                  let data = json["data"] as? [String: Any],
+                  let brs = data["brs"] as? [String: Any] else { continue }
+            // Highest rendition up to 1080p; keys are heights as strings.
+            let renditions = brs.compactMap { key, value -> (Int, URL)? in
+                guard let height = Int(key), let text = value as? String,
+                      let url = URL(string: text) else { return nil }
+                return (height, url)
+            }.sorted { $0.0 > $1.0 }
+            if let best = renditions.first(where: { $0.0 <= 1080 }) ?? renditions.first {
+                let seconds = ((data["duration"] as? NSNumber)?.doubleValue ?? 0) / 1000
+                let diff = duration > 0 && seconds > 0 ? seconds - duration : 0
+                return Result(url: best.1, loopsPreview: false,
+                              syncOffset: diff > 15 ? diff * 0.7 : 0)
+            }
+        }
+        return nil
     }
 
     // MARK: - Matching helpers

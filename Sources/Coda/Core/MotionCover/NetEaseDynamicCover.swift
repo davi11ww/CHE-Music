@@ -81,10 +81,18 @@ extension MotionCoverFetcher {
         return candidates.max { $0.score < $1.score }?.url
     }
 
-    /// One weapi call: double AES-CBC with a random secret, the secret
-    /// RSA-encrypted (raw, reversed) under NetEase's public modulus —
-    /// the same scheme the NetEase plugin uses through `PluginCrypto`.
     private func weapi(_ path: String, _ payload: [String: Any]) async throws -> [String: Any]? {
+        try await WeAPI.call(path, payload, session: session)
+    }
+}
+
+/// NetEase weapi: double AES-CBC with a random secret, the secret
+/// RSA-encrypted (raw, reversed) under NetEase's public modulus — the
+/// same scheme the NetEase plugin uses through `PluginCrypto`.
+/// Shared by the dynamic-cover and MV lookups.
+enum WeAPI {
+    static func call(_ path: String, _ payload: [String: Any],
+                     session: URLSession = .shared) async throws -> [String: Any]? {
         var body = payload
         body["csrf_token"] = ""
         let text = String(decoding: try JSONSerialization.data(withJSONObject: body), as: UTF8.self)

@@ -2,13 +2,14 @@ import QuartzCore
 import SwiftUI
 
 enum IOSTab: Hashable {
-    case home, search, library
+    case home, picks, search, library
 }
 
 extension IOSTab {
     /// Bottom navigation order shared by iPhone and compact windows.
     static let barItems: [GlassTabBar.Item] = [
         .init(tab: .home, title: "推荐", icon: "house"),
+        .init(tab: .picks, title: "精选", icon: "sparkles"),
         .init(tab: .search, title: "探索", icon: "safari"),
         .init(tab: .library, title: "音乐库", icon: NavigationSymbol.library),
     ]

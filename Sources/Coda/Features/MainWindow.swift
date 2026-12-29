@@ -120,6 +120,7 @@ struct MainWindow: View {
     @State private var leavingTabCoveredByCoverFlow = false
     @State private var slideCount = 0
     @State private var homePath: [Destination] = []
+    @State private var picksPath: [Destination] = []
     @State private var searchPath: [Destination] = []
     @State private var libraryPath: [Destination] = []
     @State private var searchFocusRequested = false
@@ -139,6 +140,7 @@ struct MainWindow: View {
     private func binding(for tab: IOSTab) -> Binding<[Destination]> {
         switch tab {
         case .home: return $homePath
+        case .picks: return $picksPath
         case .search: return $searchPath
         case .library: return $libraryPath
         }
@@ -203,6 +205,7 @@ struct MainWindow: View {
         stageWithLifecycle
             .onChange(of: accountSession.sessionRevision) { _ in
                 homePath = []
+                picksPath = []
                 searchPath = []
                 libraryPath = []
                 selectedTab = .home
@@ -505,6 +508,7 @@ struct MainWindow: View {
         ZStack {
             ZStack {
                 tabPage(.home, width: size.width) { HomeView() }
+                tabPage(.picks, width: size.width) { FeaturedPicksView() }
                 tabPage(.search, width: size.width) {
                     SearchView(query: "", focusRequested: $searchFocusRequested).id(accountSession.sessionRevision)
                 }
@@ -608,6 +612,7 @@ struct MainWindow: View {
         let path = binding(for: tab)
         let scrollSection: SidebarItem = switch tab {
         case .home: .home
+        case .picks: .home
         case .search: .search
         case .library: .account
         }
@@ -777,6 +782,7 @@ struct MainWindow: View {
     private func popToRoot(_ tab: IOSTab) {
         switch tab {
         case .home: homePath = []
+        case .picks: picksPath = []
         case .search: searchPath = []
         case .library: libraryPath = []
         }

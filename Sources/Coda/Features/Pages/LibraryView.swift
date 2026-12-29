@@ -92,7 +92,45 @@ struct LibraryView: View {
         }
     }
 
+    /// QQ 音乐式个人卡：头像/昵称/功能行框进一张卡，虚线下是真实数据
+    /// （最近播放、下载、关联平台数），不造会员中心一类假功能。
+    @ViewBuilder
     private var accountHeader: some View {
+        if isPhone {
+            VStack(alignment: .leading, spacing: 14) {
+                accountHeaderContent
+                Divider().overlay(.white.opacity(0.14))
+                HStack(spacing: 0) {
+                    profileStat(value: LocalPlaybackHistory.shared.records.count, label: "最近播放")
+                    profileStat(value: DownloadManager.shared.downloadedTracks.count, label: "已下载")
+                    profileStat(value: LibraryAccountEntry.enabled.count, label: "关联平台")
+                }
+            }
+            .padding(18)
+            .background(.ultraThinMaterial,
+                        in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .strokeBorder(.white.opacity(0.10), lineWidth: 0.8)
+            }
+            .shadow(color: .black.opacity(0.25), radius: 18, y: 8)
+        } else {
+            accountHeaderContent
+        }
+    }
+
+    private func profileStat(value: Int, label: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("\(value)")
+                .font(.system(size: 20, weight: .bold, design: .rounded))
+            Text(label)
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var accountHeaderContent: some View {
         LibraryAccountHeader(
             entries: LibraryAccountEntry.enabled,
             hasCloud: aggregate.hasCloud,
