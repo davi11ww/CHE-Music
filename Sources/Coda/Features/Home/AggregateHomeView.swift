@@ -584,7 +584,7 @@ private struct AggregateSectionView: View, Equatable {
 
 /// One long recommendation card: tall cover, title and subtitle below,
 /// play glyph on the cover's corner.
-private struct HomeLongCard: View {
+struct HomeLongCard: View {
     let coverURL: URL?
     let title: String
     let subtitle: String?

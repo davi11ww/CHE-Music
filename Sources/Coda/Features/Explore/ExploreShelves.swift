@@ -1,11 +1,12 @@
 import SwiftUI
 
-/// The explore page's browse content: every enabled platform's charts, then one
-/// two-row cover shelf per playlist category with all platforms' playlists.
+/// 探索页：热门向，和推荐页同一套版式（一排封面、一排歌曲交替，
+/// 靠后长卡片），但内容是榜单/热门，不是为你推荐——那是精选页的事。
 struct ExploreShelves: View {
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var aggregate = AggregateMode.shared
     @ObservedObject private var catalog = ExploreCatalog.shared
+    @StateObject private var homeModel = AggregateHomeModel.shared
 
     var body: some View {
         PageSectionStack(spacing: HomeLayout.sectionSpacing) {
@@ -13,12 +14,72 @@ struct ExploreShelves: View {
                 ExploreToplists(providers: aggregate.browsingProviders)
                     .pageSection(kind: "explore-toplists", estimatedHeight: 620)
             }
-            ForEach(catalog.categories) { category in
-                ExploreCategoryShelf(category: category)
-                    .pageSection(kind: "explore-category", estimatedHeight: 480)
+            // 一排歌单 → 一排热门歌曲 → 一排新碟 → 其余分类（长卡片）
+            ForEach(Array(catalog.categories.enumerated()), id: \.element.id) { index, category in
+                if index == 1 {
+                    ExploreHotSongs()
+                        .pageSection(kind: "explore-hot-songs", estimatedHeight: 300)
+                }
+                if index == 2 {
+                    ExploreNewAlbums(homes: homeModel.homes)
+                        .pageSection(kind: "explore-new-albums", estimatedHeight: 300)
+                }
+                ExploreCategoryShelf(category: category, longCards: index >= 3)
+                    .pageSection(kind: "explore-category", estimatedHeight: index >= 3 ? 640 : 480)
+            }
+            if catalog.categories.count < 2 {
+                ExploreHotSongs()
+                    .pageSection(kind: "explore-hot-songs", estimatedHeight: 300)
             }
         }
         .task(id: ExploreCatalog.providers) { await catalog.load() }
+    }
+}
+
+/// 热门歌曲：榜单第一名的歌，一排三行横滑。
+private struct ExploreHotSongs: View {
+    @ObservedObject private var model = HomeViewModel.aggregateToplists
+
+    private var tracks: [Track] {
+        guard let first = model.toplists.first else { return [] }
+        return model.toplistTracks[first.id] ?? []
+    }
+
+    var body: some View {
+        if !tracks.isEmpty {
+            VStack(alignment: .leading, spacing: HomeLayout.songHeaderSpacing) {
+                SectionHeader(title: "热门歌曲")
+                    .frame(maxWidth: .infinity, minHeight: HomeLayout.headerHeight, alignment: .leading)
+                    .padding(.horizontal, Theme.Layout.contentInset)
+                MusicTrackPanel(tracks: tracks, scrollsHorizontally: true,
+                                horizontalRowLimit: 3, horizontalInset: Theme.Layout.trackListInset,
+                                showsHorizontalPanel: false, showsRowSeparators: false)
+            }
+            .environment(\.denseTrackRows, true)
+        }
+    }
+}
+
+/// 新碟上架：一排专辑（目录向，非个性化）。
+private struct ExploreNewAlbums: View {
+    let homes: [AggregateProviderHome]
+
+    var body: some View {
+        ForEach(homes.filter { !$0.albums.isEmpty }) { home in
+            VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
+                AggregateSectionHeader(provider: home.provider,
+                                       title: String(localized: "新碟上架"))
+                HomeCoverShelf(items: Array(home.albums.prefix(12)),
+                               cardWidth: HomeLayout.coverSize) { album in
+                    NavigationLink(value: Destination.album(album.id)) {
+                        CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384), title: album.name,
+                                      subtitle: album.artistName, size: HomeLayout.coverSize,
+                                      cornerRadius: HomeLayout.coverCornerRadius, reservesTitleSpace: true)
+                    }
+                    .buttonStyle(.interactiveCard)
+                }
+            }
+        }
     }
 }
 
@@ -51,6 +112,7 @@ private struct ExploreToplists: View {
 
 private struct ExploreCategoryShelf: View {
     let category: ExploreCategory
+    var longCards = false
     private var phoneLayout = PhonePageLayout()
     @Environment(\.openDestination) private var openDestination
     @ObservedObject private var model: ExploreCategoryModel
@@ -83,6 +145,21 @@ private struct ExploreCategoryShelf: View {
                 Text("暂无歌单")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 120)
+            } else if longCards {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: Theme.Spacing.control),
+                                    GridItem(.flexible(), spacing: Theme.Spacing.control)],
+                          spacing: Theme.Spacing.control) {
+                    ForEach(Array(model.items.prefix(6))) { item in
+                        NavigationLink(value: Destination.playlist(item.playlist.id)) {
+                            HomeLongCard(coverURL: item.playlist.coverURL?.resizedImageURL(512),
+                                         title: item.playlist.name,
+                                         subtitle: item.playlist.copywriter
+                                             ?? item.playlist.creator?.nickname)
+                        }
+                        .buttonStyle(.interactiveCard)
+                    }
+                }
+                .padding(.horizontal, phoneLayout.contentInset)
             } else {
                 HomeCoverShelf(items: model.items, loading: pageLoading, cardWidth: cardWidth) { item in
                     NavigationLink(value: Destination.playlist(item.playlist.id)) {
