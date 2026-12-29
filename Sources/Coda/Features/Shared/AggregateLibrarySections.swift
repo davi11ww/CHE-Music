@@ -312,7 +312,12 @@ struct AggregateLibrarySections: View {
         return VStack(alignment: .leading, spacing: 2) {
             Button { toggleCollapsed(provider) } label: {
                 HStack(spacing: Theme.Spacing.small) {
-                    PlatformMark(provider: provider, size: 20)
+                    // Platform logo leading the group title, on a
+                    // subtle tile so it stays legible in both themes.
+                    PlatformMark(provider: provider, size: 22)
+                        .frame(width: 34, height: 34)
+                        .background(.primary.opacity(0.07),
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     Text(provider.name)
                         .font(Theme.Typography.sectionTitle.weight(.semibold))
                         .foregroundStyle(.primary)
