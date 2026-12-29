@@ -89,6 +89,33 @@ struct MelismaLyricsColumn: View {
         // rate on 120 Hz phones. CADisableMinimumFrameDurationOnPhone is
         // already set in Info.plist.
         config.performance.fpsCap = 120
+        // Apple Music lyric presentation, matched frame-by-frame to the
+        // reference recording: the sung line stays bright white and
+        // sharp, other rows sit dimmer and blur more with distance,
+        // rows dissolve at the top/bottom edges, the interlude dots
+        // breathe before the first line, manual browsing springs back
+        // to the sung line, and after the last line the lyrics STAY on
+        // it through the outro instead of travelling away.
+        config.behavior.outro.autoHide = false
+        config.appearance.contentOpacity = 1
+        config.appearance.inactiveRowOpacity = 0.55
+        config.effects.isBlurEnabled = true
+        config.effects.blurRadius = 1.6
+        config.effects.blurRowStep = 1.6
+        config.effects.maxBlurRadius = 6
+        config.effects.blurTransition = 0.45
+        config.effects.topEdgeFadeFraction = 0.10
+        config.effects.bottomEdgeFadeFraction = 0.16
+        config.effects.wordFadeWidth = 0.8
+        config.effects.inactiveRowScale = 0.985
+        config.layout.interludeDotScale = 1.2
+        config.layout.hidesPassedLines = false
+        if !overlayStyle {
+            config.layout.focusPosition = 0.30
+        }
+        config.motion.springDuration = 0.55
+        config.motion.springBounce = 0.35
+        config.behavior.interaction.browseResumeDelay = 3.5
         return config
     }
 
