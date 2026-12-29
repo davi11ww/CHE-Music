@@ -68,6 +68,9 @@ struct NowPlayingView: View {
     @State private var portraitLyricsExitStartedAt: ContinuousClock.Instant?
     @State private var portraitPreparedLyricsTrackID: Int?
     @State private var portraitArtworkPageFrame: CGRect = .zero
+    /// Rubber-band feedback when the KTV MV card is pulled: it follows
+    /// a little and springs back, like the system player's artwork.
+    @State private var ktvDragOffset: CGSize = .zero
     @State private var portraitControlsCollapsed = false
     @State private var portraitControlsHeight: CGFloat = 320
     @State private var portraitControlsActivityGeneration = 0
@@ -415,7 +418,26 @@ struct NowPlayingView: View {
         }
         .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
         .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
-        .allowsHitTesting(false)
+        .offset(ktvDragOffset)
+        .scaleEffect(1 + min(0.03, hypot(ktvDragOffset.width, ktvDragOffset.height) / 900))
+        .gesture(
+            DragGesture(minimumDistance: 4)
+                .onChanged { value in
+                    // Rubber band: follows at 18% with a soft cap,
+                    // never actually relocates.
+                    func band(_ v: CGFloat) -> CGFloat {
+                        let cap: CGFloat = 26
+                        return cap * tanh(v * 0.18 / cap)
+                    }
+                    ktvDragOffset = CGSize(width: band(value.translation.width),
+                                           height: band(value.translation.height))
+                }
+                .onEnded { _ in
+                    withAnimation(.spring(response: 0.45, dampingFraction: 0.72)) {
+                        ktvDragOffset = .zero
+                    }
+                }
+        )
     }
     #endif
 
@@ -1112,6 +1134,10 @@ struct NowPlayingView: View {
     private var lyricsPanelContent: some View {
         if hasLyricsColumn || player.lyrics?.isInstrumental == true {
             lyricsColumn
+                // KTV on/off crossfades like the system player.
+                .animation(reducePlayerMotion ? nil
+                           : .spring(response: 0.55, dampingFraction: 0.88),
+                           value: isKTVLyrics)
         } else {
             VStack(spacing: Theme.Spacing.control) {
                 Image(systemName: "quote.bubble")
@@ -1840,11 +1866,11 @@ struct NowPlayingView: View {
                     .transition(.opacity)
                     }
                 }
-                .animation(reducePlayerMotion ? nil : .spring(response: 0.55, dampingFraction: 0.85),
-                           value: isKTVLyrics)
+                .transition(.opacity.combined(with: .scale(scale: 0.97)))
             } else {
                 MelismaLyricsColumn(lyrics: lyrics)
                     .id(player.currentTrack?.id)
+                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
             }
             #else
             // MelismaKit renders the Apple Music-style lyric animation
