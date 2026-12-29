@@ -70,9 +70,11 @@ struct AggregateHomeView: View {
         }
         .coordinateSpace(name: "aggregateHomeScroll")
         .onPreferenceChange(HomeScrollOffsetKey.self) { value in
-            // Only the backdrop reads this; skip sub-4pt jitter so scrolling
-            // does not rebuild the page every frame.
-            if abs(value - scrollOffset) > 4 { scrollOffset = value }
+            // Only the backdrop reads this, and only coarsely (fade /
+            // parallax): quantize hard so scrolling does not rebuild
+            // the whole page every few points.
+            let quantized = (value / 60).rounded() * 60
+            if quantized != scrollOffset { scrollOffset = quantized }
         }
         .environment(\.denseTrackRows, true)
         .background {
@@ -80,8 +82,9 @@ struct AggregateHomeView: View {
             // it. The aurora lives in this page's own background: behind
             // the iOS 26 TabView it was covered by the opaque tab pages.
             ZStack(alignment: .top) {
-                AuroraBackdropView(coverURLs: model.ambientCoverURLs)
-                HomeCoverWall(coverURLs: model.ambientCoverURLs, scrollOffset: scrollOffset)
+                let urls = model.ambientCoverURLs
+                AuroraBackdropView(coverURLs: urls)
+                HomeCoverWall(coverURLs: urls, scrollOffset: scrollOffset)
             }
             .opacity(backdropShown ? 1 : 0)
             .onAppear {
@@ -141,12 +144,23 @@ private struct AggregateFeaturedRow: View, Equatable {
 private struct LoopingFeaturedScroll: View {
     let slots: [AggregateFeatureSlot]
     let inset: CGFloat
+    @Environment(\.scenePhase) private var scenePhase
     @State private var position = ScrollPosition()
     @State private var centered = false
     @State private var entered = false
-    @State private var offset: CGFloat = 0
-    @State private var lastTouch = Date.distantPast
-    @State private var touching = false
+    /// Scroll bookkeeping lives outside @State: writing state on every
+    /// geometry change rebuilt the whole home page twenty times a
+    /// second (the auto-scroll tick), saturating the main thread until
+    /// taps stopped landing — on every tab, since this tab stays
+    /// mounted. The box never invalidates the view.
+    @State private var scroll = ScrollBox()
+
+    @MainActor private final class ScrollBox {
+        var offset: CGFloat = 0
+        var lastTouch = Date.distantPast
+        var touching = false
+        var visible = false
+    }
 
     private var pitch: CGFloat { FeaturedCard.width + Theme.Spacing.control }
     private var sequenceWidth: CGFloat { pitch * CGFloat(max(slots.count, 1)) }
@@ -174,23 +188,28 @@ private struct LoopingFeaturedScroll: View {
         .scrollPosition($position)
         .compatScrollClipDisabled()
         .onAppear {
+            scroll.visible = true
             guard !centered else { return }
             centered = true
             position.scrollTo(x: sequenceWidth)
             entered = true
         }
+        .onDisappear { scroll.visible = false }
         .onScrollPhaseChange { _, phase in
-            touching = phase != .idle
-            if touching { lastTouch = Date() }
+            scroll.touching = phase != .idle
+            if scroll.touching { scroll.lastTouch = Date() }
         }
         .task {
             // Slow auto-scroll, looping seamlessly; a touch pauses it
-            // and it resumes after 3 s without interaction.
+            // and it resumes after 3 s without interaction. Cheap by
+            // design: no @State writes, a coarse tick, and it stops
+            // while the app is not active or the row is off screen.
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(50))
-                guard centered, entered, !touching,
-                      Date().timeIntervalSince(lastTouch) > 3 else { continue }
-                position.scrollTo(x: offset + 0.85)
+                try? await Task.sleep(for: .milliseconds(120))
+                guard centered, entered, scroll.visible, scenePhase == .active,
+                      !scroll.touching,
+                      Date().timeIntervalSince(scroll.lastTouch) > 3 else { continue }
+                position.scrollTo(x: scroll.offset + 2.04)
             }
         }
         .onChange(of: slots.count) { _, _ in
@@ -199,7 +218,7 @@ private struct LoopingFeaturedScroll: View {
         .onScrollGeometryChange(for: CGFloat.self) { geometry in
             geometry.contentOffset.x
         } action: { _, newOffset in
-            offset = newOffset
+            scroll.offset = newOffset
             // Recenter by exactly one sequence: the visible cards are
             // identical, so the jump is invisible even mid-fling.
             if newOffset < sequenceWidth * 0.5 {
@@ -357,9 +376,10 @@ private struct AggregateSection: Identifiable, Equatable {
                                     content: .playlists(items, slot: slot, longCards: true))
         }
         var ordered: [AggregateSection] = []
-        var scenes = rest.filter { if case .scenes = $0.content { true } else { false } }
-        // 专辑 → 歌曲 → 歌手 → 歌单 → 歌曲 → 听歌模式（整块下移，
-        // 不再顶在最上面）→ 专辑 → 歌单(长卡) …
+        let scenes = rest.filter { if case .scenes = $0.content { true } else { false } }
+        // 专辑 → 歌曲 → 歌手 → 歌单 → 歌曲 → 专辑 → 歌曲 → 歌单 …
+        // 听歌模式整块下移：排在两轮内容之后。加载中其它分区还没到
+        // 时它也沉在现有内容末尾，不顶到专属精选正下方。
         var round = 0
         while !albums.isEmpty || !songs.isEmpty || !playlists.isEmpty || !artists.isEmpty {
             if !albums.isEmpty { ordered.append(albums.removeFirst()) }
@@ -367,10 +387,9 @@ private struct AggregateSection: Identifiable, Equatable {
             if round == 0, !artists.isEmpty { ordered.append(artists.removeFirst()) }
             if !playlists.isEmpty { ordered.append(playlists.removeFirst()) }
             if !songs.isEmpty { ordered.append(songs.removeFirst()) }
-            if round == 0 { ordered += scenes; scenes = [] }
             round += 1
         }
-        ordered += scenes
+        ordered.insert(contentsOf: scenes, at: min(8, ordered.count))
         ordered += artists
         ordered += rest.filter { if case .scenes = $0.content { false } else { true } }
         return ordered

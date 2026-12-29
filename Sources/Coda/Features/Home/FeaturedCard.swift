@@ -54,16 +54,19 @@ struct FeaturedCard: View {
     }
 
     private var flowShapes: some View {
+        // Radial gradients instead of live blur filters: blurred shapes
+        // re-blur on every animation frame, and with several animated
+        // cards on screen that alone can pin the GPU.
         ZStack {
             Circle()
-                .fill(provider.palette[1].opacity(0.45))
-                .frame(width: 190, height: 190)
-                .blur(radius: 34)
+                .fill(RadialGradient(colors: [provider.palette[1].opacity(0.45), provider.palette[1].opacity(0)],
+                                     center: .center, startRadius: 0, endRadius: 130))
+                .frame(width: 260, height: 260)
                 .offset(x: flowing ? 86 : 30, y: flowing ? -118 : -158)
             Capsule()
-                .fill(provider.palette[3].opacity(0.40))
-                .frame(width: 230, height: 92)
-                .blur(radius: 36)
+                .fill(RadialGradient(colors: [provider.palette[3].opacity(0.40), provider.palette[3].opacity(0)],
+                                     center: .center, startRadius: 0, endRadius: 150))
+                .frame(width: 300, height: 160)
                 .rotationEffect(.degrees(flowing ? -18 : -34))
                 .offset(x: flowing ? -52 : -96, y: 118)
         }

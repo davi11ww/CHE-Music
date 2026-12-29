@@ -261,6 +261,7 @@ final class AggregateHomeModel: ObservableObject {
     @Published private(set) var homes: [AggregateProviderHome] = []
     private var observations: [String: AnyCancellable] = [:]
     private var cachedFeatureSlots: [AggregateFeatureSlot]?
+    var cachedAmbientCoverURLs: [URL]?
     private var libraryObservation: AnyCancellable?
 
     private init() {
@@ -271,6 +272,7 @@ final class AggregateHomeModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.cachedFeatureSlots = nil
+                self?.cachedAmbientCoverURLs = nil
                 self?.objectWillChange.send()
             }
     }
@@ -285,6 +287,7 @@ final class AggregateHomeModel: ObservableObject {
         }
         guard next.map(\.id) != homes.map(\.id) else { return }
         cachedFeatureSlots = nil
+        cachedAmbientCoverURLs = nil
         homes = next
         let ids = Set(next.map(\.id))
         observations = observations.filter { ids.contains($0.key) }
@@ -295,6 +298,7 @@ final class AggregateHomeModel: ObservableObject {
                 .throttle(for: .milliseconds(120), scheduler: DispatchQueue.main, latest: true)
                 .sink { [weak self] _ in
                     self?.cachedFeatureSlots = nil
+                    self?.cachedAmbientCoverURLs = nil
                     self?.objectWillChange.send()
                 }
         }
@@ -304,8 +308,14 @@ final class AggregateHomeModel: ObservableObject {
 
     func load(force: Bool) async {
         sync()
-        await withTaskGroup(of: Void.self) { group in
-            for home in homes { group.addTask { await home.load(force: force) } }
+        // A few platforms at a time: plugin JavaScript runs on the main
+        // actor, and eight platforms loading every module at once
+        // saturates it — the page freezes and covers never land.
+        for batch in stride(from: 0, to: homes.count, by: 3) {
+            let slice = Array(homes[batch..<min(batch + 3, homes.count)])
+            await withTaskGroup(of: Void.self) { group in
+                for home in slice { group.addTask { await home.load(force: force) } }
+            }
         }
     }
 

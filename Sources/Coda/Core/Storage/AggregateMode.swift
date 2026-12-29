@@ -203,19 +203,38 @@ final class AggregateMode: ObservableObject {
 
     func invalidate() { gates.values.forEach { $0.invalidate() } }
 
-    /// Loads the other platforms side by side; a slow one never holds back the rest.
+    /// Whether a platform's playlists are still on their way, the base
+    /// platform included (its load lives on `AccountStore`).
+    func isLoadingLibrary(_ provider: MusicProvider) -> Bool {
+        provider == account.provider ? account.isRefreshingLibrary
+                                     : loadingProviders.contains(provider)
+    }
+
+    /// Loads the other platforms a few at a time; a slow one never holds
+    /// back the rest. Plugin platforms run their JavaScript on the main
+    /// actor, so firing all eight at once saturates the main thread and
+    /// the whole page freezes while they answer.
     func refresh(force: Bool = false) async {
         manager.restoreInactiveSessions()
         let active = providers.filter { $0 != account.provider }
         for provider in libraries.keys where !active.contains(provider) { libraries[provider] = nil }
-        await withTaskGroup(of: Void.self) { group in
-            for provider in active { group.addTask { await self.load(provider, force: force) } }
+        for batch in stride(from: 0, to: active.count, by: 3) {
+            let slice = Array(active[batch..<min(batch + 3, active.count)])
+            await withTaskGroup(of: Void.self) { group in
+                for provider in slice { group.addTask { await self.load(provider, force: force) } }
+            }
         }
     }
 
     private func load(_ provider: MusicProvider, force: Bool) async {
         guard let userID = userID(of: provider) else { return }
-        if libraries[provider]?.userID != userID { libraries[provider] = Library(userID: userID) }
+        if libraries[provider]?.userID != userID {
+            // Cache first: last session's playlists show at once instead
+            // of 「0 个歌单」 while the platform answers.
+            var library = Library(userID: userID)
+            library.playlists = LibraryPlaylistCache.playlists(provider: provider, userID: userID)
+            libraries[provider] = library
+        }
         let gate = gates[provider] ?? PanelRefreshGate()
         gates[provider] = gate
         guard let ticket = gate.begin(key: "\(userID):\(MusicProviderContext.shared.ticket)", lifetime: 300, force: force) else { return }
@@ -236,6 +255,7 @@ final class AggregateMode: ObservableObject {
                 let playlists = try await MusicLibrary.userPlaylists(uid: uid)
                 guard accepts(ticket, gate, provider, userID) else { return }
                 libraries[provider]?.playlists = playlists
+                LibraryPlaylistCache.save(playlists, provider: provider, userID: userID)
                 account.objectWillChange.send()
                 let liked: [Int]
                 if provider == .netease || provider == .qq {

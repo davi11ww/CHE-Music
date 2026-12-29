@@ -14,6 +14,9 @@ final class AccountStore: ObservableObject {
     @Published var likedAlbums: [AlbumSummary] = []
     @Published var likedArtists: [ArtistSummary] = []
     @Published var isBootstrapped = false
+    /// The base platform's playlists are being fetched; the library page
+    /// shows a loading state instead of 「暂无歌单」 meanwhile.
+    @Published private(set) var isRefreshingLibrary = false
 
     var isLoggedIn: Bool { hasAuthCookie && profile != nil }
     /// Identifies the credentials the profile was read with: the platform's
@@ -194,13 +197,25 @@ final class AccountStore: ObservableObject {
         let mutation = mutationRevision
         guard let ticket = libraryRefresh.begin(key: "\(uid):\(binding)", lifetime: 300, force: force) else { return }
         var success = false
-        defer { libraryRefresh.finish(ticket, success: success) }
+        isRefreshingLibrary = true
+        defer {
+            isRefreshingLibrary = false
+            libraryRefresh.finish(ticket, success: success)
+        }
+        // Cache first: a cold start shows last session's playlists
+        // instead of an empty library while the platform answers.
+        if userPlaylists.isEmpty {
+            userPlaylists = LibraryPlaylistCache.playlists(provider: provider, userID: String(uid))
+        }
         let playlists = await Self.attempt { try await MusicLibrary.userPlaylists(uid: uid) }
         guard libraryRefresh.accepts(ticket), binding == currentAuthenticationFingerprint else { return }
         let fetchedPlaylists = try? playlists.get()
         let liked = await Self.attempt { try await MusicLibrary.likedTrackIDs(uid: uid, among: fetchedPlaylists ?? userPlaylists) }
         guard libraryRefresh.accepts(ticket), binding == currentAuthenticationFingerprint, profile?.userId == uid else { return }
-        if let fetchedPlaylists { userPlaylists = fetchedPlaylists.map(PlatformCatalogStore.shared.applyingLikedCover) }
+        if let fetchedPlaylists {
+            userPlaylists = fetchedPlaylists.map(PlatformCatalogStore.shared.applyingLikedCover)
+            LibraryPlaylistCache.save(userPlaylists, provider: provider, userID: String(uid))
+        }
         let fetchedLiked = try? liked.get()
         let likesSettled = mutation == mutationRevision && pendingLikes == 0 && pendingPlatformLikes.isEmpty
         if let fetchedLiked, likesSettled {

@@ -370,7 +370,7 @@ private struct LibraryAvatarStack: View {
                 avatar(entry)
                     .frame(width: side, height: side)
                     .clipShape(Circle())
-                    .overlay(Circle().strokeBorder(.background, lineWidth: depth == 0 ? 0 : 2))
+                    .overlay(Circle().strokeBorder(.white.opacity(0.28), lineWidth: depth == 0 ? 1 : 2))
                     .scaleEffect(fansOut ? 1 : 1 - CGFloat(depth) * 0.12, anchor: .trailing)
                     .offset(x: CGFloat(depth) * step)
                     .opacity(fansOut || depth == 0 ? 1 : 0.75 - Double(depth) * 0.15)
@@ -385,15 +385,19 @@ private struct LibraryAvatarStack: View {
 
     @ViewBuilder
     private func avatar(_ entry: Entry) -> some View {
-        CachedAsyncImage(url: entry.avatarURL.flatMap(URL.init(string:))) { placeholder }
+        // Some platforms hand back an empty or whitespace avatar URL;
+        // treat those as missing so the placeholder shows instead of
+        // an empty outlined circle.
+        let raw = entry.avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        CachedAsyncImage(url: raw.flatMap { $0.isEmpty ? nil : URL(string: $0) }) { placeholder }
     }
 
     private var placeholder: some View {
         ZStack {
-            Rectangle().fill(.quaternary)
+            Rectangle().fill(.primary.opacity(0.14))
             Image(systemName: "person.fill")
-                .font(.system(size: side * 0.4))
-                .foregroundStyle(.secondary)
+                .font(.system(size: side * 0.42))
+                .foregroundStyle(.primary.opacity(0.55))
         }
     }
 }

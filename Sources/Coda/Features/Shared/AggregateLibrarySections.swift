@@ -309,6 +309,7 @@ struct AggregateLibrarySections: View {
     private func platformGroup(_ provider: MusicProvider, entries: [LibraryPlaylistEntry]) -> some View {
         let collapsed = collapsedProviders.contains(provider.rawValue)
         let error = mode.libraries[provider]?.error
+        let loading = entries.isEmpty && mode.isLoadingLibrary(provider)
         return VStack(alignment: .leading, spacing: 2) {
             Button { toggleCollapsed(provider) } label: {
                 HStack(spacing: Theme.Spacing.small) {
@@ -321,7 +322,7 @@ struct AggregateLibrarySections: View {
                     Text(provider.name)
                         .font(Theme.Typography.sectionTitle.weight(.semibold))
                         .foregroundStyle(.primary)
-                    Text("\(entries.count) 个歌单")
+                    Text(loading ? "加载中…" : "\(entries.count) 个歌单")
                         .font(Theme.Typography.secondary)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
@@ -344,8 +345,11 @@ struct AggregateLibrarySections: View {
                 Group {
                     if entries.isEmpty {
                         Group {
-                            if mode.loadingProviders.contains(provider) {
-                                ProgressView()
+                            if loading {
+                                HStack(spacing: Theme.Spacing.small) {
+                                    ProgressView()
+                                    Text("正在加载歌单…")
+                                }
                             } else if let error {
                                 HStack(spacing: Theme.Spacing.small) {
                                     Text(error).lineLimit(2)
@@ -509,7 +513,8 @@ struct AggregateLibrarySections: View {
         HStack(spacing: Theme.Spacing.small) {
             sortMenu(count: count)
 
-            Text("\(count) 个歌单")
+            Text(count == 0 && mode.providers.contains(where: mode.isLoadingLibrary)
+                 ? "加载中…" : "\(count) 个歌单")
                 .font(Theme.Typography.secondary)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()

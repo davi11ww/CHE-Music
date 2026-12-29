@@ -7,7 +7,8 @@ struct LibraryView: View {
     @Environment(\.openDestination) private var openDestination
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var aggregate = AggregateMode.shared
-    @StateObject private var homeModel = AggregateHomeModel.shared
+    @ObservedObject private var history = LocalPlaybackHistory.shared
+    @ObservedObject private var downloads = DownloadManager.shared
     @State private var showSettings = false
 
     var phoneLayout = PhonePageLayout()
@@ -18,8 +19,11 @@ struct LibraryView: View {
         .background {
             // Pure aurora behind the library on phone (the page itself is
             // transparent there); iPad/Mac keep the artwork backdrop.
+            // Its own view: the home model publishes often while loading,
+            // and observing it here rebuilt the whole library page (and
+            // froze it) on every home update.
             if isPhone {
-                AuroraBackdropView(coverURLs: homeModel.ambientCoverURLs)
+                LibraryAuroraBackground()
             }
         }
         .textCase(nil)
@@ -65,12 +69,15 @@ struct LibraryView: View {
     }
 
     private func refresh(force: Bool) async {
-        if account.provider.supports(.profileStatistics), account.authenticatedAccountID != nil {
-            if isPhone { await account.refreshSublists(force: force) }
-            return
-        }
+        // Opening the library always asks for its data. The old
+        // profile-statistics shortcut returned after the sublists, so
+        // playlists depended on bootstrap/home having loaded them —
+        // arriving here first (or after a slow cold start) showed
+        // zeros and 「暂无歌单」. The refresh gates keep repeats cheap.
+        async let historyLoad: Void = LocalPlaybackHistory.shared.load()
         await account.refreshLibrary(force: force)
         if account.provider.supports(.collectionArtists) { await account.refreshSublists(force: force) }
+        await historyLoad
     }
 
     private var libraryPage: some View {
@@ -82,7 +89,7 @@ struct LibraryView: View {
             VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                 // The section spacing, then the account header's top padding.
                 AppTabRootTitleHeader(pageGapBelow: Theme.Spacing.section + Theme.Spacing.component)
-                accountHeader
+                accountHeader(entries: entries)
                     .padding(.horizontal, phoneLayout.contentInset)
                     .padding(.top, Theme.Spacing.component)
                 if !aggregate.providers.isEmpty { AggregateLibrarySections() }
@@ -95,19 +102,22 @@ struct LibraryView: View {
     /// QQ 音乐式个人卡：头像/昵称/功能行框进一张卡，虚线下是真实数据
     /// （最近播放、下载、关联平台数），不造会员中心一类假功能。
     @ViewBuilder
-    private var accountHeader: some View {
+    private func accountHeader(entries: [LibraryAccountEntry]) -> some View {
         if isPhone {
             VStack(alignment: .leading, spacing: 14) {
-                accountHeaderContent
+                accountHeaderContent(entries: entries)
                 Divider().overlay(.white.opacity(0.14))
                 HStack(spacing: 0) {
-                    profileStat(value: LocalPlaybackHistory.shared.records.count, label: "最近播放")
-                    profileStat(value: DownloadManager.shared.downloadedTracks.count, label: "已下载")
-                    profileStat(value: LibraryAccountEntry.enabled.count, label: "关联平台")
+                    profileStat(value: history.records.count, label: "最近播放")
+                    profileStat(value: downloads.downloadedTracks.count, label: "已下载")
+                    profileStat(value: entries.count, label: "关联平台")
                 }
             }
             .padding(18)
-            .background(.ultraThinMaterial,
+            // A plain translucent fill, not a material: a live blur over
+            // the drifting aurora re-blurs every frame and the page
+            // stutters while it loads.
+            .background(.primary.opacity(0.07),
                         in: RoundedRectangle(cornerRadius: 24, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -115,7 +125,7 @@ struct LibraryView: View {
             }
             .shadow(color: .black.opacity(0.25), radius: 18, y: 8)
         } else {
-            accountHeaderContent
+            accountHeaderContent(entries: entries)
         }
     }
 
@@ -130,9 +140,9 @@ struct LibraryView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var accountHeaderContent: some View {
+    private func accountHeaderContent(entries: [LibraryAccountEntry]) -> some View {
         LibraryAccountHeader(
-            entries: LibraryAccountEntry.enabled,
+            entries: entries,
             hasCloud: aggregate.hasCloud,
             onLogin: { showLogin = true },
             onCloud: { openPhoneShortcut(.cloud) },
@@ -182,5 +192,15 @@ private struct SettingsDestinationRouting: ViewModifier {
 
     func body(content: Content) -> some View {
         content.environment(\.openDestination, router.action(handler))
+    }
+}
+
+/// The library's aurora, observing the home model by itself so home
+/// loading updates never rebuild the library page.
+private struct LibraryAuroraBackground: View {
+    @ObservedObject private var homeModel = AggregateHomeModel.shared
+
+    var body: some View {
+        AuroraBackdropView(coverURLs: homeModel.ambientCoverURLs)
     }
 }

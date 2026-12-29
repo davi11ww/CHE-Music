@@ -4,6 +4,10 @@ extension AggregateHomeModel {
     /// Covers lending their colours/artwork to the ambient backdrop: featured
     /// cards first, then daily songs, playlists, radars and new albums.
     var ambientCoverURLs: [URL] {
+        // Memoized with the feature slots: this getter runs inside view
+        // bodies, and recomputing it (plus its UserDefaults cache
+        // check) on every pass was part of the launch freeze.
+        if let cachedAmbientCoverURLs { return cachedAmbientCoverURLs }
         var seen = Set<String>()
         var urls: [URL] = []
         func add(_ url: URL?) {
@@ -19,7 +23,8 @@ extension AggregateHomeModel {
         }
         if urls.isEmpty {
             // Cold start: last session's covers, so the wall and aurora
-            // are there on the first frame instead of popping in.
+            // are there on the first frame instead of popping in. Not
+            // memoized: real covers replace them as homes load.
             return (UserDefaults.standard.stringArray(forKey: Self.ambientCoverCacheKey) ?? [])
                 .compactMap(URL.init(string:))
         }
@@ -27,6 +32,7 @@ extension AggregateHomeModel {
         if UserDefaults.standard.stringArray(forKey: Self.ambientCoverCacheKey) != strings {
             UserDefaults.standard.set(strings, forKey: Self.ambientCoverCacheKey)
         }
+        cachedAmbientCoverURLs = urls
         return urls
     }
 
@@ -113,7 +119,9 @@ struct AuroraBackdropView: View {
 
     private func blob(index: Int, size: CGSize) -> some View {
         let color = colors[index % colors.count]
-        let diameter = max(size.width, size.height) * 0.95
+        // Capped: four near-full-screen gradient layers per tab page,
+        // all drifting forever, is fill-rate the phone feels as jank.
+        let diameter = min(max(size.width, size.height) * 0.95, 620)
         // Resting centres spread over the page; the drift moves each blob
         // a good fraction of the screen so the flow is plainly visible.
         let centers: [(CGFloat, CGFloat)] = [(0.18, 0.14), (0.85, 0.32), (0.25, 0.72), (0.80, 0.88)]
@@ -207,7 +215,7 @@ struct HomeCoverWall: View {
         GeometryReader { geometry in
             let width = geometry.size.width
             VStack(spacing: 10) {
-                ForEach(0..<4, id: \.self) { row in
+                ForEach(0..<3, id: \.self) { row in
                     CoverWallRow(
                         urls: rowURLs(row: row, width: width),
                         speed: row.isMultiple(of: 2) ? 11 : -8
