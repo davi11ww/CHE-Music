@@ -1794,6 +1794,12 @@ final class PlayerService: ObservableObject {
         // for the goal; one found after a source failed may not be.
         streamOrigin = AudioCacheOrigin(bestFor: attempts.excluded.isEmpty ? goal : nil)
 
+        // An imported local song plays straight from its file.
+        if let localURL = await LocalMusicStore.shared.fileURL(forTrackID: track.id) {
+            _ = await loadResolvedURL(track, url: localURL, durationMS: nil,
+                                      generation: generation, resumeAt: resumeAt)
+            return
+        }
         // A downloaded copy beats the network, and is all there is without one.
         if !skipsLocalCopies, let lease = await acquireOfflineLease(for: track, generation: generation, reusing: localLease, goal: goal) {
             await playOfflineFile(lease, for: track, generation: generation, resumeAt: resumeAt)
