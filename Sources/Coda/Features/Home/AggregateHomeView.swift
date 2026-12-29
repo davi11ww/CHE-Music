@@ -1,5 +1,11 @@
 import SwiftUI
 
+/// Scroll position of the home list, for the ambient backdrop only.
+private struct HomeScrollOffsetKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 /// Recommendations of every enabled platform on one page.
 struct AggregateHomeView: View {
     private var phoneLayout = PhonePageLayout()
@@ -7,6 +13,27 @@ struct AggregateHomeView: View {
     @ObservedObject private var mode = AggregateMode.shared
     @StateObject private var model = AggregateHomeModel.shared
     @ObservedObject private var accounts = MusicAccountManager.shared
+    /// Scroll position for the ambient backdrop's parallax/fade only.
+    @State private var scrollOffset: CGFloat = 0
+
+    /// Covers lending their colours/artwork to the ambient backdrop: featured
+    /// cards first, then daily songs, playlists, radars and new albums.
+    private var backdropCoverURLs: [URL] {
+        var seen = Set<String>()
+        var urls: [URL] = []
+        func add(_ url: URL?) {
+            guard let url, seen.insert(url.absoluteString).inserted, urls.count < 36 else { return }
+            urls.append(url)
+        }
+        for slot in model.featureSlots { add(slot.feature?.coverURL) }
+        for home in model.homes {
+            for track in home.daily.prefix(12) { add(track.album.picUrl?.resizedImageURL(256)) }
+            for playlist in home.featuredPlaylists { add(playlist.coverURL?.resizedImageURL(256)) }
+            for radar in home.radars { add(radar.coverURL?.resizedImageURL(256)) }
+            for album in home.albums { add(album.picUrl?.resizedImageURL(256)) }
+        }
+        return urls
+    }
 
     private var providerKey: String {
         mode.browsingProviders.map { "\($0.rawValue):\(mode.userID(of: $0) ?? "")" }.joined(separator: "|")
@@ -24,6 +51,14 @@ struct AggregateHomeView: View {
             // The title stays outside the lazy stack: once unloaded it could no
             // longer report that it has scrolled away.
             VStack(alignment: .leading, spacing: HomeLayout.sectionSpacing) {
+                // Zero-height sentinel reporting scroll position to the
+                // ambient backdrop; layout below is untouched.
+                Color.clear.frame(height: 0)
+                    .background(GeometryReader { geometry in
+                        Color.clear.preference(
+                            key: HomeScrollOffsetKey.self,
+                            value: geometry.frame(in: .named("aggregateHomeScroll")).minY)
+                    })
                 AppTabRootTitleHeader(pageGapBelow: HomeLayout.sectionSpacing + 8)
                 PageSectionStack(spacing: HomeLayout.sectionSpacing) {
                     if mode.browsingProviders.isEmpty {
@@ -49,8 +84,16 @@ struct AggregateHomeView: View {
             .padding(.bottom, phoneLayout.contentInset - 8)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .coordinateSpace(name: "aggregateHomeScroll")
+        .onPreferenceChange(HomeScrollOffsetKey.self) { value in
+            // Only the backdrop reads this; skip sub-4pt jitter so scrolling
+            // does not rebuild the page every frame.
+            if abs(value - scrollOffset) > 4 { scrollOffset = value }
+        }
         .environment(\.denseTrackRows, true)
-        .background(Theme.LikedMusic.background(colorScheme))
+        .background {
+            HomeAmbientBackdrop(coverURLs: backdropCoverURLs, scrollOffset: scrollOffset)
+        }
         .appTabRootNavigationTitle(String(localized: "推荐"))
         .task(id: likedKey) {
             for home in model.homes { await home.loadSuggestions(force: false) }
