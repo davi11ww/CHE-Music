@@ -48,6 +48,9 @@ extension AggregateHomeModel {
 /// (heavy dimming veil) and expensive.
 struct AuroraBackdropView: View {
     let coverURLs: [URL]
+    /// 精选页专属：切进来时极光快速渐变成更鲜活的配色，切走即恢复
+    /// （每页各有自己的极光实例，离开精选页看到的还是原来的颜色）。
+    var vivid = false
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var colors: [Color] = AuroraBackdropView.fallbackPalette
@@ -58,6 +61,13 @@ struct AuroraBackdropView: View {
 
     /// Visible even before any cover colours arrive (or with an empty
     /// library): deep violet / blue / teal / magenta, Apple-Music-ish.
+    private static let vividPalette: [Color] = [
+        Color(red: 0.92, green: 0.25, blue: 0.55),
+        Color(red: 0.98, green: 0.55, blue: 0.15),
+        Color(red: 0.10, green: 0.75, blue: 0.85),
+        Color(red: 0.55, green: 0.30, blue: 0.95),
+    ]
+
     private static let fallbackPalette: [Color] = [
         Color(red: 0.36, green: 0.20, blue: 0.78),
         Color(red: 0.10, green: 0.35, blue: 0.85),
@@ -86,13 +96,18 @@ struct AuroraBackdropView: View {
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .onAppear {
+            if vivid {
+                // Fast gradient into the picks palette on entry.
+                colors = Self.fallbackPalette
+                withAnimation(.easeInOut(duration: 0.7)) { colors = Self.vividPalette }
+            }
             guard !Platform.isReduceMotionEnabled else { return }
-            withAnimation(.easeInOut(duration: 17).repeatForever(autoreverses: true)) {
+            withAnimation(.easeInOut(duration: vivid ? 9 : 17).repeatForever(autoreverses: true)) {
                 drifting = true
             }
         }
         .task(id: coverURLs.prefix(12).map(\.absoluteString)) {
-            await loadCoverColors()
+            if !vivid { await loadCoverColors() }
         }
     }
 
@@ -107,7 +122,7 @@ struct AuroraBackdropView: View {
         let drift = drifts[index]
         return Circle()
             .fill(RadialGradient(
-                colors: [color.opacity(isDark ? 0.62 : 0.42), color.opacity(0)],
+                colors: [color.opacity(vivid ? (isDark ? 0.78 : 0.55) : (isDark ? 0.62 : 0.42)), color.opacity(0)],
                 center: .center, startRadius: 0, endRadius: diameter / 2))
             .frame(width: diameter, height: diameter)
             .position(x: size.width * (center.0 + (drifting ? drift.0 : 0)),

@@ -237,7 +237,8 @@ private struct AggregateFeatureCard: View, Equatable {
     var body: some View {
         Button(action: open) {
             FeaturedCard(provider: feature.provider, coverURL: feature.coverURL, headline: feature.headline,
-                         caption: feature.caption, detail: feature.detail, hidesMark: isHovering)
+                         caption: feature.caption, detail: feature.detail, hidesMark: isHovering,
+                         animated: feature.headline.utf8.reduce(0) { $0 &+ Int($1) } % 2 == 0)
                 #if os(macOS)
                 // Inside the label, so the button scales with its card.
                 .overlay(alignment: .topTrailing) { playButton }
@@ -356,8 +357,9 @@ private struct AggregateSection: Identifiable, Equatable {
                                     content: .playlists(items, slot: slot, longCards: true))
         }
         var ordered: [AggregateSection] = []
-        ordered += rest.filter { if case .scenes = $0.content { true } else { false } }
-        // 专辑 → 歌曲 → 歌手 → 歌单 → 歌曲 → 专辑 → 歌单(长卡) …
+        var scenes = rest.filter { if case .scenes = $0.content { true } else { false } }
+        // 专辑 → 歌曲 → 歌手 → 歌单 → 歌曲 → 听歌模式（整块下移，
+        // 不再顶在最上面）→ 专辑 → 歌单(长卡) …
         var round = 0
         while !albums.isEmpty || !songs.isEmpty || !playlists.isEmpty || !artists.isEmpty {
             if !albums.isEmpty { ordered.append(albums.removeFirst()) }
@@ -365,8 +367,10 @@ private struct AggregateSection: Identifiable, Equatable {
             if round == 0, !artists.isEmpty { ordered.append(artists.removeFirst()) }
             if !playlists.isEmpty { ordered.append(playlists.removeFirst()) }
             if !songs.isEmpty { ordered.append(songs.removeFirst()) }
+            if round == 0 { ordered += scenes; scenes = [] }
             round += 1
         }
+        ordered += scenes
         ordered += artists
         ordered += rest.filter { if case .scenes = $0.content { false } else { true } }
         return ordered

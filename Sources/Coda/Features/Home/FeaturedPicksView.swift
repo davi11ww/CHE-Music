@@ -55,7 +55,7 @@ struct FeaturedPicksView: View {
         }
         .background {
             if phoneLayout.isEnabled {
-                AuroraBackdropView(coverURLs: model.ambientCoverURLs)
+                AuroraBackdropView(coverURLs: model.ambientCoverURLs, vivid: true)
             }
         }
         .appTabRootNavigationTitle(String(localized: "精选"))
@@ -93,6 +93,7 @@ struct FeaturedPicksView: View {
                                     .frame(maxWidth: .infinity)
                                     .clipped()
                                 Color.black.opacity(0.18)
+                                MVCardShine()
                                 if resolvingMV == mvKey(track) {
                                     ProgressView().tint(.white)
                                 } else {
@@ -219,3 +220,24 @@ private struct SystemVideoPlayer: UIViewControllerRepresentable {
     }
 }
 #endif
+
+
+/// Slow light sweep across MV cards so the picks page feels alive.
+private struct MVCardShine: View {
+    @State private var swept = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        LinearGradient(colors: [.clear, .white.opacity(0.16), .clear],
+                       startPoint: .topLeading, endPoint: .bottomTrailing)
+            .offset(x: swept ? 220 : -220)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.easeInOut(duration: 4.5).repeatForever(autoreverses: true)) {
+                    swept = true
+                }
+            }
+    }
+}

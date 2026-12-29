@@ -15,8 +15,8 @@ struct ListeningModeCard: View, Equatable {
         lhs.title == rhs.title && lhs.mode == rhs.mode && lhs.icon == rhs.icon && lhs.status == rhs.status
     }
 
-    static let side: CGFloat = 104
-    static let cornerRadius: CGFloat = 18
+    static let side: CGFloat = 140
+    static let cornerRadius: CGFloat = 22
 
     let title: String
     let mode: String
@@ -60,24 +60,27 @@ struct ListeningModeCard: View, Equatable {
     /// the shelf drop frames.
     private func face(side: CGFloat, shape: RoundedRectangle) -> some View {
         ZStack(alignment: .bottomLeading) {
-            // Black-and-white theme: no mood colours. Idle cards are
-            // dark gray glass; the selected mode inverts to white.
-            LinearGradient(colors: isCurrent
-                               ? [Color.white, Color(white: 0.88)]
-                               : [Color(white: 0.20), Color(white: 0.10)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            // Mood colours stay (user's call): the pre-rendered cloud
+            // backdrop plus slowly morphing geometric shapes over it,
+            // Apple Music radio-card style.
+            ListeningModeBackdrop.image(of: mode)
+                .resizable()
+                .scaledToFill()
                 .frame(width: side, height: side)
+            ModeCardMotion(mode: mode, side: side)
             icon
                 .renderingMode(.template)
                 .resizable()
                 .scaledToFit()
-                .frame(width: 34 * scale, height: 34 * scale)
+                .frame(width: 44 * scale, height: 44 * scale)
+                .shadow(color: .black.opacity(0.35), radius: 5, y: 2)
 
                 .padding(11 * scale)
                 .frame(width: side, height: side, alignment: .topLeading)
                 .accessibilityHidden(true)
             Text(title)
-                .font(.system(size: 14 * scale, weight: .semibold))
+                .font(.system(size: 16 * scale, weight: .semibold))
+                .shadow(color: .black.opacity(0.4), radius: 4, y: 1)
                 .lineLimit(2)
                 .minimumScaleFactor(0.8)
                 .multilineTextAlignment(.leading)
@@ -85,15 +88,13 @@ struct ListeningModeCard: View, Equatable {
                 .padding(.horizontal, 12 * scale)
                 .padding(.bottom, 11 * scale)
         }
-        .foregroundStyle(isCurrent ? Color.black : Color.white)
+        .foregroundStyle(Color.white)
         .frame(width: side, height: side)
         .clipShape(shape)
         .overlay {
-            shape.strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
-            // Inset, so the ring also reads against a light page.
-
+            shape.strokeBorder(isCurrent ? Color.white.opacity(0.9) : .primary.opacity(0.08),
+                               lineWidth: isCurrent ? 2 : 0.5)
         }
-        .drawingGroup()
     }
 
     @ViewBuilder
@@ -102,12 +103,59 @@ struct ListeningModeCard: View, Equatable {
         case .idle:
             EmptyView()
         case .loading:
-            ProgressView().controlSize(.small).tint(isCurrent ? .black : .white)
+            ProgressView().controlSize(.small).tint(.white)
                 #if os(macOS)
                 .colorScheme(.dark)
                 #endif
         case .current(let isPlaying):
-            PlayingIndicator(animating: isPlaying, color: isCurrent ? .black : .white)
+            PlayingIndicator(animating: isPlaying, color: .white)
+        }
+    }
+}
+
+
+/// Slowly drifting geometric shapes in the mode's mood palette — the
+/// Apple Music radio-card feel. Transform-only, seeded per mode so each
+/// card moves differently; still under Reduce Motion.
+private struct ModeCardMotion: View {
+    let mode: String
+    let side: CGFloat
+    @State private var phase = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var seed: Double {
+        Double(mode.utf8.reduce(0) { ($0 &* 31 &+ Int($1)) & 0xFF }) / 255
+    }
+
+    var body: some View {
+        let palette = ListeningModeMood(mode: mode).palette
+        ZStack {
+            Circle()
+                .fill(palette[1].opacity(0.55))
+                .frame(width: side * 0.72, height: side * 0.72)
+                .blur(radius: 16)
+                .offset(x: side * (phase ? 0.34 : 0.08), y: side * (phase ? -0.30 : -0.44))
+            RoundedRectangle(cornerRadius: side * 0.18, style: .continuous)
+                .fill(palette[3].opacity(0.50))
+                .frame(width: side * 0.62, height: side * 0.62)
+                .blur(radius: 18)
+                .rotationEffect(.degrees(phase ? 38 + seed * 30 : 8 + seed * 30))
+                .offset(x: side * (phase ? -0.30 : -0.44), y: side * (phase ? 0.34 : 0.18))
+            Capsule()
+                .fill(Color.white.opacity(0.22))
+                .frame(width: side * 0.85, height: side * 0.30)
+                .blur(radius: 20)
+                .rotationEffect(.degrees(-24 + seed * 20))
+                .offset(x: side * (phase ? -0.18 : 0.22), y: side * 0.42)
+        }
+        .frame(width: side, height: side)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(.easeInOut(duration: 5.5 + seed * 3.5).repeatForever(autoreverses: true)) {
+                phase = true
+            }
         }
     }
 }

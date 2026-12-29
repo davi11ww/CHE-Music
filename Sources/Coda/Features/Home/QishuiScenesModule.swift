@@ -31,7 +31,7 @@ struct QishuiScenesModule: View {
 /// changes re-render only this shelf, and only when the shown scene actually
 /// changes — not on every PlayerService publish.
 private struct QishuiSceneShelf: View {
-    private static let rows = 4
+    private static let rows = 3
     private static let spacing: CGFloat = 10
 
     let scenes: [QishuiListeningScene]
@@ -137,7 +137,7 @@ private struct QishuiSceneShelf: View {
             Spacer(minLength: 0)
         }
         .padding(16)
-        .frame(width: 190, height: height, alignment: .topLeading)
+        .frame(width: 220, height: height, alignment: .topLeading)
         .background(.ultraThinMaterial,
                     in: RoundedRectangle(cornerRadius: ListeningModeCard.cornerRadius, style: .continuous))
         .overlay {

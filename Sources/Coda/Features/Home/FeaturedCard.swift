@@ -12,14 +12,27 @@ struct FeaturedCard: View {
     let detail: String
     /// The hover play button takes the mark's corner.
     var hidesMark = false
+    /// Some big cards move: slow cover zoom plus flowing palette shapes,
+    /// Apple Music editorial-card style. The rest stay still.
+    var animated = false
+    @State private var flowing = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
             FeaturedCoverArtwork(url: coverURL, fallbackColor: provider.palette[2])
+                .scaleEffect(animated && flowing ? 1.09 : 1.0)
+            if animated { flowShapes }
             labels
         }
         .frame(width: Self.width, height: Self.height)
-        .modifier(FeaturedCardSurface())
+        .modifier(FeaturedCardSurface(animated: animated))
+        .onAppear {
+            guard animated, !reduceMotion else { return }
+            withAnimation(.easeInOut(duration: 9).repeatForever(autoreverses: true)) {
+                flowing = true
+            }
+        }
         // Kept outside the flattened card surface so hover fade never re-rasterizes the card bitmap.
         .overlay(alignment: .topTrailing) {
             mark
@@ -38,6 +51,25 @@ struct FeaturedCard: View {
         .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.cover, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(provider.name)，\(headline)，\(detail)")
+    }
+
+    private var flowShapes: some View {
+        ZStack {
+            Circle()
+                .fill(provider.palette[1].opacity(0.45))
+                .frame(width: 190, height: 190)
+                .blur(radius: 34)
+                .offset(x: flowing ? 86 : 30, y: flowing ? -118 : -158)
+            Capsule()
+                .fill(provider.palette[3].opacity(0.40))
+                .frame(width: 230, height: 92)
+                .blur(radius: 36)
+                .rotationEffect(.degrees(flowing ? -18 : -34))
+                .offset(x: flowing ? -52 : -96, y: 118)
+        }
+        .frame(width: Self.width, height: Self.height)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private var labels: some View {
@@ -209,13 +241,21 @@ struct FeaturedCardPlayButton: View {
 /// A clipped stack is a masked offscreen pass the compositor repeats on every
 /// frame the card moves, so the whole card is flattened into one bitmap.
 private struct FeaturedCardSurface: ViewModifier {
+    var animated = false
+
     private var shape: RoundedRectangle {
         RoundedRectangle(cornerRadius: Theme.Radius.cover, style: .continuous)
     }
 
     func body(content: Content) -> some View {
-        content.clipShape(shape)
-            .overlay { shape.strokeBorder(.primary.opacity(0.08), lineWidth: 0.5) }
-            .drawingGroup()
+        // Animated cards skip the flattening bitmap so their motion lives.
+        if animated {
+            content.clipShape(shape)
+                .overlay { shape.strokeBorder(.primary.opacity(0.08), lineWidth: 0.5) }
+        } else {
+            content.clipShape(shape)
+                .overlay { shape.strokeBorder(.primary.opacity(0.08), lineWidth: 0.5) }
+                .drawingGroup()
+        }
     }
 }
