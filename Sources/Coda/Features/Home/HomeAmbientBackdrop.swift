@@ -215,7 +215,7 @@ struct HomeCoverWall: View {
         GeometryReader { geometry in
             let width = geometry.size.width
             VStack(spacing: 10) {
-                ForEach(0..<3, id: \.self) { row in
+                ForEach(0..<4, id: \.self) { row in
                     CoverWallRow(
                         urls: rowURLs(row: row, width: width),
                         speed: row.isMultiple(of: 2) ? 11 : -8
