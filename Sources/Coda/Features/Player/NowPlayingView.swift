@@ -68,8 +68,8 @@ struct NowPlayingView: View {
     @State private var portraitLyricsExitStartedAt: ContinuousClock.Instant?
     @State private var portraitPreparedLyricsTrackID: Int?
     @State private var portraitArtworkPageFrame: CGRect = .zero
-    /// Rubber-band feedback when the KTV MV card is pulled: it follows
-    /// a little and springs back, like the system player's artwork.
+    /// Drag feedback for the KTV MV card: the whole card follows the
+    /// finger a little and springs back, like the system player.
     @State private var ktvDragOffset: CGSize = .zero
     @State private var portraitControlsCollapsed = false
     @State private var portraitControlsHeight: CGFloat = 320
@@ -419,18 +419,17 @@ struct NowPlayingView: View {
         .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
         .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
         .offset(ktvDragOffset)
-        .scaleEffect(1 + min(0.03, hypot(ktvDragOffset.width, ktvDragOffset.height) / 900))
         .gesture(
             DragGesture(minimumDistance: 4)
                 .onChanged { value in
-                    // Rubber band: follows at 18% with a soft cap,
-                    // never actually relocates.
-                    func band(_ v: CGFloat) -> CGFloat {
-                        let cap: CGFloat = 26
-                        return cap * tanh(v * 0.18 / cap)
+                    // The whole card follows the finger a little
+                    // (30%, capped) so it doesn't feel nailed down;
+                    // it springs back on release, never relocates.
+                    func follow(_ v: CGFloat) -> CGFloat {
+                        max(-14, min(14, v * 0.3))
                     }
-                    ktvDragOffset = CGSize(width: band(value.translation.width),
-                                           height: band(value.translation.height))
+                    ktvDragOffset = CGSize(width: follow(value.translation.width),
+                                           height: follow(value.translation.height))
                 }
                 .onEnded { _ in
                     withAnimation(.spring(response: 0.45, dampingFraction: 0.72)) {
