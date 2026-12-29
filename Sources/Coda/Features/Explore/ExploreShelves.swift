@@ -117,8 +117,9 @@ private struct ExploreCategoryShelf: View {
     @Environment(\.openDestination) private var openDestination
     @ObservedObject private var model: ExploreCategoryModel
 
-    init(category: ExploreCategory) {
+    init(category: ExploreCategory, longCards: Bool = false) {
         self.category = category
+        self.longCards = longCards
         model = .shared(category.title)
     }
 
