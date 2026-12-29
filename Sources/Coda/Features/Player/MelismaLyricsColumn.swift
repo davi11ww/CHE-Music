@@ -83,6 +83,12 @@ struct MelismaLyricsColumn: View {
         // backgrounds, so keep the bright-ink palette regardless of the
         // window appearance.
         config.appearance.palette = .dark
+        // ProMotion: ask the render loop for the full 120 Hz explicitly
+        // (preferredFrameRateRange 60...120) instead of relying on the
+        // library default, so natural lyric scrolling follows at display
+        // rate on 120 Hz phones. CADisableMinimumFrameDurationOnPhone is
+        // already set in Info.plist.
+        config.performance.fpsCap = 120
         return config
     }
 

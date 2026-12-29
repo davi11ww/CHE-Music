@@ -809,8 +809,6 @@ public struct IOSMainWindow: View {
     @StateObject private var toasts = ToastCenter.shared
     @StateObject private var updater = IOSUpdater.shared
     @StateObject private var artworkStore = NowPlayingArtworkStore()
-    /// Cover colours for the aurora shared behind the three tab roots.
-    @ObservedObject private var homeModel = AggregateHomeModel.shared
     @State private var pendingPlayerDestination: (() -> Void)?
     @State private var destinationRouter = DestinationRouter()
     @State private var loginRouter = ActionRouter()
@@ -1098,10 +1096,9 @@ public struct IOSMainWindow: View {
             transitionNamespace: nowPlayingTransition,
             isEnabled: !isPhoneLandscape
         ))
-        // One fluid aurora behind 主页 / 探索 / 音乐库 alike, so it flows
-        // continuously across tab switches; pages float transparently on it.
-        .background { AuroraBackdropView(coverURLs: homeModel.ambientCoverURLs) }
-        .environment(\.ambientBackdropActive, true)
+        // No aurora here: on iOS 26 the native tab pages are opaque and
+        // cover anything behind the TabView. Each tab root carries the
+        // same aurora in its own background instead.
     }
 
     #if compiler(>=6.2)

@@ -10,7 +10,6 @@ private struct HomeScrollOffsetKey: PreferenceKey {
 struct AggregateHomeView: View {
     private var phoneLayout = PhonePageLayout()
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.ambientBackdropActive) private var ambientBackdropActive
     @ObservedObject private var mode = AggregateMode.shared
     @StateObject private var model = AggregateHomeModel.shared
     @ObservedObject private var accounts = MusicAccountManager.shared
@@ -75,13 +74,11 @@ struct AggregateHomeView: View {
         }
         .environment(\.denseTrackRows, true)
         .background {
-            // The aurora is shared behind all three tabs; the cover wall is
-            // this page's own top block. Outside the tab shell (Mac), the
-            // page carries both itself.
+            // Cover wall across the top, aurora behind everything below
+            // it. The aurora lives in this page's own background: behind
+            // the iOS 26 TabView it was covered by the opaque tab pages.
             ZStack(alignment: .top) {
-                if !ambientBackdropActive {
-                    AuroraBackdropView(coverURLs: model.ambientCoverURLs)
-                }
+                AuroraBackdropView(coverURLs: model.ambientCoverURLs)
                 HomeCoverWall(coverURLs: model.ambientCoverURLs, scrollOffset: scrollOffset)
             }
         }

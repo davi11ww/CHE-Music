@@ -1,18 +1,5 @@
 import SwiftUI
 
-/// True when a shared aurora already sits behind the page (the three tab
-/// roots), so the page itself must stay transparent above it.
-private struct AmbientBackdropActiveKey: EnvironmentKey {
-    static let defaultValue = false
-}
-
-extension EnvironmentValues {
-    var ambientBackdropActive: Bool {
-        get { self[AmbientBackdropActiveKey.self] }
-        set { self[AmbientBackdropActiveKey.self] = newValue }
-    }
-}
-
 extension AggregateHomeModel {
     /// Covers lending their colours/artwork to the ambient backdrop: featured
     /// cards first, then daily songs, playlists, radars and new albums.
@@ -35,70 +22,132 @@ extension AggregateHomeModel {
 }
 
 /// Scheme 1: a slowly flowing fluid aurora tinted by the user's own covers,
-/// shared behind all three tab roots （主页 / 探索 / 音乐库） so switching tabs
-/// never makes it jump. Same cover-coloured fluid language as the
-/// now-playing backdrop, kept faint so the black-and-white theme holds.
+/// behind each of the three tab roots （推荐 / 探索 / 音乐库）.
+///
+/// It lives inside each page's own background, not behind the TabView:
+/// on iOS 26 the native tab controller's pages are opaque, so an aurora
+/// placed behind the whole TabView is covered everywhere and never seen.
+/// Each page carries the same aurora (same cover colours, same drift), so
+/// switching tabs still reads as one continuous backdrop.
+///
+/// The blobs are radial gradients moved by a Core Animation transform —
+/// no per-frame SwiftUI rebuild and no full-screen blur pass, which is
+/// what made the previous TimelineView + blur(70) version both faint
+/// (heavy dimming veil) and expensive.
 struct AuroraBackdropView: View {
     let coverURLs: [URL]
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var colors: [Color] = AuroraBackdropView.fallbackPalette
+    @State private var drifting = false
+
     private var base: Color { Theme.LikedMusic.background(colorScheme) }
     private var isDark: Bool { colorScheme == .dark }
+
+    /// Visible even before any cover colours arrive (or with an empty
+    /// library): deep violet / blue / teal / magenta, Apple-Music-ish.
+    private static let fallbackPalette: [Color] = [
+        Color(red: 0.36, green: 0.20, blue: 0.78),
+        Color(red: 0.10, green: 0.35, blue: 0.85),
+        Color(red: 0.05, green: 0.62, blue: 0.62),
+        Color(red: 0.78, green: 0.25, blue: 0.55),
+    ]
 
     var body: some View {
         ZStack {
             base
             GeometryReader { geometry in
                 let size = geometry.size
-                TimelineView(.animation(minimumInterval: 1.0 / 20.0,
-                                        paused: Platform.isReduceMotionEnabled)) { timeline in
-                    let t = Platform.isReduceMotionEnabled
-                        ? 0.0
-                        : timeline.date.timeIntervalSinceReferenceDate
-                    ZStack {
-                        ForEach(0..<3, id: \.self) { index in
-                            blob(index: index, time: t, size: size)
-                        }
+                ZStack {
+                    ForEach(0..<4, id: \.self) { index in
+                        blob(index: index, size: size)
                     }
                 }
-                .overlay(base.opacity(isDark ? 0.52 : 0.62))
+                .frame(width: size.width, height: size.height)
             }
+            // A light veil only: enough to keep text readable, not so
+            // much that the aurora disappears (the old 0.52 veil over
+            // 0.55-opacity blobs left ~26% colour and read as plain black).
+            base.opacity(isDark ? 0.18 : 0.30)
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-    }
-
-    @ViewBuilder
-    private func blob(index: Int, time: Double, size: CGSize) -> some View {
-        let phase = Double(index) * 2.1
-        let x = size.width * (0.22 + 0.28 * Double(index))
-            + CGFloat(sin(time / 17 + phase)) * size.width * 0.16
-        let y = size.height * (0.16 + 0.24 * Double(index))
-            + CGFloat(cos(time / 23 + phase * 1.3)) * size.height * 0.10
-        let diameter = max(size.width, size.height) * 0.85
-        Group {
-            if coverURLs.indices.contains(index * 3) {
-                CachedAsyncImage(url: coverURLs[index * 3], animated: false)
-            } else {
-                Circle().fill(isDark
-                    ? Color(red: 0.16, green: 0.16, blue: 0.22)
-                    : Color(red: 0.82, green: 0.84, blue: 0.90))
+        .onAppear {
+            guard !Platform.isReduceMotionEnabled else { return }
+            withAnimation(.easeInOut(duration: 17).repeatForever(autoreverses: true)) {
+                drifting = true
             }
         }
-        .frame(width: diameter, height: diameter)
-        .clipShape(Circle())
-        .blur(radius: 70)
-        .saturation(1.35)
-        .opacity(isDark ? 0.55 : 0.45)
-        .position(x: x, y: y)
+        .task(id: coverURLs.prefix(12).map(\.absoluteString)) {
+            await loadCoverColors()
+        }
+    }
+
+    private func blob(index: Int, size: CGSize) -> some View {
+        let color = colors[index % colors.count]
+        let diameter = max(size.width, size.height) * 0.95
+        // Resting centres spread over the page; the drift moves each blob
+        // a good fraction of the screen so the flow is plainly visible.
+        let centers: [(CGFloat, CGFloat)] = [(0.18, 0.14), (0.85, 0.32), (0.25, 0.72), (0.80, 0.88)]
+        let drifts: [(CGFloat, CGFloat)] = [(0.34, 0.20), (-0.38, 0.26), (0.40, -0.18), (-0.30, -0.24)]
+        let center = centers[index]
+        let drift = drifts[index]
+        return Circle()
+            .fill(RadialGradient(
+                colors: [color.opacity(isDark ? 0.62 : 0.42), color.opacity(0)],
+                center: .center, startRadius: 0, endRadius: diameter / 2))
+            .frame(width: diameter, height: diameter)
+            .position(x: size.width * (center.0 + (drifting ? drift.0 : 0)),
+                      y: size.height * (center.1 + (drifting ? drift.1 : 0)))
+            .scaleEffect(drifting ? 1.18 : 0.92)
+    }
+
+    /// Tint the blobs from the user's covers (average colour, un-weighted
+    /// back to full strength). Falls back to the palette per missing slot.
+    private func loadCoverColors() async {
+        let picks = [0, 3, 6, 9].compactMap { coverURLs.indices.contains($0) ? coverURLs[$0] : nil }
+        guard !picks.isEmpty else { return }
+        var loaded: [Color] = []
+        for url in picks {
+            if let assets = await DetailArtworkProvider.shared.assets(for: url) {
+                loaded.append(Self.boostedColor(assets))
+            }
+        }
+        guard !loaded.isEmpty, !Task.isCancelled else { return }
+        // Fill any missing slots from the palette so all four blobs glow.
+        while loaded.count < 4 {
+            loaded.append(Self.fallbackPalette[loaded.count])
+        }
+        withAnimation(.easeInOut(duration: 1.2)) { colors = loaded }
+    }
+
+    private static func boostedColor(_ assets: DetailArtworkAssets) -> Color {
+        // DetailArtworkProvider mixes the average toward a neutral base;
+        // invert that mix to recover the cover's own colour.
+        let weight = assets.isDark ? 0.38 : 0.30
+        let neutral = assets.isDark ? 0.055 * 0.62 : 0.94 * 0.70
+        func channel(_ value: Double) -> Double {
+            min(1, max(0, (value - neutral) / weight))
+        }
+        return Color(red: channel(assets.red),
+                     green: channel(assets.green),
+                     blue: channel(assets.blue))
     }
 }
 
 /// Scheme 2, home only: tilted rows of cover tiles drifting like a conveyor
-/// across the top third, under frosted glass and a gradient dissolving into
-/// the aurora. Parallax-lags and fades out as the page scrolls. With too
-/// few covers it stays away and the aurora carries the page alone.
+/// across the top third, under a soft veil dissolving into the aurora
+/// below. Parallax-lags and fades out as the page scrolls. With too few
+/// covers it stays away and the aurora carries the page alone.
+///
+/// Seamless loop: each row is one sequence of tiles duplicated back to
+/// back, translated by exactly one sequence width with a linear
+/// repeat-forever transform animation. At the wrap the second copy sits
+/// where the first started, so the wall never jumps back to the beginning
+/// or replays. The motion is a layer transform only — no TimelineView
+/// rebuilding rows every frame, and no backdrop material re-blurring the
+/// moving wall (that pair was the jank).
 struct HomeCoverWall: View {
     let coverURLs: [URL]
     /// Vertical scroll offset of the home list (0 at rest, negative scrolled up).
@@ -130,33 +179,31 @@ struct HomeCoverWall: View {
     private var wall: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
-            TimelineView(.animation(minimumInterval: 1.0 / 20.0,
-                                    paused: Platform.isReduceMotionEnabled)) { timeline in
-                let t = Platform.isReduceMotionEnabled
-                    ? 0.0
-                    : timeline.date.timeIntervalSinceReferenceDate
-                VStack(spacing: 10) {
-                    ForEach(0..<4, id: \.self) { row in
-                        wallRow(row: row, time: t, width: width)
-                    }
+            VStack(spacing: 10) {
+                ForEach(0..<4, id: \.self) { row in
+                    CoverWallRow(
+                        urls: rowURLs(row: row, width: width),
+                        speed: row.isMultiple(of: 2) ? 11 : -8
+                    )
                 }
-                .rotationEffect(.degrees(-7))
-                .scaleEffect(1.25)
-                .frame(width: width, height: 330, alignment: .center)
             }
+            .rotationEffect(.degrees(-7))
+            .scaleEffect(1.25)
+            .frame(width: width, height: 330, alignment: .center)
             .frame(width: width, height: 330)
             .clipped()
             .overlay {
-                Rectangle()
-                    .fill(.ultraThinMaterial)
-                    .opacity(0.55)
+                // Frosted veil without a live backdrop blur: a translucent
+                // wash plus the dissolve gradient. Static layers composite
+                // for free while the rows move underneath.
+                base.opacity(isDark ? 0.28 : 0.34)
             }
             .overlay {
                 LinearGradient(
                     stops: [
                         .init(color: base.opacity(isDark ? 0.30 : 0.35), location: 0),
-                        .init(color: base.opacity(0.05), location: 0.35),
-                        .init(color: base.opacity(0.75), location: 0.78),
+                        .init(color: base.opacity(0.02), location: 0.35),
+                        .init(color: base.opacity(0.55), location: 0.78),
                         .init(color: base, location: 1),
                     ],
                     startPoint: .top, endPoint: .bottom
@@ -166,24 +213,56 @@ struct HomeCoverWall: View {
         .frame(height: 330)
     }
 
-    private func wallRow(row: Int, time: Double, width: CGFloat) -> some View {
-        let tile: CGFloat = 74
-        let pitch = tile + 10
-        let count = Int(width / pitch) + 4
-        // Alternate drift direction per row; wrap by one tile pitch so the
-        // conveyor never shows a seam. Covers repeat with a row offset so a
-        // short library still fills the wall without obvious tiling.
-        let speed = row.isMultiple(of: 2) ? 7.0 : -5.0
-        let drift = CGFloat((time * speed).truncatingRemainder(dividingBy: Double(pitch)))
-        return HStack(spacing: 10) {
-            ForEach(0..<count, id: \.self) { column in
-                let url = coverURLs[(row * 5 + column) % coverURLs.count]
+    /// One row's tile sequence: enough tiles to cover the (tilted, scaled)
+    /// width, covers repeating with a row offset so a short library still
+    /// fills the wall. The sequence is what gets duplicated for the loop.
+    private func rowURLs(row: Int, width: CGFloat) -> [URL] {
+        let count = Int(width * 1.25 / CoverWallRow.pitch) + 2
+        return (0..<count).map { coverURLs[(row * 5 + $0) % coverURLs.count] }
+    }
+}
+
+/// One conveyor row: the tile sequence twice, sliding by one sequence
+/// width forever. Transform-only animation, so it stays at display rate
+/// regardless of what the page above it is doing.
+private struct CoverWallRow: View {
+    let urls: [URL]
+    /// Points per second; sign is direction.
+    let speed: Double
+
+    static let tile: CGFloat = 74
+    static let pitch: CGFloat = tile + 10
+
+    @State private var shifted = false
+
+    private var sequenceWidth: CGFloat { CGFloat(urls.count) * Self.pitch }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            sequence
+            sequence
+        }
+        .offset(x: shifted ? -sequenceWidth : 0)
+        .frame(width: sequenceWidth, alignment: .leading)
+        .onAppear {
+            guard !Platform.isReduceMotionEnabled, speed != 0 else { return }
+            // Negative speed runs the same loop backwards: start one
+            // sequence to the left (identical picture) and slide right.
+            if speed < 0 { shifted = true }
+            withAnimation(.linear(duration: Double(sequenceWidth) / abs(speed))
+                .repeatForever(autoreverses: false)) {
+                shifted.toggle()
+            }
+        }
+    }
+
+    private var sequence: some View {
+        HStack(spacing: 10) {
+            ForEach(Array(urls.enumerated()), id: \.offset) { _, url in
                 CachedAsyncImage(url: url, animated: false)
-                    .frame(width: tile, height: tile)
+                    .frame(width: Self.tile, height: Self.tile)
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
         }
-        .offset(x: drift - pitch)
-        .frame(width: width, alignment: .leading)
     }
 }

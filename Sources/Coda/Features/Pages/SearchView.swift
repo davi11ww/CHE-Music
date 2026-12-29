@@ -329,6 +329,7 @@ struct SearchView: View {
     private var phoneLayout = PhonePageLayout()
     @StateObject private var session: SearchSession
     @ObservedObject private var mode = AggregateMode.shared
+    @StateObject private var homeModel = AggregateHomeModel.shared
     @EnvironmentObject private var account: AccountStore
     @State private var searchText: String = ""
     @State private var searchKeywords: [String] = []
@@ -346,6 +347,13 @@ struct SearchView: View {
 
     var body: some View {
         searchPage
+        .background {
+            // Pure aurora behind 探索 on phone, in the page's own
+            // background (behind the iOS 26 TabView it would be covered).
+            if phoneLayout.isEnabled {
+                AuroraBackdropView(coverURLs: homeModel.ambientCoverURLs)
+            }
+        }
         .onSubmit(of: .search) {
             session.setQuery(searchText)
             #if os(iOS)

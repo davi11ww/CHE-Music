@@ -7,7 +7,7 @@ struct LibraryView: View {
     @Environment(\.openDestination) private var openDestination
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var aggregate = AggregateMode.shared
-    @Environment(\.ambientBackdropActive) private var ambientBackdropActive
+    @StateObject private var homeModel = AggregateHomeModel.shared
     @State private var showSettings = false
 
     var phoneLayout = PhonePageLayout()
@@ -15,6 +15,13 @@ struct LibraryView: View {
 
     var body: some View {
         libraryPage
+        .background {
+            // Pure aurora behind the library on phone (the page itself is
+            // transparent there); iPad/Mac keep the artwork backdrop.
+            if isPhone {
+                AuroraBackdropView(coverURLs: homeModel.ambientCoverURLs)
+            }
+        }
         .textCase(nil)
         .appTabRootNavigationTitle(String(localized: "音乐库"))
         .panelRefresh(key: "ios-library:\(account.sessionRevision):\(account.libraryRevision):\(SidebarResources.playbackRevision)") { force in
@@ -70,7 +77,7 @@ struct LibraryView: View {
         let entries = LibraryAccountEntry.enabled
         return ProfileDetailPage(artworkBackdropURL: isPhone ? nil : entries.first?.avatarURL,
                                  usesArtworkBackdrop: !isPhone,
-                                 transparentBackground: isPhone && ambientBackdropActive) {
+                                 transparentBackground: isPhone) {
             // Its own stack, so the title can lift it on phone/compact; same spacing as the page's.
             VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                 // The section spacing, then the account header's top padding.
