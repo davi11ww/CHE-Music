@@ -50,6 +50,20 @@ struct MotionCoverMatcher: Sendable {
             if let found = try await open((exact.isEmpty ? albums : exact).map(\.id)) { return found }
         }
         if matched { return .noVideo }
+        // Name variants: Traditional/Simplified and alias spellings often
+        // file the release under a different search term than the bare
+        // album + artist pair.
+        let simplifiedAlbum = track.album.name.applyingTransform(
+            StringTransform("Traditional-Simplified"), reverse: false) ?? track.album.name
+        if simplifiedAlbum != track.album.name,
+           let hits = AppleMusicPage.search(try await searchPage("\(simplifiedAlbum) \(artist)")) {
+            let albums = hits.albums.filter {
+                Self.sameRelease($0.title, track.album.name)
+                    && RecordingMatcher.creditsMainArtist($0.artists, target: target)
+            }
+            if let found = try await open(albums.map(\.id)) { return found }
+            if matched { return .noVideo }
+        }
         // Compilations and albums filed under another artist: by the song.
         if let hits = AppleMusicPage.search(try await searchPage(RecordingTitle.searchKeyword(for: track))) {
             let songs = hits.songs.filter {
@@ -72,7 +86,15 @@ struct MotionCoverMatcher: Sendable {
 
     static func sameRelease(_ lhs: String, _ rhs: String) -> Bool {
         let lhs = RecordingTitle(plainAlbum(lhs)), rhs = RecordingTitle(plainAlbum(rhs))
-        return !lhs.base.isEmpty && lhs.base == rhs.base && lhs.versions == rhs.versions
+        guard !lhs.base.isEmpty, lhs.base == rhs.base else { return false }
+        if lhs.versions == rhs.versions { return true }
+        // Edition tags (Deluxe / Remastered / Anniversary …) usually share
+        // the same motion artwork; a version tag on only one side, or
+        // edition-only tags on both, still counts as the same release.
+        // Performance tags (Live, Remix, 伴奏) never do.
+        let performance: Set<String> = ["live", "remix", "伴奏", "instrumental", "cover", "翻唱"]
+        return lhs.versions.isDisjoint(with: performance)
+            && rhs.versions.isDisjoint(with: performance)
     }
 
     private static func exactTitle(_ lhs: String, _ rhs: String) -> Bool {

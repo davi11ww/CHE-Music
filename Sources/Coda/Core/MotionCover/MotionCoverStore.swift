@@ -246,11 +246,15 @@ struct MotionCoverFetcher: Sendable {
             ).find(track)
             if case .video = outcome { return outcome }
             // The web catalog is storefront-bound and its pages change shape;
-            // the m8tec index of the same editorial videos is the fallback.
+            // the m8tec index of the same editorial videos is the fallback,
+            // and NetEase's own dynamic cover covers releases Apple never
+            // made motion artwork for (much of the Chinese catalog).
             if let fallback = try? await m8tecArtwork(track) { return fallback }
+            if let fallback = try? await neteaseDynamicCover(track) { return fallback }
             return outcome
         } catch {
             if let fallback = try? await m8tecArtwork(track) { return fallback }
+            if let fallback = try? await neteaseDynamicCover(track) { return fallback }
             throw error
         }
     }
@@ -297,9 +301,24 @@ struct MotionCoverFetcher: Sendable {
     /// The API fuzzy-matches editions ("Deluxe", "Remastered"), so accept a
     /// name that contains or is contained by the wanted one, nothing looser.
     private static func sameName(_ found: String, _ wanted: String) -> Bool {
-        let lhs = RecordingMatcher.normalized(found)
-        let rhs = RecordingMatcher.normalized(wanted)
-        return !lhs.isEmpty && !rhs.isEmpty && (lhs.contains(rhs) || rhs.contains(lhs))
+        func plain(_ text: String) -> String {
+            var value = RecordingMatcher.normalized(text)
+            // Edition suffixes and featuring credits do not change which
+            // release's artwork this is.
+            for suffix in ["deluxe", "deluxeedition", "remastered", "remaster",
+                           "anniversaryedition", "expandededition", "specialedition",
+                           "single", "ep"] where value.hasSuffix(suffix) {
+                value = String(value.dropLast(suffix.count))
+            }
+            return value
+        }
+        let lhs = plain(found), rhs = plain(wanted)
+        if !lhs.isEmpty, !rhs.isEmpty, lhs.contains(rhs) || rhs.contains(lhs) { return true }
+        // Artist alias / co-credit: the first credited name matching is
+        // enough alongside an album match checked by the caller.
+        let foundFirst = RecordingMatcher.credits(in: found).first.map(RecordingMatcher.normalized) ?? ""
+        let wantedFirst = RecordingMatcher.credits(in: wanted).first.map(RecordingMatcher.normalized) ?? ""
+        return !foundFirst.isEmpty && foundFirst == wantedFirst
     }
 
     private func page(_ path: String, query: [URLQueryItem] = []) async throws -> String {
@@ -327,6 +346,22 @@ struct MotionCoverFetcher: Sendable {
     }
 
     func download(_ master: URL, to destination: URL) async throws {
+        if master.pathExtension.lowercased() == "mp4" {
+            // A plain video file (NetEase dynamic cover), not an HLS
+            // playlist: download it as-is, size-capped.
+            let (file, response) = try await session.download(from: master)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value ?? 0
+            guard (response as? HTTPURLResponse)?.statusCode == 200,
+                  size > 0, size <= MotionCoverStore.maximumFileBytes else {
+                throw MotionCoverStore.Failure.badResponse
+            }
+            try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true)
+            try? FileManager.default.removeItem(at: destination)
+            try FileManager.default.moveItem(at: file, to: destination)
+            return
+        }
         guard let variant = MotionCoverPlaylist.variant(in: try await text(master), at: master),
               let media = MotionCoverPlaylist.mediaFile(in: try await text(variant), at: variant) else {
             throw MotionCoverStore.Failure.unusablePlaylist

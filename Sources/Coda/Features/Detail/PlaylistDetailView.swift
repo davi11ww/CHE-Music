@@ -67,6 +67,8 @@ struct PlaylistDetailView: View {
     @State private var searchFocused = false
     #if os(iOS)
     @State private var showSearch = false
+    @StateObject private var motionCover = MotionCoverModel()
+    @ObservedObject private var settings = SettingsManager.shared
     #endif
 
     init(playlistID: Int, isLikedList: Bool = false, recommendationContext: RecommendationContext? = nil, onDeleted: (() -> Void)? = nil) {
@@ -198,7 +200,7 @@ struct PlaylistDetailView: View {
             if let detail = displayedDetail {
                 let filteredTracks = model.loadedScope == account.offlineScope ? model.filteredTracks : []
                 let hasSearchQuery = !model.filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                SongCollectionSplitPage {
+                SongCollectionSplitPage(bleedsToTop: usesMotionHeader) {
                     collectionHeader(detail)
                 } content: {
                     #if os(iOS)
@@ -281,6 +283,15 @@ struct PlaylistDetailView: View {
         }
         .id("playlistTop")
         .loadingCrossfade(model.isLoading)
+        #if os(iOS)
+        .preference(key: AppPageBleedKey.self, value: usesMotionHeader)
+        .task(id: "\(playlistID)-\(model.tracks.first?.id ?? 0)-\(settings.motionCoverEnabled)") {
+            // The first song's album stands for the playlist header; no
+            // motion artwork, no full-bleed header, the square cover stays.
+            await motionCover.load(settings.motionCoverEnabled && usesPhoneHeader
+                                   ? model.tracks.first : nil)
+        }
+        #endif
         .modifier(DetailArtworkBackground(artworkURL: displayedDetail?.coverURL))
         .musicLibraryNavigationTitle(displayedDetail?.name ?? String(localized: "歌单"), enabled: true)
         #if os(iOS)
@@ -317,16 +328,97 @@ struct PlaylistDetailView: View {
         }
     }
 
+    /// Phone with motion artwork for the first song's album: the header
+    /// goes full-bleed like the album/artist pages. Without it the
+    /// square boxed cover stays.
+    private var usesMotionHeader: Bool {
+        #if os(iOS)
+        usesPhoneHeader && settings.motionCoverEnabled
+            && motionCover.cover != nil && motionCover.isFor(model.tracks.first)
+        #else
+        false
+        #endif
+    }
+
+    private var searchRevealed: Bool {
+        #if os(iOS)
+        showSearch || !model.filter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        #else
+        true
+        #endif
+    }
+
+    @ViewBuilder
     private func collectionHeader(_ detail: PlaylistDetail) -> some View {
+        Group {
+            #if os(iOS)
+            if usesMotionHeader, let cover = motionCover.cover {
+                // The square cover's frame dissolves away into the
+                // full-screen motion artwork.
+                AMDetailHeader(baseColor: cover.base, title: detail.name,
+                               subtitle: detail.creator?.nickname ?? provider.name,
+                               metadata: metadataText(detail)) {
+                    AlbumMotionCover(cover: cover)
+                } actions: {
+                    VStack(spacing: Theme.Spacing.component) {
+                        detailActions(detail)
+                        RevealedPlaylistSearch(text: $model.filter, isFocused: $searchFocused,
+                                               revealed: searchRevealed)
+                    }
+                }
+                .id(cover.url)
+                .transition(.opacity)
+            } else {
+                playlistHeader(detail)
+            }
+            #else
+            playlistHeader(detail)
+            #endif
+        }
+        .animation(.easeInOut(duration: 0.45), value: usesMotionHeader)
+        #if os(iOS)
+        .background {
+            if usesPhoneHeader {
+                // Search stays hidden until the page is pulled down at
+                // the top; scrolling back up hides it again (unless a
+                // query is typed). Same for every personal playlist.
+                PlaylistSearchScrollGesture(
+                    isSearchActive: searchRevealed,
+                    onPullDown: {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                            showSearch = true
+                        }
+                        searchFocused = true
+                    },
+                    onScrollUp: {
+                        guard model.filter.isEmpty else { return }
+                        searchFocused = false
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+                            showSearch = false
+                        }
+                    })
+                .frame(width: 0, height: 0)
+            }
+        }
+        #endif
+    }
+
+    private func metadataText(_ detail: PlaylistDetail) -> String {
+        detail.playCount > 0
+            ? String(localized: "\(detail.trackCount) 首歌曲 · \(Formatters.playCount(detail.playCount)) 次播放")
+            : String(localized: "\(detail.trackCount) 首歌曲")
+    }
+
+    private func playlistHeader(_ detail: PlaylistDetail) -> some View {
         PlaylistHeader(
             artworkURL: detail.coverURL,
             title: detail.name,
             subtitle: detail.creator?.nickname ?? provider.name,
             avatarURL: detail.creator?.avatarUrl,
-            metadataText: detail.playCount > 0
-                ? String(localized: "\(detail.trackCount) 首歌曲 · \(Formatters.playCount(detail.playCount)) 次播放")
-                : String(localized: "\(detail.trackCount) 首歌曲"),
-            filter: $model.filter, searchFocused: $searchFocused
+            metadataText: metadataText(detail),
+            filter: $model.filter, searchFocused: $searchFocused,
+            searchBelowActions: usesPhoneHeader,
+            searchRevealed: searchRevealed
         ) {
             detailActions(detail)
         }

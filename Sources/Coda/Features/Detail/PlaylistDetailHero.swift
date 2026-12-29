@@ -19,6 +19,10 @@ struct PlaylistHeader<Actions: View>: View {
     @Binding var searchFocused: Bool
     var searchPlaceholder: String = String(localized: "在歌单中搜索")
     var isLoading = false
+    /// Phone only: keep the search field hidden until revealed (pull-down),
+    /// then show it below the action row instead of above the hero.
+    var searchBelowActions = false
+    var searchRevealed = true
     @ViewBuilder var actions: () -> Actions
 
     var body: some View {
@@ -46,18 +50,29 @@ struct PlaylistHeader<Actions: View>: View {
                                          isLoading: isLoading, actions: actions)
                 } else {
                     VStack(spacing: 0) {
-                        // Search is static page chrome. Keep its actual geometry rather
-                        // than presenting it as the first, cover-like skeleton block.
-                        PlaylistSearchBar(text: $filter, isFocused: $searchFocused,
-                                              placeholder: searchPlaceholder)
-                            .disabled(isLoading)
-                        .padding(.horizontal, phoneLayout.contentInset)
-                        .padding(.top, Theme.Spacing.small)
+                        if !searchBelowActions {
+                            // Search is static page chrome. Keep its actual geometry rather
+                            // than presenting it as the first, cover-like skeleton block.
+                            PlaylistSearchBar(text: $filter, isFocused: $searchFocused,
+                                                  placeholder: searchPlaceholder)
+                                .disabled(isLoading)
+                            .padding(.horizontal, phoneLayout.contentInset)
+                            .padding(.top, Theme.Spacing.small)
+                        }
 
                         PlaylistDetailHero(artworkURL: artworkURL, title: title,
                                                subtitle: subtitle, avatarURL: avatarURL,
                                                metadataText: metadataText, isLoading: isLoading,
-                                               bottomPadding: 0, actions: actions)
+                                               bottomPadding: 0) {
+                            VStack(spacing: Theme.Spacing.component) {
+                                actions()
+                                if searchBelowActions {
+                                    RevealedPlaylistSearch(text: $filter, isFocused: $searchFocused,
+                                                           placeholder: searchPlaceholder,
+                                                           revealed: searchRevealed)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -250,6 +265,32 @@ struct PlaylistSearchBar: View {
         .compatGlass(interactive: true, in: Capsule())
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("playlistSearchBar")
+    }
+}
+
+/// The in-playlist search field, hidden until a pull-down reveals it
+/// below the action row. It grows out of the row above it (height,
+/// opacity and a short slide together) instead of hard-cutting in, and
+/// collapses the same way when hidden again.
+struct RevealedPlaylistSearch: View {
+    var phoneLayout = PhonePageLayout()
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    var placeholder: String = String(localized: "在歌单中搜索")
+    let revealed: Bool
+
+    var body: some View {
+        Group {
+            if revealed {
+                PlaylistSearchBar(text: $text, isFocused: $isFocused,
+                                  placeholder: placeholder)
+                    .padding(.horizontal, phoneLayout.contentInset)
+                    .transition(.asymmetric(
+                        insertion: .opacity.combined(with: .move(edge: .top)),
+                        removal: .opacity.combined(with: .move(edge: .top))))
+            }
+        }
+        .animation(.spring(response: 0.42, dampingFraction: 0.86), value: revealed)
     }
 }
 
