@@ -17,8 +17,20 @@ extension AggregateHomeModel {
             for radar in home.radars { add(radar.coverURL?.resizedImageURL(256)) }
             for album in home.albums { add(album.picUrl?.resizedImageURL(256)) }
         }
+        if urls.isEmpty {
+            // Cold start: last session's covers, so the wall and aurora
+            // are there on the first frame instead of popping in.
+            return (UserDefaults.standard.stringArray(forKey: Self.ambientCoverCacheKey) ?? [])
+                .compactMap(URL.init(string:))
+        }
+        let strings = urls.map(\.absoluteString)
+        if UserDefaults.standard.stringArray(forKey: Self.ambientCoverCacheKey) != strings {
+            UserDefaults.standard.set(strings, forKey: Self.ambientCoverCacheKey)
+        }
         return urls
     }
+
+    private static let ambientCoverCacheKey = "ambientCoverURLsCache"
 }
 
 /// Scheme 1: a slowly flowing fluid aurora tinted by the user's own covers,
