@@ -15,6 +15,8 @@ struct AggregateHomeView: View {
     @ObservedObject private var accounts = MusicAccountManager.shared
     /// Scroll position for the ambient backdrop's parallax/fade only.
     @State private var scrollOffset: CGFloat = 0
+    /// Launch entrance: aurora and cover wall fade in, cards fly in.
+    @State private var backdropShown = false
 
 
     private var providerKey: String {
@@ -81,6 +83,10 @@ struct AggregateHomeView: View {
                 AuroraBackdropView(coverURLs: model.ambientCoverURLs)
                 HomeCoverWall(coverURLs: model.ambientCoverURLs, scrollOffset: scrollOffset)
             }
+            .opacity(backdropShown ? 1 : 0)
+            .onAppear {
+                withAnimation(.easeOut(duration: 0.9)) { backdropShown = true }
+            }
         }
         .appTabRootNavigationTitle(String(localized: "推荐"))
         .task(id: likedKey) {
@@ -137,6 +143,10 @@ private struct LoopingFeaturedScroll: View {
     let inset: CGFloat
     @State private var position = ScrollPosition()
     @State private var centered = false
+    @State private var entered = false
+    @State private var offset: CGFloat = 0
+    @State private var lastTouch = Date.distantPast
+    @State private var touching = false
 
     private var pitch: CGFloat { FeaturedCard.width + Theme.Spacing.control }
     private var sequenceWidth: CGFloat { pitch * CGFloat(max(slots.count, 1)) }
@@ -145,8 +155,15 @@ private struct LoopingFeaturedScroll: View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: Theme.Spacing.control) {
                 ForEach(0..<3, id: \.self) { copy in
-                    ForEach(slots) { slot in
-                        card(slot).id("\(copy)-\(slot.id)")
+                    ForEach(Array(slots.enumerated()), id: \.element.id) { index, slot in
+                        card(slot)
+                            .id("\(copy)-\(slot.id)")
+                            // Launch entrance: cards fly in from the
+                            // lower right, staggered, spring-settled.
+                            .offset(x: entered ? 0 : 90, y: entered ? 0 : 46)
+                            .opacity(entered ? 1 : 0)
+                            .animation(.spring(response: 0.62, dampingFraction: 0.82)
+                                .delay(Double(min(index, 4)) * 0.07), value: entered)
                     }
                 }
             }
@@ -155,25 +172,40 @@ private struct LoopingFeaturedScroll: View {
             .scrollTargetLayout()
         }
         .scrollPosition($position)
-        .scrollTargetBehavior(.viewAligned)
         .compatScrollClipDisabled()
         .onAppear {
             guard !centered else { return }
             centered = true
             position.scrollTo(x: sequenceWidth)
+            entered = true
+        }
+        .onScrollPhaseChange { _, phase in
+            touching = phase != .idle
+            if touching { lastTouch = Date() }
+        }
+        .task {
+            // Slow auto-scroll, looping seamlessly; a touch pauses it
+            // and it resumes after 3 s without interaction.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(50))
+                guard centered, entered, !touching,
+                      Date().timeIntervalSince(lastTouch) > 3 else { continue }
+                position.scrollTo(x: offset + 0.85)
+            }
         }
         .onChange(of: slots.count) { _, _ in
             position.scrollTo(x: sequenceWidth)
         }
         .onScrollGeometryChange(for: CGFloat.self) { geometry in
             geometry.contentOffset.x
-        } action: { _, offset in
+        } action: { _, newOffset in
+            offset = newOffset
             // Recenter by exactly one sequence: the visible cards are
             // identical, so the jump is invisible even mid-fling.
-            if offset < sequenceWidth * 0.5 {
-                position.scrollTo(x: offset + sequenceWidth)
-            } else if offset > sequenceWidth * 1.5 {
-                position.scrollTo(x: offset - sequenceWidth)
+            if newOffset < sequenceWidth * 0.5 {
+                position.scrollTo(x: newOffset + sequenceWidth)
+            } else if newOffset > sequenceWidth * 1.5 {
+                position.scrollTo(x: newOffset - sequenceWidth)
             }
         }
     }

@@ -841,10 +841,6 @@ public struct IOSMainWindow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var showLogin = false
-    /// Cold-start splash: covers the empty/skeleton flash until the
-    /// first recommendations land (or a short timeout).
-    @State private var showLaunchSplash = true
-    @StateObject private var launchHomeModel = AggregateHomeModel.shared
     @State private var homePath: [Destination] = []
     @State private var picksPath: [Destination] = []
     @State private var searchPath: [Destination] = []
@@ -865,30 +861,7 @@ public struct IOSMainWindow: View {
     }
 
     public var body: some View {
-        ZStack {
-            presentationRoot
-            if showLaunchSplash {
-                LaunchSplashView()
-                    .transition(.opacity)
-                    .zIndex(10)
-            }
-        }
-        .task {
-            // Minimum display so the animation reads as intentional,
-            // then leave as soon as any platform's picks arrive;
-            // never hold the user past 2.4 s.
-            let started = Date()
-            while Date().timeIntervalSince(started) < 2.4 {
-                let ready = launchHomeModel.homes.contains {
-                    !$0.daily.isEmpty || !$0.featuredPlaylists.isEmpty || !$0.albums.isEmpty
-                }
-                if ready, Date().timeIntervalSince(started) > 0.85 { break }
-                try? await Task.sleep(for: .milliseconds(120))
-            }
-            withAnimation(.easeOut(duration: 0.45)) { showLaunchSplash = false }
-        }
-            // coda://nowplaying (registered in Info.plist) lands on the
-            // player, e.g. from a Live Activity or widget tap.
+        presentationRoot
             .onOpenURL { url in
                 guard url.scheme == "coda", url.host == "nowplaying",
                       player.hasCurrentTrack else { return }
@@ -1661,10 +1634,6 @@ private enum NowPlayingTransitionID {
 /// Keeping this state here also makes cancellation return to the same player.
 private struct NowPlayingLoginPresenter: ViewModifier {
     @State private var showLogin = false
-    /// Cold-start splash: covers the empty/skeleton flash until the
-    /// first recommendations land (or a short timeout).
-    @State private var showLaunchSplash = true
-    @StateObject private var launchHomeModel = AggregateHomeModel.shared
     @State private var loginRouter = ActionRouter()
 
     func body(content: Content) -> some View {
