@@ -142,7 +142,7 @@ private struct PageFormToggleStyle: ToggleStyle {
             Toggle("", isOn: configuration.$isOn)
                 .toggleStyle(.switch)
                 .controlSize(.small)
-                .tint(Theme.accent)
+                .tint(Theme.switchTint)
                 .labelsHidden()
         }
     }
@@ -174,3 +174,19 @@ private struct PageFormNavigationRowStyle: ButtonStyle {
     }
 }
 #endif
+
+
+/// App-wide switch: same layout as the grouped form's, with the gray
+/// on-track so the thumb stays visible in the monochrome theme.
+struct MonochromeToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(alignment: .center) {
+            configuration.label
+            Spacer(minLength: 12)
+            Toggle("", isOn: configuration.$isOn)
+                .toggleStyle(.switch)
+                .tint(Theme.switchTint)
+                .labelsHidden()
+        }
+    }
+}

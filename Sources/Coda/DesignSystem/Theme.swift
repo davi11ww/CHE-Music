@@ -56,6 +56,23 @@ enum Theme {
         static let cover = Color(red: 0.43, green: 0.43, blue: 0.45)
     }
 
+    /// Switch on-track colour. The accent is pure white on dark pages,
+    /// which made the white thumb invisible on a white track; a mid
+    /// gray track keeps thumb and track distinguishable both ways.
+    static let switchTint: Color = {
+        #if os(iOS)
+        return Color(uiColor: UIColor { trait in
+            trait.userInterfaceStyle == .dark
+                ? UIColor(white: 0.48, alpha: 1) : UIColor(white: 0.42, alpha: 1)
+        })
+        #else
+        return Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                ? NSColor(white: 0.48, alpha: 1) : NSColor(white: 0.42, alpha: 1)
+        })
+        #endif
+    }()
+
     static let accentGradient = LinearGradient(
         colors: [accent, accentDeep],
         startPoint: .topLeading, endPoint: .bottomTrailing

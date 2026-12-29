@@ -884,6 +884,7 @@ public struct IOSMainWindow: View {
             .environmentObject(toasts)
             .environmentObject(artworkStore)
             .tint(Theme.accent)
+            .toggleStyle(MonochromeToggleStyle())
             .preferredColorScheme(settings.appearance.colorScheme)
             // `.preferredColorScheme(nil)` does not reliably hand a fixed theme
             // back to the system; set the windows' own style too.
