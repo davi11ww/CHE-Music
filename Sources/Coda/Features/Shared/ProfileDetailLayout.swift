@@ -14,6 +14,7 @@ struct ProfileDetailLayout: DynamicProperty {
 struct ProfileDetailPage<Content: View>: View {
     var artworkBackdropURL: String?
     var usesArtworkBackdrop: Bool
+    var transparentBackground = false
     @ViewBuilder var content: () -> Content
     private var layout = ProfileDetailLayout()
     @Environment(\.colorScheme) private var colorScheme
@@ -32,7 +33,8 @@ struct ProfileDetailPage<Content: View>: View {
             }
         }
         .modifier(DetailArtworkBackground(artworkURL: artworkBackdropURL,
-                                         enabled: usesArtworkBackdrop))
+                                         enabled: usesArtworkBackdrop,
+                                         transparentWhenDisabled: transparentBackground))
     }
 }
 

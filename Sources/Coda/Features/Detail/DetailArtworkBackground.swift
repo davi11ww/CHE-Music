@@ -115,6 +115,8 @@ actor DetailArtworkProvider {
 struct DetailArtworkBackground: ViewModifier {
     let artworkURL: String?
     var enabled = true
+    /// Stay transparent instead of painting the page background (shared aurora behind).
+    var transparentWhenDisabled = false
     @Environment(\.colorScheme) private var systemScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var assets: DetailArtworkAssets?
@@ -151,6 +153,8 @@ struct DetailArtworkBackground: ViewModifier {
                         .clipped()
                     }
                     .ignoresSafeArea().accessibilityHidden(true)
+                } else if transparentWhenDisabled {
+                    Color.clear
                 } else {
                     Theme.LikedMusic.background(systemScheme)
                 }

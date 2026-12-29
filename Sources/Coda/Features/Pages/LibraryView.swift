@@ -7,6 +7,7 @@ struct LibraryView: View {
     @Environment(\.openDestination) private var openDestination
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var aggregate = AggregateMode.shared
+    @Environment(\.ambientBackdropActive) private var ambientBackdropActive
     @State private var showSettings = false
 
     var phoneLayout = PhonePageLayout()
@@ -68,7 +69,8 @@ struct LibraryView: View {
     private var libraryPage: some View {
         let entries = LibraryAccountEntry.enabled
         return ProfileDetailPage(artworkBackdropURL: isPhone ? nil : entries.first?.avatarURL,
-                                 usesArtworkBackdrop: !isPhone) {
+                                 usesArtworkBackdrop: !isPhone,
+                                 transparentBackground: isPhone && ambientBackdropActive) {
             // Its own stack, so the title can lift it on phone/compact; same spacing as the page's.
             VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                 // The section spacing, then the account header's top padding.

@@ -1,62 +1,72 @@
 import SwiftUI
 
-/// Home backdrop, scheme 1+2 combined: a slowly flowing fluid aurora tinted by
-/// the user's own covers underneath, and a drifting cover wall across the top
-/// third under frosted glass. Both rest under Reduce Motion, and the wall
-/// fades away as the page scrolls so lists stay readable.
-struct HomeAmbientBackdrop: View {
+/// True when a shared aurora already sits behind the page (the three tab
+/// roots), so the page itself must stay transparent above it.
+private struct AmbientBackdropActiveKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var ambientBackdropActive: Bool {
+        get { self[AmbientBackdropActiveKey.self] }
+        set { self[AmbientBackdropActiveKey.self] = newValue }
+    }
+}
+
+extension AggregateHomeModel {
+    /// Covers lending their colours/artwork to the ambient backdrop: featured
+    /// cards first, then daily songs, playlists, radars and new albums.
+    var ambientCoverURLs: [URL] {
+        var seen = Set<String>()
+        var urls: [URL] = []
+        func add(_ url: URL?) {
+            guard let url, seen.insert(url.absoluteString).inserted, urls.count < 36 else { return }
+            urls.append(url)
+        }
+        for slot in featureSlots { add(slot.feature?.coverURL) }
+        for home in homes {
+            for track in home.daily.prefix(12) { add(track.album.picUrl?.resizedImageURL(256)) }
+            for playlist in home.featuredPlaylists { add(playlist.coverURL?.resizedImageURL(256)) }
+            for radar in home.radars { add(radar.coverURL?.resizedImageURL(256)) }
+            for album in home.albums { add(album.picUrl?.resizedImageURL(256)) }
+        }
+        return urls
+    }
+}
+
+/// Scheme 1: a slowly flowing fluid aurora tinted by the user's own covers,
+/// shared behind all three tab roots （主页 / 探索 / 音乐库） so switching tabs
+/// never makes it jump. Same cover-coloured fluid language as the
+/// now-playing backdrop, kept faint so the black-and-white theme holds.
+struct AuroraBackdropView: View {
     let coverURLs: [URL]
-    /// Vertical scroll offset of the home list (0 at rest, negative scrolled up).
-    let scrollOffset: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
-
     private var base: Color { Theme.LikedMusic.background(colorScheme) }
     private var isDark: Bool { colorScheme == .dark }
 
-    /// Wall fully present at rest, gone after roughly one wall-height of scroll.
-    private var wallOpacity: Double {
-        Double(min(max(1 + scrollOffset / 300, 0), 1))
-    }
-
     var body: some View {
-        ZStack(alignment: .top) {
+        ZStack {
             base
-            aurora
-            if coverURLs.count >= 4 {
-                coverWall
-                    .opacity(wallOpacity)
-                    // Parallax: the wall lags behind the scrolling content.
-                    .offset(y: min(max(-scrollOffset * 0.35, 0), 120))
+            GeometryReader { geometry in
+                let size = geometry.size
+                TimelineView(.animation(minimumInterval: 1.0 / 20.0,
+                                        paused: Platform.isReduceMotionEnabled)) { timeline in
+                    let t = Platform.isReduceMotionEnabled
+                        ? 0.0
+                        : timeline.date.timeIntervalSinceReferenceDate
+                    ZStack {
+                        ForEach(0..<3, id: \.self) { index in
+                            blob(index: index, time: t, size: size)
+                        }
+                    }
+                }
+                .overlay(base.opacity(isDark ? 0.52 : 0.62))
             }
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .animation(.easeInOut(duration: 0.6), value: coverURLs.count >= 4)
-    }
-
-    // MARK: - Fluid aurora (scheme 1)
-
-    /// Three cover-tinted blobs drifting on slow Lissajous paths — the same
-    /// cover-coloured fluid language as the now-playing backdrop, kept faint
-    /// so the black-and-white theme never runs away with it.
-    private var aurora: some View {
-        GeometryReader { geometry in
-            let size = geometry.size
-            TimelineView(.animation(minimumInterval: 1.0 / 20.0,
-                                    paused: Platform.isReduceMotionEnabled)) { timeline in
-                let t = Platform.isReduceMotionEnabled
-                    ? 0.0
-                    : timeline.date.timeIntervalSinceReferenceDate
-                ZStack {
-                    ForEach(0..<3, id: \.self) { index in
-                        blob(index: index, time: t, size: size)
-                    }
-                }
-            }
-            .overlay(base.opacity(isDark ? 0.52 : 0.62))
-        }
     }
 
     @ViewBuilder
@@ -83,12 +93,41 @@ struct HomeAmbientBackdrop: View {
         .opacity(isDark ? 0.55 : 0.45)
         .position(x: x, y: y)
     }
+}
 
-    // MARK: - Cover wall (scheme 2)
+/// Scheme 2, home only: tilted rows of cover tiles drifting like a conveyor
+/// across the top third, under frosted glass and a gradient dissolving into
+/// the aurora. Parallax-lags and fades out as the page scrolls. With too
+/// few covers it stays away and the aurora carries the page alone.
+struct HomeCoverWall: View {
+    let coverURLs: [URL]
+    /// Vertical scroll offset of the home list (0 at rest, negative scrolled up).
+    let scrollOffset: CGFloat
 
-    /// Tilted rows of cover tiles drifting like a conveyor under frosted
-    /// glass and a gradient that dissolves into the page background.
-    private var coverWall: some View {
+    @Environment(\.colorScheme) private var colorScheme
+    private var base: Color { Theme.LikedMusic.background(colorScheme) }
+    private var isDark: Bool { colorScheme == .dark }
+
+    private var wallOpacity: Double {
+        Double(min(max(1 + scrollOffset / 300, 0), 1))
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.clear
+            if coverURLs.count >= 4 {
+                wall
+                    .opacity(wallOpacity)
+                    .offset(y: min(max(-scrollOffset * 0.35, 0), 120))
+            }
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+        .animation(.easeInOut(duration: 0.6), value: coverURLs.count >= 4)
+    }
+
+    private var wall: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
             TimelineView(.animation(minimumInterval: 1.0 / 20.0,
@@ -108,7 +147,6 @@ struct HomeAmbientBackdrop: View {
             .frame(width: width, height: 330)
             .clipped()
             .overlay {
-                // Frosted glass over the wall, heavier towards the bottom.
                 Rectangle()
                     .fill(.ultraThinMaterial)
                     .opacity(0.55)

@@ -10,30 +10,13 @@ private struct HomeScrollOffsetKey: PreferenceKey {
 struct AggregateHomeView: View {
     private var phoneLayout = PhonePageLayout()
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.ambientBackdropActive) private var ambientBackdropActive
     @ObservedObject private var mode = AggregateMode.shared
     @StateObject private var model = AggregateHomeModel.shared
     @ObservedObject private var accounts = MusicAccountManager.shared
     /// Scroll position for the ambient backdrop's parallax/fade only.
     @State private var scrollOffset: CGFloat = 0
 
-    /// Covers lending their colours/artwork to the ambient backdrop: featured
-    /// cards first, then daily songs, playlists, radars and new albums.
-    private var backdropCoverURLs: [URL] {
-        var seen = Set<String>()
-        var urls: [URL] = []
-        func add(_ url: URL?) {
-            guard let url, seen.insert(url.absoluteString).inserted, urls.count < 36 else { return }
-            urls.append(url)
-        }
-        for slot in model.featureSlots { add(slot.feature?.coverURL) }
-        for home in model.homes {
-            for track in home.daily.prefix(12) { add(track.album.picUrl?.resizedImageURL(256)) }
-            for playlist in home.featuredPlaylists { add(playlist.coverURL?.resizedImageURL(256)) }
-            for radar in home.radars { add(radar.coverURL?.resizedImageURL(256)) }
-            for album in home.albums { add(album.picUrl?.resizedImageURL(256)) }
-        }
-        return urls
-    }
 
     private var providerKey: String {
         mode.browsingProviders.map { "\($0.rawValue):\(mode.userID(of: $0) ?? "")" }.joined(separator: "|")
@@ -92,7 +75,15 @@ struct AggregateHomeView: View {
         }
         .environment(\.denseTrackRows, true)
         .background {
-            HomeAmbientBackdrop(coverURLs: backdropCoverURLs, scrollOffset: scrollOffset)
+            // The aurora is shared behind all three tabs; the cover wall is
+            // this page's own top block. Outside the tab shell (Mac), the
+            // page carries both itself.
+            ZStack(alignment: .top) {
+                if !ambientBackdropActive {
+                    AuroraBackdropView(coverURLs: model.ambientCoverURLs)
+                }
+                HomeCoverWall(coverURLs: model.ambientCoverURLs, scrollOffset: scrollOffset)
+            }
         }
         .appTabRootNavigationTitle(String(localized: "推荐"))
         .task(id: likedKey) {
