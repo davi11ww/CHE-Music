@@ -108,7 +108,7 @@ enum WeAPI {
         let params = try aes(aes(text, key: "0CoJUm6Qyw8W8jud"), key: secret)
         let modulus = "e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb7b725152b3ab17a876aea8a5aa76d2e417629ec4ee341f56135fccf695280104e0312ecbda92557c938701114af6a50234131c685437d02223b969930a323da9428123af1a05f02a86757b76d8095508f746a9d48a9ad533a8e19f104152a58b61e292b9b5a1b0f3a81a7c34aab"
         let encSecKey = try PluginCrypto.rsa(
-            Data(secret.reversed().utf8), publicKey: modulus, padding: "none"
+            Data(String(secret.reversed()).utf8), publicKey: modulus, padding: "none"
         ).map { String(format: "%02x", $0) }.joined()
 
         var request = URLRequest(url: URL(string: "https://music.163.com/weapi/\(path)?csrf_token=")!)
