@@ -359,15 +359,9 @@ struct AggregateLibrarySections: View {
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 72)
                     } else {
-                        LazyVStack(spacing: 2) {
-                            ForEach(entries) { entry in
-                                Button { openDestination(.playlist(entry.playlist.id)) } label: {
-                                    playlistRow(entry)
-                                }
-                                .buttonStyle(.pressable)
-                                .contextMenu { playlistMenu(entry) }
-                            }
-                        }
+                        PlatformGroupPlaylists(entries: entries,
+                                               open: { openDestination(.playlist($0.playlist.id)) },
+                                               menu: { playlistMenu($0) })
                         if let error {
                             HStack(spacing: Theme.Spacing.small) {
                                 Text(error).lineLimit(2).foregroundStyle(.secondary)
@@ -379,6 +373,8 @@ struct AggregateLibrarySections: View {
                 }
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
+            Divider().overlay(.primary.opacity(0.10))
+                .padding(.top, 4)
         }
         .accessibilityElement(children: .contain)
     }
@@ -780,5 +776,137 @@ private struct LibraryPlaylistOrderSheet: View {
             #endif
         }
         .accessibilityElement(children: .combine)
+    }
+}
+
+
+/// One platform's playlists: the main list （我的喜欢） big on the left,
+/// the rest as horizontal cards on the right, swipeable. A platform
+/// with a single playlist shows that playlist's songs on the right.
+private struct PlatformGroupPlaylists<Menu: View>: View {
+    let entries: [LibraryPlaylistEntry]
+    let open: (LibraryPlaylistEntry) -> Void
+    @ViewBuilder let menu: (LibraryPlaylistEntry) -> Menu
+    @State private var singleTracks: [Track] = []
+
+    var body: some View {
+        if let main = entries.first {
+            HStack(alignment: .top, spacing: 12) {
+                mainCard(main)
+                if entries.count > 1 {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        LazyHGrid(rows: [GridItem(.fixed(68), spacing: 10),
+                                         GridItem(.fixed(68), spacing: 10)],
+                                  spacing: 10) {
+                            ForEach(Array(entries.dropFirst())) { entry in
+                                wideCard(entry)
+                            }
+                        }
+                        .padding(.trailing, 2)
+                    }
+                    .frame(height: 146)
+                } else {
+                    singlePlaylistTracks(main)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .clipped()
+        }
+    }
+
+    private func mainCard(_ entry: LibraryPlaylistEntry) -> some View {
+        Button { open(entry) } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                CachedAsyncImage(url: entry.playlist.coverURL?.resizedImageURL(384))
+                    .frame(width: 132, height: 132)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
+                Text(entry.playlist.name)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text("\(entry.playlist.trackCount) 首")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(width: 132, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.pressable)
+        .contextMenu { menu(entry) }
+    }
+
+    private func wideCard(_ entry: LibraryPlaylistEntry) -> some View {
+        Button { open(entry) } label: {
+            HStack(spacing: 10) {
+                CachedAsyncImage(url: entry.playlist.coverURL?.resizedImageURL(192))
+                    .frame(width: 52, height: 52)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(entry.playlist.name)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("\(entry.playlist.trackCount) 首")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(8)
+            .frame(width: 216, height: 68, alignment: .leading)
+            .background(.primary.opacity(0.05),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.pressable)
+        .contextMenu { menu(entry) }
+    }
+
+    @ViewBuilder
+    private func singlePlaylistTracks(_ entry: LibraryPlaylistEntry) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHGrid(rows: [GridItem(.fixed(68), spacing: 10),
+                             GridItem(.fixed(68), spacing: 10)],
+                      spacing: 10) {
+                ForEach(singleTracks.prefix(40)) { track in
+                    Button { open(entry) } label: {
+                        HStack(spacing: 10) {
+                            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(192))
+                                .frame(width: 52, height: 52)
+                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(track.name)
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Text(track.artistNames)
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(8)
+                        .frame(width: 216, height: 68, alignment: .leading)
+                        .background(.primary.opacity(0.05),
+                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.pressable)
+                }
+            }
+            .padding(.trailing, 2)
+        }
+        .frame(height: 146)
+        .task(id: entry.id) {
+            guard singleTracks.isEmpty else { return }
+            if let page = try? await MusicProviderContext.scope(entry.provider, {
+                try await MusicLibrary.playlistDetail(id: entry.playlist.id)
+            }) {
+                singleTracks = page.playlist.tracks
+            }
+        }
     }
 }
