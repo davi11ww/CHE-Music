@@ -35,7 +35,7 @@ enum LibraryPlaylistOrder {
 enum LibraryPlaylistLayout: String, CaseIterable, Identifiable {
     /// Every platform's lists in one grid.
     case merged
-    /// One horizontally scrolling row per platform.
+    /// One foldable group per platform.
     case byPlatform
 
     static let storageKey = "libraryPlaylistLayout"
@@ -122,7 +122,10 @@ struct AggregateLibrarySections: View {
     /// The enclosing List already insets its section contents.
     var insetsHeaders = true
     @AppStorage(LibraryPlaylistOrder.storageKey) private var storedOrder = ""
-    @AppStorage(LibraryPlaylistLayout.storageKey) private var layout = LibraryPlaylistLayout.merged
+    @AppStorage(LibraryPlaylistLayout.storageKey) private var layout = LibraryPlaylistLayout.byPlatform
+    /// Folded platform groups, persisted; unset means "only the first
+    /// platform open" so a multi-platform library starts tidy.
+    @AppStorage("libraryCollapsedPlatforms") private var storedCollapsed = "\u{1}unset"
     @State private var isReordering = false
     @State private var renaming: LibraryPlaylistEntry?
     @State private var renameText = ""
@@ -273,55 +276,103 @@ struct AggregateLibrarySections: View {
 
     // MARK: - By platform
 
-    /// One shelf per signed-in platform, keeping the user's order within each.
-    private func platformShelves(_ entries: [LibraryPlaylistEntry]) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Spacing.section) {
-            ForEach(mode.providers) { provider in
-                platformShelf(provider, entries: entries.filter { $0.provider == provider })
-            }
+    private var collapsedProviders: Set<String> {
+        if storedCollapsed == "\u{1}unset" {
+            return Set(mode.providers.dropFirst().map(\.rawValue))
+        }
+        return Set(storedCollapsed.split(separator: ",").map(String.init))
+    }
+
+    private func toggleCollapsed(_ provider: MusicProvider) {
+        var collapsed = collapsedProviders
+        if collapsed.contains(provider.rawValue) {
+            collapsed.remove(provider.rawValue)
+        } else {
+            collapsed.insert(provider.rawValue)
+        }
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
+            storedCollapsed = collapsed.sorted().joined(separator: ",")
         }
     }
 
-    private func platformShelf(_ provider: MusicProvider, entries: [LibraryPlaylistEntry]) -> some View {
-        let error = mode.libraries[provider]?.error
-        return VStack(alignment: .leading, spacing: sectionSpacing) {
-            PlatformSectionHeader(provider: provider, count: entries.count) {
-                openDestination(.platformPlaylists(provider))
+    /// Playlists grouped by platform, each group foldable — with several
+    /// platforms signed in the merged list reads as clutter.
+    private func platformShelves(_ entries: [LibraryPlaylistEntry]) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.small) {
+            ForEach(mode.providers) { provider in
+                platformGroup(provider, entries: entries.filter { $0.provider == provider })
             }
-            .padding(.horizontal, inset)
-            if entries.isEmpty {
+        }
+        .padding(.horizontal, inset)
+    }
+
+    private func platformGroup(_ provider: MusicProvider, entries: [LibraryPlaylistEntry]) -> some View {
+        let collapsed = collapsedProviders.contains(provider.rawValue)
+        let error = mode.libraries[provider]?.error
+        return VStack(alignment: .leading, spacing: 2) {
+            Button { toggleCollapsed(provider) } label: {
+                HStack(spacing: Theme.Spacing.small) {
+                    PlatformMark(provider: provider, size: 20)
+                    Text(provider.name)
+                        .font(Theme.Typography.sectionTitle.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text("\(entries.count) 个歌单")
+                        .font(Theme.Typography.secondary)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(collapsed ? -90 : 0))
+                        .frame(width: 32, height: 32)
+                        .libraryGlass(in: Circle(), interactive: true)
+                }
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.pressable)
+            .accessibilityLabel(provider.name)
+            .accessibilityValue(collapsed ? "已折叠，\(entries.count) 个歌单" : "已展开，\(entries.count) 个歌单")
+            .accessibilityHint(collapsed ? "轻点展开" : "轻点折叠")
+            if !collapsed {
                 Group {
-                    if mode.loadingProviders.contains(provider) {
-                        ProgressView()
-                    } else if let error {
-                        HStack(spacing: Theme.Spacing.small) {
-                            Text(error).lineLimit(2)
-                            Button("重试") { Task { await mode.refresh(force: true) } }
+                    if entries.isEmpty {
+                        Group {
+                            if mode.loadingProviders.contains(provider) {
+                                ProgressView()
+                            } else if let error {
+                                HStack(spacing: Theme.Spacing.small) {
+                                    Text(error).lineLimit(2)
+                                    Button("重试") { Task { await mode.refresh(force: true) } }
+                                }
+                            } else {
+                                Text("暂无歌单")
+                            }
                         }
+                        .font(Theme.Typography.secondary)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 72)
                     } else {
-                        Text("暂无歌单")
+                        LazyVStack(spacing: 2) {
+                            ForEach(entries) { entry in
+                                Button { openDestination(.playlist(entry.playlist.id)) } label: {
+                                    playlistRow(entry)
+                                }
+                                .buttonStyle(.pressable)
+                                .contextMenu { playlistMenu(entry) }
+                            }
+                        }
+                        if let error {
+                            HStack(spacing: Theme.Spacing.small) {
+                                Text(error).lineLimit(2).foregroundStyle(.secondary)
+                                Button("重试") { Task { await mode.refresh(force: true) } }
+                            }
+                            .font(Theme.Typography.secondary)
+                        }
                     }
                 }
-                .font(Theme.Typography.secondary)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, minHeight: 120)
-            } else {
-                HomeCoverShelf(items: entries, cardWidth: Theme.Layout.cardSize, rows: 1) { entry in
-                    Button { openDestination(.playlist(entry.playlist.id)) } label: {
-                        PlaylistCoverCard(playlist: entry.playlist, badge: entry.provider,
-                                          badgeLabel: String(localized: "\(entry.playlist.trackCount) 首"))
-                    }
-                    .buttonStyle(.interactiveCard)
-                    .contextMenu { playlistMenu(entry) }
-                }
-                if let error {
-                    HStack(spacing: Theme.Spacing.small) {
-                        Text(error).lineLimit(2).foregroundStyle(.secondary)
-                        Button("重试") { Task { await mode.refresh(force: true) } }
-                    }
-                    .font(Theme.Typography.secondary)
-                    .padding(.horizontal, inset)
-                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .accessibilityElement(children: .contain)
