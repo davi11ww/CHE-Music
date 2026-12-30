@@ -222,7 +222,6 @@ struct HomeCoverWall: View {
     let scrollOffset: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var entered = false
     private var base: Color { Theme.LikedMusic.background(colorScheme) }
     private var isDark: Bool { colorScheme == .dark }
 
@@ -237,12 +236,6 @@ struct HomeCoverWall: View {
                 wall
                     .opacity(wallOpacity)
                     .offset(y: min(max(-scrollOffset * 0.35, 0), 120))
-                    .onAppear {
-                        // Slide in from the right once, then the rows'
-                        // own seamless loops take over.
-                        guard !entered else { return }
-                        withAnimation(.easeOut(duration: 0.9).delay(0.15)) { entered = true }
-                    }
             }
         }
         .ignoresSafeArea()
@@ -258,14 +251,13 @@ struct HomeCoverWall: View {
                 ForEach(0..<4, id: \.self) { row in
                     CoverWallRow(
                         urls: rowURLs(row: row, width: width),
-                        speed: row.isMultiple(of: 2) ? 11 : -8
+                        speed: row.isMultiple(of: 2) ? 11 : -8,
+                        entranceDelay: Double(row) * 0.12
                     )
                 }
             }
             .rotationEffect(.degrees(-7))
             .scaleEffect(1.25)
-            .offset(x: entered ? 0 : width * 0.55)
-            .opacity(entered ? 1 : 0)
             .frame(width: width, height: 380, alignment: .center)
             .frame(width: width, height: 380)
             .clipped()
@@ -322,6 +314,8 @@ private struct CoverWallRow: View {
     let urls: [URL]
     /// Points per second; sign is direction.
     let speed: Double
+    var entranceDelay: Double = 0
+    @State private var entered = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.tabVisibility) private var tabVisibility
     @State private var tabVisible = true
@@ -339,9 +333,24 @@ private struct CoverWallRow: View {
             sequence
             sequence
         }
-        .offset(x: shifted ? -sequenceWidth : 0)
+        .offset(x: (shifted ? -sequenceWidth : 0) + (entered ? 0 : 520))
         .frame(width: sequenceWidth, alignment: .leading)
-        .onAppear { startLoop() }
+        .onAppear {
+            // Entrance and loop displacement are independent and
+            // additive: rows spring in from the right, staggered,
+            // once; the conveyor loop stays frozen until the
+            // entrance settles, then starts.
+            if !entered {
+                withAnimation(.spring(response: 0.85, dampingFraction: 0.86)
+                    .delay(0.15 + entranceDelay)) { entered = true }
+                Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(1.15 + entranceDelay))
+                    startLoop()
+                }
+            } else {
+                startLoop()
+            }
+        }
         .onDisappear { stopLoop() }
         .onChange(of: scenePhase) { startLoop() }
         .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { visible in
@@ -362,7 +371,7 @@ private struct CoverWallRow: View {
 
     private func startLoop() {
         guard tabVisible, scenePhase == .active else { stopLoop(); return }
-        guard !running, !Platform.isReduceMotionEnabled, speed != 0 else { return }
+        guard entered, !running, !Platform.isReduceMotionEnabled, speed != 0 else { return }
         running = true
         // Negative speed runs the same loop backwards: start one
         // sequence to the left (identical picture) and slide right.
