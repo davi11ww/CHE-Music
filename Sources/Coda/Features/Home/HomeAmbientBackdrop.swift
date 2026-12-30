@@ -292,7 +292,7 @@ struct HomeCoverWall: View {
         let count = Int(width * 1.25 / CoverWallRow.pitch) + 2
         return (0..<count).map { index in
             let url = coverURLs[(row * 5 + index) % coverURLs.count]
-            return url.resizedImageURL(160) ?? url
+            return url.absoluteString.resizedImageURL(160) ?? url
         }
     }
 }
