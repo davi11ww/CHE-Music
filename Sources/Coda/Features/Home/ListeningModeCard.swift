@@ -128,7 +128,6 @@ private struct ModeCardMotion: View {
     private func restart() {
         guard !reduceMotion, visible || selected else { return }
         phase = false
-        guard DiagFlags.listeningAnim else { return }
         withAnimation(.easeInOut(duration: 5.5 + seed * 3.5).repeatForever(autoreverses: true)) {
             phase = true
         }

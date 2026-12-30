@@ -8,8 +8,7 @@ extension AggregateHomeModel {
         // Memoized with the feature slots: this getter runs inside view
         // bodies, and recomputing it (plus its UserDefaults cache
         // check) on every pass was part of the launch freeze.
-        // 极光与封面墙都关时不计算（诊断默认关，启动零成本）。
-        guard DiagFlags.aurora || DiagFlags.coverWall else { return [] }
+        // 极光与封面墙是正式功能，不受诊断开关影响。
         if let cachedAmbientCoverURLs { return cachedAmbientCoverURLs }
         var seen = Set<String>()
         var urls: [URL] = []
@@ -127,9 +126,6 @@ struct AuroraBackdropView: View {
     ]
 
     var body: some View {
-        if !DiagFlags.aurora {
-            base.ignoresSafeArea().allowsHitTesting(false)
-        } else {
         ZStack {
             base
             GeometryReader { geometry in
@@ -166,7 +162,6 @@ struct AuroraBackdropView: View {
         }
         .task(id: coverURLs.prefix(12).map(\.absoluteString)) {
             if !vivid { await loadCoverColors() }
-        }
         }
     }
 
@@ -270,7 +265,7 @@ struct HomeCoverWall: View {
     var body: some View {
         ZStack(alignment: .top) {
             Color.clear
-            if DiagFlags.coverWall, coverURLs.count >= 4 {
+            if coverURLs.count >= 4 {
                 wall
                     .opacity(wallOpacity)
                     .offset(y: min(max(-scrollOffset * 0.35, 0), 120))
@@ -362,6 +357,8 @@ private struct CoverWallRow: View {
     static let pitch: CGFloat = tile + 8
 
     @State private var shifted = false
+    @State private var entranceTask: Task<Void, Never>?
+    @State private var loopTask: Task<Void, Never>?
 
     private var sequenceWidth: CGFloat { CGFloat(urls.count) * Self.pitch }
 
@@ -383,8 +380,10 @@ private struct CoverWallRow: View {
             if !entered {
                 withAnimation(.spring(response: 0.85, dampingFraction: 0.86)
                     .delay(0.15 + entranceDelay)) { entered = true }
-                Task { @MainActor in
+                entranceTask?.cancel()
+                entranceTask = Task { @MainActor in
                     try? await Task.sleep(for: .seconds(1.15 + entranceDelay))
+                    guard !Task.isCancelled else { return }
                     startLoop()
                 }
             } else {
@@ -404,6 +403,10 @@ private struct CoverWallRow: View {
     /// `running` left it compositing off-screen forever.
     private func stopLoop() {
         running = false
+        loopTask?.cancel()
+        loopTask = nil
+        entranceTask?.cancel()
+        entranceTask = nil
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) { shifted = speed < 0 }
@@ -413,12 +416,28 @@ private struct CoverWallRow: View {
         guard tabVisible, scenePhase == .active else { stopLoop(); return }
         guard entered, !running, !Platform.isReduceMotionEnabled, speed != 0 else { return }
         running = true
-        // Negative speed runs the same loop backwards: start one
-        // sequence to the left (identical picture) and slide right.
-        if speed < 0 { shifted = true }
-        withAnimation(.linear(duration: Double(sequenceWidth) / abs(speed))
-            .repeatForever(autoreverses: false)) {
-            shifted.toggle()
+        let duration = Double(sequenceWidth) / abs(speed)
+        if speed < 0 {
+            // Commit the left-shifted start without animation on its own
+            // render pass first. Mutating shifted = true and then toggling
+            // it back inside one synchronous block coalesces to false -> false
+            // in SwiftUI, so negative rows never looped and jumped on wake.
+            var reset = Transaction()
+            reset.disablesAnimations = true
+            withTransaction(reset) { shifted = true }
+            loopTask?.cancel()
+            loopTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(60))
+                guard !Task.isCancelled, running, tabVisible, scenePhase == .active else { return }
+                withAnimation(.linear(duration: duration).repeatForever(autoreverses: false)) {
+                    shifted = false
+                }
+            }
+        } else {
+            loopTask?.cancel()
+            withAnimation(.linear(duration: duration).repeatForever(autoreverses: false)) {
+                shifted = true
+            }
         }
     }
 

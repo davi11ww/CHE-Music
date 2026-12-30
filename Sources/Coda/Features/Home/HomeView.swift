@@ -158,9 +158,9 @@ final class HomeViewModel: ObservableObject {
 
     /// Loads several platforms' charts side by side; a slow or failing one never
     /// holds back the rest. Not cancelled by the page that asked for it.
+    /// 正式功能，不受诊断开关控制。
     func loadToplists(of providers: [MusicProvider], force: Bool = false,
                       fetch: @escaping @MainActor () async throws -> [ToplistItem] = { try await MusicLibrary.toplists() }) async {
-        guard DiagFlags.exploreLoad else { return }
         await Task {
             let providers = providers.filter { $0.supports(.toplists) }
             // 懒加载下平台逐个到达：非 force 只拉还没有榜单的新平台，

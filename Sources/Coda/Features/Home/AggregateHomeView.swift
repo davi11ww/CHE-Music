@@ -1,11 +1,5 @@
 import SwiftUI
 
-/// Scroll position of the home list, for the ambient backdrop only.
-private struct HomeScrollOffsetKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
-
 @MainActor
 private final class HomeScrollBox: ObservableObject {
     @Published var offset: CGFloat = 0
@@ -30,19 +24,16 @@ private struct HomeBackdropLayer: View {
 struct AggregateHomeView: View {
     private var phoneLayout = PhonePageLayout()
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.tabVisibility) private var tabVisibility
     @ObservedObject private var mode = AggregateMode.shared
     @StateObject private var model = AggregateHomeModel.shared
     @ObservedObject private var accounts = MusicAccountManager.shared
+    @State private var tabVisible = true
     /// Scroll position for the ambient backdrop's parallax/fade only.
     /// Kept in a box observed solely by the backdrop: as @State on
     /// this view, every quantized step rebuilt the whole page
     /// (section list included) mid-scroll — 划快了就卡。
     @StateObject private var scrollBox = HomeScrollBox()
-    /// The sentinel's resting minY. It is not 0 (top padding, title
-    /// lift and safe area all shift it), and treating the raw value
-    /// as scroll distance faded the cover wall out a moment after
-    /// launch — 闪一下消失 — once the first preference landed.
-    @State private var scrollBaseline: CGFloat?
     /// Launch entrance: aurora and cover wall fade in, cards fly in.
     @State private var backdropShown = false
 
@@ -63,14 +54,6 @@ struct AggregateHomeView: View {
             // The title stays outside the lazy stack: once unloaded it could no
             // longer report that it has scrolled away.
             VStack(alignment: .leading, spacing: HomeLayout.sectionSpacing) {
-                // Zero-height sentinel reporting scroll position to the
-                // ambient backdrop; layout below is untouched.
-                Color.clear.frame(height: 0)
-                    .background(GeometryReader { geometry in
-                        Color.clear.preference(
-                            key: HomeScrollOffsetKey.self,
-                            value: geometry.frame(in: .named("aggregateHomeScroll")).minY)
-                    })
                 AppTabRootTitleHeader(pageGapBelow: HomeLayout.sectionSpacing + 8)
                 PageSectionStack(spacing: HomeLayout.sectionSpacing) {
                     if mode.browsingProviders.isEmpty {
@@ -82,9 +65,8 @@ struct AggregateHomeView: View {
                             .pageHeaderTopPadding(8)
                         // One flat list, one view per section: platforms that expand into a
                         // changing number of rows make the lazy stack lose track of its rows.
-                        ForEach(DiagFlags.measure("home sections") {
-                            AggregateSection.all(in: model.homes, featured: featured)
-                        }) { section in
+                        ForEach(AggregateSection.cachedAll(in: model.homes, featured: featured,
+                                                           version: model.sectionRevision)) { section in
                             AggregateSectionView(section: section)
                                 .equatable()
                                 .pageSection(kind: section.kind, estimatedHeight: 260)
@@ -97,16 +79,20 @@ struct AggregateHomeView: View {
             .appTabRootTitleLift(pageTopPadding: phoneLayout.contentInset - 8)
             .padding(.bottom, phoneLayout.contentInset - 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .coordinateSpace(name: "aggregateHomeScroll")
-        .onPreferenceChange(HomeScrollOffsetKey.self) { value in
-            // First report is the resting position; everything is
-            // measured from there, so the wall is fully present at
-            // the top and only fades as the user actually scrolls.
-            if scrollBaseline == nil { scrollBaseline = value }
-            let distance = value - (scrollBaseline ?? value)
-            let quantized = (distance / 120).rounded() * 120
-            if quantized != scrollBox.offset { scrollBox.offset = quantized }
+            // Read the real scroll offset from the enclosing ScrollView
+            // (iOS 18+). A sentinel minY inside the LazyVStack reported
+            // transient positions while estimated heights settled: one
+            // upward spike baked into the baseline left the cover wall at
+            // opacity 0 forever after launch ("闪一下就消失"). Distance is
+            // 0 at rest regardless of safe areas or the title lift.
+            .onScrollGeometryChange(for: CGFloat.self, of: { geometry in
+                max(0, geometry.contentOffset.y + geometry.contentInsets.top)
+            }) { _, distance in
+                // 20pt step, observed only by HomeBackdropLayer (never
+                // rebuilds the page body above).
+                let quantized = -(distance / 20).rounded() * 20
+                if quantized != scrollBox.offset { scrollBox.offset = quantized }
+            }
         }
         .environment(\.denseTrackRows, true)
         .background {
@@ -120,20 +106,19 @@ struct AggregateHomeView: View {
                 }
         }
         .onAppear { DiagFlags.mark("推荐页 appear") }
+        .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { tabVisible = $0 }
         .appTabRootNavigationTitle(String(localized: "推荐"))
-        .task(id: likedKey) {
-            for home in model.homes { await home.loadSuggestions(force: false) }
+        .task(id: "\(likedKey)|visible:\(tabVisible)") {
+            guard tabVisible else { return }
+            for home in model.homes {
+                if Task.isCancelled { return }
+                await home.loadSuggestions(force: false)
+            }
         }
         .onChange(of: mode.browsingProviders) { _ in model.sync() }
         .panelRefresh(key: "aggregate-home:\(providerKey)") { force in
-            // Not concurrent with the home load: library + liked for
-            // every platform arriving in the same burst as the home
-            // modules saturated the main actor. 音乐库部分受诊断开关
-            // 控制，之前无条件 force 全平台刷新绕过了 gate。
             await model.load(force: force)
-            if DiagFlags.libraryLoad {
-                await mode.refresh(force: force)
-            }
+            if force { await mode.refresh(force: true) }
         }
     }
 
@@ -242,14 +227,14 @@ private struct LoopingFeaturedScroll: View {
             // while the app is not active or the row is off screen.
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(450))
-                guard DiagFlags.autoScroll, centered, entered, scroll.visible, scenePhase == .active,
+                guard centered, entered, scroll.visible, scenePhase == .active,
                       slots.count >= 3, slots.allSatisfy({ $0.feature != nil }),
                       !scroll.touching,
                       Date().timeIntervalSince(scroll.lastTouch) > 3 else { continue }
                 // Let the data-arrival wave (covers, colours, wall)
                 // settle before adding motion on top of it.
                 if scroll.readyAt == nil { scroll.readyAt = Date() }
-                guard Date().timeIntervalSince(scroll.readyAt ?? .distantPast) > 2 else { continue }
+                guard Date().timeIntervalSince(scroll.readyAt ?? .distantPast) > 4 else { continue }
                 position.scrollTo(x: scroll.offset + 4.08)
             }
         }
@@ -455,12 +440,13 @@ private struct AggregateSection: Identifiable, Equatable {
         // 听歌模式整块下移：排在两轮内容之后。加载中其它分区还没到
         // 时它也沉在现有内容末尾，不顶到专属精选正下方。
         var round = 0
-        while !albums.isEmpty || !songs.isEmpty || !playlists.isEmpty || !artists.isEmpty {
-            if !albums.isEmpty { ordered.append(albums.removeFirst()) }
-            if !songs.isEmpty { ordered.append(songs.removeFirst()) }
-            if round == 0, !artists.isEmpty { ordered.append(artists.removeFirst()) }
-            if !playlists.isEmpty { ordered.append(playlists.removeFirst()) }
-            if !songs.isEmpty { ordered.append(songs.removeFirst()) }
+        var ai = 0, si = 0, pi = 0, ri = 0
+        while ai < albums.count || si < songs.count || pi < playlists.count || ri < artists.count {
+            if ai < albums.count { ordered.append(albums[ai]); ai += 1 }
+            if si < songs.count { ordered.append(songs[si]); si += 1 }
+            if round == 0, ri < artists.count { ordered.append(artists[ri]); ri += 1 }
+            if pi < playlists.count { ordered.append(playlists[pi]); pi += 1 }
+            if si < songs.count { ordered.append(songs[si]); si += 1 }
             round += 1
         }
         ordered.insert(contentsOf: scenes, at: min(8, ordered.count))
@@ -545,6 +531,35 @@ private struct AggregateSection: Identifiable, Equatable {
                                                   message: String(localized: "推荐加载失败，请重试"))))
         }
         return result
+    }
+}
+
+@MainActor
+private enum AggregateSectionCache {
+    static var version = -1
+    static var featured: Set<Int> = []
+    static var homeIDs: [String] = []
+    static var sections: [AggregateSection] = []
+}
+
+private extension AggregateSection {
+    /// Memoized ordered list. `AggregateHomeView` also observes
+    /// `AggregateMode` (library/loading publishes), which used to recompute
+    /// all shelves' set intersections on every publish even when no home
+    /// content changed.
+    @MainActor static func cachedAll(in homes: [AggregateProviderHome], featured: Set<Int>,
+                                     version: Int) -> [AggregateSection] {
+        let ids = homes.map(\.id)
+        if AggregateSectionCache.version == version, AggregateSectionCache.featured == featured,
+           AggregateSectionCache.homeIDs == ids {
+            return AggregateSectionCache.sections
+        }
+        let built = all(in: homes, featured: featured)
+        AggregateSectionCache.version = version
+        AggregateSectionCache.featured = featured
+        AggregateSectionCache.homeIDs = ids
+        AggregateSectionCache.sections = built
+        return built
     }
 }
 
@@ -729,17 +744,25 @@ struct HomeLongCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ZStack(alignment: .bottomTrailing) {
-                CachedAsyncImage(url: coverURL)
-                    .aspectRatio(0.92, contentMode: .fill)
-                    .frame(maxWidth: .infinity)
-                    .clipped()
-                Image(systemName: "play.circle.fill")
-                    .font(.system(size: 30))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
-                    .padding(10)
-            }
+            // Fixed 0.92 cover box via GeometryReader: the loaded image's
+            // intrinsic aspect never pushes a card out of its 2-column slot.
+            Color.clear
+                .aspectRatio(0.92, contentMode: .fit)
+                .overlay {
+                    GeometryReader { geometry in
+                        CachedAsyncImage(url: coverURL)
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                            .clipped()
+                    }
+                }
+                .clipped()
+                .overlay(alignment: .bottomTrailing) {
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                        .padding(10)
+                }
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
                     .font(.system(size: 15, weight: .semibold))

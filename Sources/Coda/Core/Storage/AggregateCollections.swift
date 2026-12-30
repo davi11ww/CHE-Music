@@ -100,13 +100,8 @@ final class AggregateCollections: ObservableObject {
     func invalidate() { gates.values.forEach { $0.invalidate() } }
 
     /// Loads the platforms side by side; a slow one never holds back the rest.
+    /// 正式功能，不受诊断开关影响；并发与取消由刷新闸门与全局加载名额控制。
     func refresh(force: Bool = false) async {
-        // 与音乐库加载同一个诊断开关：之前这里没 gate，开关关着
-        // 音乐库页一挂载（四页同挂）就全平台拉收藏。
-        guard DiagFlags.libraryLoad else {
-            DiagFlags.mark("收藏聚合加载跳过（音乐库加载开关关）")
-            return
-        }
         if force {
             PluginManager.shared.kickStaggeredActivation(reason: "手动刷新", initialDelay: 1, interval: 4)
         }
@@ -143,9 +138,12 @@ final class AggregateCollections: ObservableObject {
         }
     }
 
-    /// 全局限并发 2（与首页/音乐库共用）。
+    /// 全局限并发 1（与首页/音乐库共用全局加载名额），内部有冷却与取消。
     func load(_ provider: MusicProvider, force: Bool = false) async {
-        await PlatformLoadGate.shared.withSlot { await loadUngated(provider, force: force) }
+        await PlatformLoadGate.shared.withSlot {
+            guard !Task.isCancelled else { return }
+            await loadUngated(provider, force: force)
+        }
     }
 
     private func loadUngated(_ provider: MusicProvider, force: Bool) async {
@@ -168,11 +166,15 @@ final class AggregateCollections: ObservableObject {
                     MusicAccountManager.shared.syncLiveSession(of: provider)
                 }
             }
-            async let albums = Self.attempt(provider.supports(.collectionAlbums)) { try await MusicLibrary.likedAlbums() }
-            async let artists = Self.attempt(provider.supports(.collectionArtists)) { try await MusicLibrary.likedArtists() }
-            return await (albums, artists)
+            if Task.isCancelled { return (nil, nil) }
+            // Sequential instead of `async let`: halves the peak arrival burst
+            // for this platform and lets a cancelled wave stop after the first.
+            let albums = await Self.attempt(provider.supports(.collectionAlbums)) { try await MusicLibrary.likedAlbums() }
+            if Task.isCancelled { return (nil, nil) }
+            let artists = await Self.attempt(provider.supports(.collectionArtists)) { try await MusicLibrary.likedArtists() }
+            return (albums, artists)
         }
-        guard gate.accepts(ticket), mode.userID(of: provider) == userID else { return }
+        guard !Task.isCancelled, gate.accepts(ticket), mode.userID(of: provider) == userID else { return }
         var library = libraries[provider].flatMap { $0.userID == userID ? $0 : nil } ?? Library(userID: userID)
         var failure: Error?
         // 首批上限：每平台收藏专辑/歌手先发布前 60，合并与渲染不被

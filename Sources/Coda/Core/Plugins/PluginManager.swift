@@ -572,15 +572,14 @@ final class PluginManager: ObservableObject {
                 Task { @MainActor in
                     AggregateHomeModel.shared.sync()
                     // 每阶段单独超时：慢/挂平台不拖住后面的平台到达。
-                    if DiagFlags.libraryLoad {
-                        await PlatformTimeout.run(seconds: 25, label: "\(provider.rawValue) 音乐库") {
-                            await AggregateMode.shared.refreshOne(provider)
-                        }
-                        await PlatformTimeout.run(seconds: 25, label: "\(provider.rawValue) 收藏") {
-                            await AggregateCollections.shared.load(provider)
-                        }
+                    // 平台到达后的补齐是正式功能，不受诊断开关控制。
+                    await PlatformTimeout.run(seconds: 25, label: "\(provider.rawValue) 音乐库") {
+                        await AggregateMode.shared.refreshOne(provider)
                     }
-                    if DiagFlags.homeLoad, let home = AggregateHomeModel.shared.home(of: provider) {
+                    await PlatformTimeout.run(seconds: 25, label: "\(provider.rawValue) 收藏") {
+                        await AggregateCollections.shared.load(provider)
+                    }
+                    if let home = AggregateHomeModel.shared.home(of: provider) {
                         await PlatformTimeout.run(seconds: 40, label: "\(provider.rawValue) 首页") {
                             await home.load(force: false)
                         }

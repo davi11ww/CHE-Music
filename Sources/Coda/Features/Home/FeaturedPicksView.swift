@@ -35,13 +35,7 @@ struct FeaturedPicksView: View {
     }
 
     var body: some View {
-        if !DiagFlags.picks {
-            Text("精选已关闭（诊断）").foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .onAppear { DiagFlags.mark("picks 关闭占位") }
-        } else {
         picksBody
-        }
     }
 
     /// 任一平台还在加载（或平台还没逐个到达）时显示加载中而非空白。
@@ -184,7 +178,7 @@ struct FeaturedPicksView: View {
                 AuroraBackdropView(coverURLs: model.ambientCoverURLs, vivid: true)
             }
         }
-        .onAppear { DiagFlags.mark("精选页 appear 开关=\(DiagFlags.picks)") }
+        .onAppear { DiagFlags.mark("精选页 appear") }
         .appTabRootNavigationTitle(String(localized: "精选"))
         // 本页自己的加载触发（之前没有，只靠首页加载，首页开关关时
         // 只剩 MV）：只加载已激活平台，错峰到达的平台渐进补齐；
@@ -229,36 +223,42 @@ struct FeaturedPicksView: View {
                         ForEach(Array(mvTracks[row..<min(row + 2, mvTracks.count)]), id: \.id) { track in
                     Button { playMV(track) } label: {
                         VStack(alignment: .leading, spacing: 6) {
-                            // Deterministic 16:9 box: aspectRatio(.fill)
-                            // on the image let its intrinsic size drive
-                            // the card height, so MV rows came out
-                            // uneven/oversized. The clear sizer fixes
-                            // the box; the cover fills and clips inside.
-                            ZStack {
-                                Color.clear
-                                    .aspectRatio(16 / 9, contentMode: .fit)
-                                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(256), animated: false)
-                                    .aspectRatio(contentMode: .fill)
-                                Color.black.opacity(0.18)
-                                if resolvingMV == mvKey(track) {
-                                    ProgressView().tint(.white)
-                                } else {
-                                    Image(systemName: "play.circle.fill")
-                                        .font(.system(size: 34))
-                                        .foregroundStyle(.white.opacity(0.92))
-                                        .shadow(color: .black.opacity(0.4), radius: 6, y: 2)
+                            // Fixed 16:9 box via GeometryReader + overlay: the
+                            // decoded image's intrinsic size never reaches the
+                            // parent's layout proposal, so rows cannot stretch
+                            // or overlap when square album covers arrive.
+                            Color.clear
+                                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                                .overlay {
+                                    GeometryReader { geometry in
+                                        ZStack {
+                                            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(640), animated: false)
+                                                .frame(width: geometry.size.width, height: geometry.size.height)
+                                                .clipped()
+                                            Color.black.opacity(0.18)
+                                            if resolvingMV == mvKey(track) {
+                                                ProgressView().tint(.white)
+                                            } else {
+                                                Image(systemName: "play.circle.fill")
+                                                    .font(.system(size: 34))
+                                                    .foregroundStyle(.white.opacity(0.92))
+                                                    .shadow(color: .black.opacity(0.4), radius: 6, y: 2)
+                                            }
+                                        }
+                                        .frame(width: geometry.size.width, height: geometry.size.height)
+                                    }
                                 }
-                            }
-                            .frame(maxWidth: .infinity)
-                            .clipped()
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                             Text(track.name)
                                 .font(.system(size: 14, weight: .semibold))
                                 .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             Text("\(track.artistNames) · \(track.provider.shortName)")
                                 .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())

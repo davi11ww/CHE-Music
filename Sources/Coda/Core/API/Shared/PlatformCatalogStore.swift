@@ -21,6 +21,9 @@ final class PlatformCatalogStore {
     private var loadedCatalog: Catalog?
     /// The on-disk catalog has been merged into `loadedCatalog`.
     private var catalogMerged = false
+    private var catalogMergeTask: Task<Void, Never>?
+    private var isMergingCatalog = false
+    private var mergeDirtyIDs = Set<Int>()
     private var persistDeferred = false
     private var catalogLoad: Task<Catalog, Never>?
     private let catalogWriter = DispatchQueue(label: "wow.caicai.coda.platform-catalog", qos: .utility)
@@ -37,7 +40,24 @@ final class PlatformCatalogStore {
     }
 
     func prepareCatalog() async {
-        guard !catalogMerged else { return }
+        if catalogMerged { return }
+        if let existing = catalogMergeTask {
+            await existing.value
+            return
+        }
+        // Deliberately unstructured so caller cancellation never abandons
+        // the merge half-done; callers awaiting this method still wait for
+        // the merge to complete before reading disk-backed catalog entries.
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.mergeDiskCatalog()
+        }
+        catalogMergeTask = task
+        await task.value
+    }
+
+    private func mergeDiskCatalog() async {
+        if catalogMerged { return }
         // Plugin results wait for this before registering, so it gates the
         // first page's content: load at the priority of the UI waiting on it.
         let load = catalogLoad ?? Task.detached(priority: .userInitiated) { [url] in Self.readCatalog(at: url) }
@@ -45,12 +65,15 @@ final class PlatformCatalogStore {
         let saved = await load.value
         catalogLoad = nil
         guard !catalogMerged else { return }
-        catalogMerged = true
-        // Anything registered/restored before the merge wins over the file.
-        // Merge off the main actor: the saved catalog is tens of MB /
-        // tens of thousands of entries, and the merge loop on the main
-        // actor was a single synchronous stall. Registrations landing
-        // during the detached merge are replayed after (small diff).
+
+        // `catalogMerged` stays false until `loadedCatalog` holds the full
+        // merged catalog, so `persist()` cannot write a partial session
+        // snapshot over the tens-of-MB disk file mid-merge. Registrations
+        // landing during the detached merge go into a dirty-ID journal and
+        // only those IDs are replayed afterwards (never a full-table deep
+        // comparison on the main actor).
+        isMergingCatalog = true
+        mergeDirtyIDs.removeAll(keepingCapacity: true)
         let current = loadedCatalog
         var merged = await Task.detached(priority: .userInitiated) {
             var merged = saved
@@ -68,16 +91,27 @@ final class PlatformCatalogStore {
             }
             return merged
         }.value
-        if let latest = loadedCatalog, latest.songs.count != current?.songs.count
-            || latest.playlists.count != current?.playlists.count {
-            for (id, song) in latest.songs where merged.songs[id] != song { merged.songs[id] = song }
-            for (id, playlist) in latest.playlists where merged.playlists[id] != playlist {
-                merged.playlists[id] = playlist
+        if let latest = loadedCatalog {
+            for id in mergeDirtyIDs {
+                if let value = latest.songs[id] { merged.songs[id] = value }
+                if let value = latest.playlists[id] { merged.playlists[id] = value }
             }
-            for (id, artist) in latest.artists where merged.artists[id] != artist { merged.artists[id] = artist }
-            for (id, album) in latest.albums where merged.albums[id] != album { merged.albums[id] = album }
+            // registerReferences() writes artist/album maps directly without
+            // going through put(); replaying those two smaller maps by plain
+            // assignment covers them too without deep-comparing ProviderSong.
+            for (id, value) in latest.artists { merged.artists[id] = value }
+            for (id, value) in latest.albums { merged.albums[id] = value }
+            merged.charts.formUnion(latest.charts)
+            if let pending = latest.pendingCreated { merged.pendingCreated = pending }
+            if let pending = latest.pendingDeleted { merged.pendingDeleted = pending }
+            if let covers = latest.likedCovers {
+                merged.likedCovers = (merged.likedCovers ?? [:]).merging(covers) { _, new in new }
+            }
         }
+        isMergingCatalog = false
+        mergeDirtyIDs.removeAll(keepingCapacity: false)
         loadedCatalog = merged
+        catalogMerged = true
         DiagFlags.mark("catalog 合并完成 songs=\(merged.songs.count) playlists=\(merged.playlists.count)")
         if persistDeferred { persistDeferred = false; persist() }
     }
@@ -148,6 +182,7 @@ final class PlatformCatalogStore {
                                        _ id: Int) -> Bool {
         guard catalog[keyPath: keyPath][id] != value else { return false }
         catalog[keyPath: keyPath][id] = value
+        if isMergingCatalog { mergeDirtyIDs.insert(id) }
         return true
     }
 
@@ -277,6 +312,7 @@ final class PlatformCatalogStore {
         guard catalog.songs[track.id] != merged else { return }
         (source(song.source).platform as? any PlatformSongCatalog)?.registerReferences(of: song)
         catalog.songs[track.id] = merged
+        if isMergingCatalog { mergeDirtyIDs.insert(track.id) }
     }
 
     static func preferredPlaybackMetadata(cached: ProviderSong?, incoming: ProviderSong) -> ProviderSong {

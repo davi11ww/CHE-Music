@@ -140,7 +140,8 @@ enum DiagFlags {
 /// 精选/到达补齐共用），且相邻两个平台之间留冷却，让主线程在
 /// 两波回复转换/发布之间有喘息处理触摸与滚动。用户实测 4 个平台
 /// 齐发即触摸死、加载多了就卡——总量与到达密度都要压。
-/// 等待用轮询而非 continuation，超时取消时不会留下悬挂的等待者。
+/// 等待者用带 ticket 的 continuation 队列；任务取消时按 ticket
+/// 移除并唤醒，绝不残留悬挂等待者或误发额外名额。
 @MainActor
 final class PlatformLoadGate {
     static let shared = PlatformLoadGate(limit: 1, cooldown: 0.4)
@@ -148,12 +149,14 @@ final class PlatformLoadGate {
     private let cooldown: TimeInterval
     private var running = 0
     private var lastFinished = Date.distantPast
-    /// FIFO waiters resumed by the finishing load (after cooldown).
-    /// The old 100ms poll woke every queued load on the main actor
-    /// ten times a second — with home/library/favorites/picks queued
-    /// for eight platforms that was dozens of main-thread wakeups a
-    /// second competing with touch for the whole load.
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    /// Ticketed FIFO queue with cancellation removal. The old queue
+    /// stored bare continuations: a cancelled waiter stayed queued,
+    /// then on resume called `release()` and handed out an extra slot
+    /// while the current holder was still running — several platforms
+    /// ended up inside a limit-1 gate together.
+    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var order: [UUID] = []
+    private var granted = Set<UUID>()
     private var cooldownTask: Task<Void, Never>?
 
     init(limit: Int, cooldown: TimeInterval = 0) {
@@ -163,36 +166,62 @@ final class PlatformLoadGate {
 
     func withSlot(_ body: @MainActor () async -> Void) async {
         if Task.isCancelled { return }
-        if running >= limit || Date().timeIntervalSince(lastFinished) < cooldown {
-            await withCheckedContinuation { waiters.append($0) }
-            if Task.isCancelled {
-                // Hand the slot straight to the next waiter.
-                release()
-                return
+        let ticket = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled {
+                    continuation.resume()
+                    return
+                }
+                if running < limit, Date().timeIntervalSince(lastFinished) >= cooldown, waiters.isEmpty {
+                    running += 1
+                    granted.insert(ticket)
+                    continuation.resume()
+                } else {
+                    order.append(ticket)
+                    waiters[ticket] = continuation
+                }
             }
-        } else {
-            running += 1
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancelWaiter(ticket) }
         }
-        await body()
+        guard granted.remove(ticket) != nil else { return }
+        if !Task.isCancelled { await body() }
         release()
+    }
+
+    private func cancelWaiter(_ ticket: UUID) {
+        guard let continuation = waiters.removeValue(forKey: ticket) else { return }
+        continuation.resume()
     }
 
     private func release() {
         lastFinished = Date()
-        guard !waiters.isEmpty else {
-            running = max(0, running - 1)
+        if running > 0 { running -= 1 }
+        pump()
+    }
+
+    private func pump() {
+        guard running < limit, waiters.isEmpty == false else { return }
+        if cooldownTask != nil { return }
+        let delay = max(0, cooldown - Date().timeIntervalSince(lastFinished))
+        if delay > 0 {
+            cooldownTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(delay))
+                guard let self else { return }
+                self.cooldownTask = nil
+                self.pump()
+            }
             return
         }
-        // Slot transfers to the next waiter after the cooldown;
-        // `running` stays counted so nobody jumps the queue.
-        let next = waiters.removeFirst()
-        if cooldown > 0 {
-            cooldownTask = Task { @MainActor in
-                try? await Task.sleep(for: .seconds(cooldown))
-                next.resume()
-            }
-        } else {
-            next.resume()
+        while !order.isEmpty {
+            let ticket = order.removeFirst()
+            guard let continuation = waiters.removeValue(forKey: ticket) else { continue }
+            if running >= limit { waiters[ticket] = continuation; order.append(ticket); return }
+            running += 1
+            granted.insert(ticket)
+            continuation.resume()
+            return
         }
     }
 }
@@ -205,56 +234,159 @@ final class PlatformLoadGate {
 final class ArrivalBudget {
     static let shared = ArrivalBudget()
     private var busy = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var order: [UUID] = []
+    private var granted = Set<UUID>()
 
     func chunk(_ body: @MainActor () throws -> Void) async rethrows {
-        if busy {
-            await withCheckedContinuation { waiters.append($0) }
-        } else {
-            busy = true
+        if Task.isCancelled { return }
+        let ticket = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled || busy == false {
+                    if Task.isCancelled {
+                        continuation.resume()
+                    } else {
+                        busy = true
+                        granted.insert(ticket)
+                        continuation.resume()
+                    }
+                    return
+                }
+                order.append(ticket)
+                waiters[ticket] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancelWaiter(ticket) }
         }
-        do {
-            try body()
-        } catch {
-            release()
-            throw error
+        guard granted.remove(ticket) != nil else { return }
+        if !Task.isCancelled {
+            do {
+                try body()
+            } catch {
+                finishChunk()
+                throw error
+            }
         }
         // 片间让出：触摸/滚动先行，下一片随后。
         try? await Task.sleep(for: .milliseconds(8))
-        release()
+        finishChunk()
     }
 
-    private func release() {
-        if waiters.isEmpty {
-            busy = false
-        } else {
-            waiters.removeFirst().resume()
+    private func cancelWaiter(_ ticket: UUID) {
+        guard let continuation = waiters.removeValue(forKey: ticket) else { return }
+        continuation.resume()
+    }
+
+    private func finishChunk() {
+        if !order.isEmpty {
+            while !order.isEmpty {
+                let next = order.removeFirst()
+                guard let continuation = waiters.removeValue(forKey: next) else { continue }
+                granted.insert(next)
+                continuation.resume()
+                return
+            }
         }
+        busy = false
     }
 }
 
 /// 单平台超时隔离：慢/挂的平台到时放弃（取消其任务并记日志），
 /// 不拖住错峰队列与后面的平台。被放弃的加载其闸门记失败、短 TTL
 /// 内不重试，手动刷新（force）可绕过。
+///
+/// `withTaskGroup` joins every child task on scope exit even after
+/// `cancelAll()`: when the inner plugin call ignored cancellation, a
+/// 25s timeout returned after the inner work finally finished (often
+/// minutes) and kept its load gate slot. Here timeout resumes at once
+/// and cancels the work task without waiting for it.
 enum PlatformTimeout {
+    private final class Race: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Bool, Never>?
+        private var work: Task<Void, Never>?
+        private var timer: Task<Void, Never>?
+        private var settled = false
+        private var settledValue = false
+
+        func setContinuation(_ continuation: CheckedContinuation<Bool, Never>) {
+            lock.lock()
+            if settled {
+                let value = settledValue
+                lock.unlock()
+                continuation.resume(returning: value)
+                return
+            }
+            self.continuation = continuation
+            lock.unlock()
+        }
+
+        func setWork(_ work: Task<Void, Never>) {
+            lock.lock()
+            self.work = work
+            let shouldCancel = settled
+            lock.unlock()
+            if shouldCancel { work.cancel() }
+        }
+
+        func setTimer(_ timer: Task<Void, Never>) {
+            lock.lock()
+            self.timer = timer
+            let shouldCancel = settled
+            lock.unlock()
+            if shouldCancel { timer.cancel() }
+        }
+
+        func finish(timedOut: Bool) {
+            let pending = lock.withLock { () -> (CheckedContinuation<Bool, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
+                if settled { return (nil, nil, nil) }
+                settled = true
+                settledValue = timedOut
+                return (continuation, timer, work)
+            }
+            guard let continuation = pending.0 else { return }
+            pending.1?.cancel()
+            continuation.resume(returning: timedOut)
+            if timedOut { pending.2?.cancel() }
+        }
+
+        func cancelAll() {
+            let pending = lock.withLock { () -> (CheckedContinuation<Bool, Never>?, Task<Void, Never>?, Task<Void, Never>?) in
+                if settled { return (nil, nil, nil) }
+                settled = true
+                settledValue = false
+                return (continuation, work, timer)
+            }
+            pending.1?.cancel()
+            pending.2?.cancel()
+            pending.0?.resume(returning: false)
+        }
+    }
+
     @MainActor
     static func run(seconds: TimeInterval, label: String,
                     body: @escaping @MainActor () async -> Void) async {
-        let timedOut = await withTaskGroup(of: Bool.self) { group in
-            group.addTask { @MainActor in
-                await body()
-                return false
+        let race = Race()
+        let timedOut = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                race.setContinuation(continuation)
+                let work = Task { @MainActor in
+                    await body()
+                    race.finish(timedOut: false)
+                }
+                race.setWork(work)
+                let timer = Task.detached(priority: .utility) {
+                    try? await Task.sleep(for: .seconds(seconds))
+                    if !Task.isCancelled { race.finish(timedOut: true) }
+                }
+                race.setTimer(timer)
             }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(seconds))
-                return true
-            }
-            let first = await group.next() ?? false
-            group.cancelAll()
-            return first
+        } onCancel: {
+            race.cancelAll()
         }
         if timedOut {
-            DiagFlags.mark("平台加载超时隔离 \(label) 超过 \(Int(seconds))s 已放弃")
+            DiagFlags.mark("平台加载超时隔离 \(label) 超过 \(Int(seconds))s 已取消并释放名额")
         }
     }
 }

@@ -280,19 +280,22 @@ final class AccountStore: ObservableObject {
         let ticket = UUID()
         playlistSyncID = ticket
         let playlists = userPlaylists.sorted { $0.isLikedSongsList && !$1.isLikedSongsList }
-        DiagFlags.mark("歌单内容离线同步排程 \(playlists.count) 个歌单（15s 后逐个、间隔让出）")
+        DiagFlags.mark("歌单内容离线同步排程 \(playlists.count) 个歌单（45s 后逐个、共享全局加载名额）")
         playlistSyncTask = Task(priority: .utility) { [weak self] in
             defer { if self?.playlistSyncID == ticket { self?.playlistSyncTask = nil } }
-            // 启动期不跑：等基准平台与首批错峰过去再开始；逐歌单
-            // 之间让出 300ms，Task 继承 MainActor 时不连占主线程。
-            try? await Task.sleep(for: .seconds(15))
+            // 不抢启动与首轮数据加载：45s 后才起步，每个歌单都走全局
+            // 加载名额并间隔 1.5s，避免后台离线同步与前台页面抢转换预算。
+            try? await Task.sleep(for: .seconds(45))
             for playlist in playlists {
                 guard !Task.isCancelled, self?.offlineScope == scope else { return }
                 let network = DownloadManager.shared.network
                 guard !network.isKnown || network.connected else { return }
-                let model = PlaylistContent(playlistID: playlist.id)
-                await model.load(summary: playlist, background: true)
-                try? await Task.sleep(for: .milliseconds(300))
+                await PlatformLoadGate.shared.withSlot {
+                    guard !Task.isCancelled else { return }
+                    let model = PlaylistContent(playlistID: playlist.id)
+                    await model.load(summary: playlist, background: true)
+                }
+                try? await Task.sleep(for: .milliseconds(1500))
             }
             DiagFlags.mark("歌单内容离线同步结束")
         }

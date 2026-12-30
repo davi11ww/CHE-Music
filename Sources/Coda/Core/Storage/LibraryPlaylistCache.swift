@@ -15,6 +15,11 @@ enum LibraryPlaylistCache {
         .appendingPathComponent("library-playlists-cache.json")
     private static let lock = NSLock()
     private static var memory: [String: [PlaylistSummary]]?
+    /// Pending per-key updates coalesced on `saveQueue` so a wave of platform
+    /// replies writes the whole multi-platform JSON once instead of encoding
+    /// tens of megabytes per platform on its own pass.
+    private static var pendingBatch: [String: [PlaylistSummary]] = [:]
+    private static var flushScheduled = false
     private static let saveQueue = DispatchQueue(label: "wow.caicai.coda.library-playlist-cache", qos: .utility)
 
     private static func key(provider: MusicProvider, userID: String) -> String {
@@ -22,22 +27,26 @@ enum LibraryPlaylistCache {
     }
 
     /// Kick the one-time disk read+decode off the main actor at
-    /// launch. `playlists()` is called from main-actor library code;
-    /// decoding the whole multi-platform cache synchronously there
-    /// was a cold-start main-thread stall.
+    /// launch. Decoding never runs while holding `lock`: callers on
+    /// the main actor only lock to read the `memory` reference.
     static func preload() {
-        saveQueue.async { _ = loaded() }
+        saveQueue.async {
+            _ = readOnce()
+            Task { @MainActor in AggregateMode.shared.seedCachedLibraries() }
+        }
     }
 
-    private static func loaded() -> [String: [PlaylistSummary]] {
-        lock.lock()
-        defer { lock.unlock() }
-        if let memory { return memory }
-        let all = (try? Data(contentsOf: file)).flatMap {
+    private static func readOnce() -> [String: [PlaylistSummary]] {
+        if let existing = lock.withLock({ memory }) { return existing }
+        // I/O and decode happen with no lock held.
+        let decoded = (try? Data(contentsOf: file)).flatMap {
             try? JSONDecoder().decode([String: [PlaylistSummary]].self, from: $0)
         } ?? [:]
-        memory = all
-        return all
+        return lock.withLock {
+            if let existing = memory { return existing }
+            memory = decoded
+            return decoded
+        }
     }
 
     static func playlists(provider: MusicProvider, userID: String) -> [PlaylistSummary] {
@@ -55,15 +64,40 @@ enum LibraryPlaylistCache {
     static func save(_ playlists: [PlaylistSummary], provider: MusicProvider, userID: String) {
         guard !playlists.isEmpty else { return }
         let cacheKey = key(provider: provider, userID: userID)
-        saveQueue.async {
-            var all = loaded()
-            all[cacheKey] = playlists
-            lock.lock()
-            memory = all
-            lock.unlock()
-            try? FileManager.default.createDirectory(
-                at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? JSONEncoder().encode(all).write(to: file, options: .atomic)
+        lock.lock()
+        pendingBatch[cacheKey] = playlists
+        let shouldSchedule = !flushScheduled
+        flushScheduled = true
+        lock.unlock()
+        guard shouldSchedule else { return }
+        saveQueue.asyncAfter(deadline: .now() + 0.8) { flushPending() }
+    }
+
+    private static func flushPending() {
+        let batch = lock.withLock { () -> [String: [PlaylistSummary]] in
+            let current = pendingBatch
+            pendingBatch.removeAll(keepingCapacity: true)
+            flushScheduled = false
+            return current
+        }
+        guard !batch.isEmpty else { return }
+        var all = readOnce()
+        for (key, value) in batch { all[key] = value }
+        lock.lock()
+        memory = all
+        lock.unlock()
+        try? FileManager.default.createDirectory(
+            at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? JSONEncoder().encode(all).write(to: file, options: .atomic)
+        // A save that arrived while encoding is already in `pendingBatch`;
+        // schedule one more pass for it rather than dropping it.
+        let needsAnother: Bool = lock.withLock {
+            guard !pendingBatch.isEmpty, !flushScheduled else { return false }
+            flushScheduled = true
+            return true
+        }
+        if needsAnother {
+            saveQueue.asyncAfter(deadline: .now() + 0.3) { flushPending() }
         }
     }
 }

@@ -57,7 +57,9 @@ enum PluginModels {
     /// main actor) blocked touch while animations kept running.
     static func songsAsync(_ value: JSONValue?, provider: MusicProvider) async -> [ProviderSong] {
         let list = items(value)
-        guard list.count > 50 else { return list.compactMap { song($0, provider: provider) } }
+        // Convert medium batches off-main too: 20-50 item shelves converted
+        // synchronously on the main actor were what made shelf arrivals stutter.
+        guard list.count >= 16 else { return list.compactMap { song($0, provider: provider) } }
         return await Task.detached(priority: .userInitiated) {
             list.compactMap { song($0, provider: provider) }
         }.value
@@ -65,7 +67,7 @@ enum PluginModels {
 
     static func playlistsAsync(_ value: JSONValue?, provider: MusicProvider) async -> [ProviderPlaylist] {
         let list = items(value)
-        guard list.count > 50 else { return list.compactMap { playlist($0, provider: provider) } }
+        guard list.count >= 16 else { return list.compactMap { playlist($0, provider: provider) } }
         return await Task.detached(priority: .userInitiated) {
             list.compactMap { playlist($0, provider: provider) }
         }.value

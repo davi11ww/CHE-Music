@@ -70,8 +70,10 @@ struct LibraryView: View {
     }
 
     private func refresh(force: Bool) async {
-        DiagFlags.mark("library.refresh force=\(force) 开关=\(DiagFlags.libraryLoad)")
-        guard DiagFlags.libraryLoad else { return }
+        DiagFlags.mark("library.refresh force=\(force)")
+        guard !Task.isCancelled else { return }
+        // 正式功能，不受诊断开关控制。缓存先行，手动刷新/进入页面
+        // 的自动触发由 PanelRefreshModifier 在页面可见时才启动。
         // Opening the library always asks for its data. The old
         // profile-statistics shortcut returned after the sublists, so
         // playlists depended on bootstrap/home having loaded them —

@@ -92,9 +92,11 @@ private final class DownloadNetworkObserver: ObservableObject {
 /// own expiry; foreground/network transitions merely ask it to check freshness.
 private struct PanelRefreshModifier: ViewModifier {
     @Environment(\.scenePhase) private var phase
+    @Environment(\.tabVisibility) private var tabVisibility
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var networkObserver = DownloadNetworkObserver.shared
     @State private var revision = 0
+    @State private var tabVisible = true
     @State private var inflight = Inflight()
     let key: String
 
@@ -136,8 +138,13 @@ private struct PanelRefreshModifier: ViewModifier {
         content
             .refreshable { await run(force: true) }
             .onReceive(NotificationCenter.default.publisher(for: .panelDataChanged)) { _ in revision += 1 }
-            .task(id: context) {
-                guard phase == .active else { return }
+            .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { tabVisible = $0 }
+            // All four tab roots stay mounted in the custom pager. Only the
+            // tab actually on screen may run automatic refresh work; a hidden
+            // tab cancels its in-flight pass and refreshes when it becomes
+            // visible again. Pull-to-refresh still runs on demand.
+            .task(id: "\(context)|visible:\(tabVisible)") {
+                guard phase == .active, tabVisible else { return }
                 repeat {
                     #if DEBUG
                     guard await SkeletonLayoutUITestGate.waitIfRequested(key: key) else { return }

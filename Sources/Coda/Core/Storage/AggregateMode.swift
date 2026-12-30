@@ -247,12 +247,14 @@ final class AggregateMode: ObservableObject {
         var changed = false
         for provider in providers where provider != account.provider {
             guard let userID = userID(of: provider) else { continue }
-            if next[provider]?.userID != userID || next[provider]?.playlists.isEmpty == true {
-                var library = next[provider] ?? Library(userID: userID)
-                library.playlists = LibraryPlaylistCache.playlists(provider: provider, userID: userID)
-                next[provider] = library
-                changed = true
-            }
+            guard next[provider]?.userID != userID || next[provider]?.playlists.isEmpty == true else { continue }
+            let cached = Array(LibraryPlaylistCache.playlists(provider: provider, userID: userID).prefix(60))
+            guard !cached.isEmpty else { continue }
+            var library = next[provider] ?? Library(userID: userID)
+            library.playlists = provider == .netease ? cached
+                : cached.map(PlatformCatalogStore.shared.applyingLikedCover)
+            next[provider] = library
+            changed = true
         }
         if changed { libraries = next }
     }
@@ -316,12 +318,19 @@ final class AggregateMode: ObservableObject {
     /// 失败且仍无歌单时隔 2 秒重试一次（force 绕过失败 TTL），
     /// 慢/挂平台不至于整页缺席到下次手动刷新。
     private func load(_ provider: MusicProvider, force: Bool) async {
-        await PlatformLoadGate.shared.withSlot { await loadUngated(provider, force: force) }
+        await PlatformLoadGate.shared.withSlot {
+            guard !Task.isCancelled else { return }
+            await loadUngated(provider, force: force)
+        }
         guard provider.isAvailable, libraries[provider]?.playlists.isEmpty != false,
               libraries[provider]?.error != nil, !Task.isCancelled else { return }
         try? await Task.sleep(for: .seconds(2))
+        guard !Task.isCancelled else { return }
         DiagFlags.mark("\(provider.rawValue) 音乐库失败重试")
-        await PlatformLoadGate.shared.withSlot { await loadUngated(provider, force: true) }
+        await PlatformLoadGate.shared.withSlot {
+            guard !Task.isCancelled else { return }
+            await loadUngated(provider, force: true)
+        }
     }
 
     private func loadUngated(_ provider: MusicProvider, force: Bool) async {
@@ -350,8 +359,10 @@ final class AggregateMode: ObservableObject {
         }
         do {
             try await MusicProviderContext.scope(provider) {
+                try Task.checkCancellation()
                 let before = provider.platform.sessionCredentials
                 await provider.platform.prepareSession()
+                try Task.checkCancellation()
                 if provider.platform.sessionCredentials != before {
                     manager.syncLiveSession(of: provider)
                 }
@@ -395,7 +406,7 @@ final class AggregateMode: ObservableObject {
 
     private func accepts(_ ticket: PanelRefreshGate.Ticket, _ gate: PanelRefreshGate,
                          _ provider: MusicProvider, _ userID: String) -> Bool {
-        isEnabled(provider) && gate.accepts(ticket) && libraries[provider]?.userID == userID
+        !Task.isCancelled && isEnabled(provider) && gate.accepts(ticket) && libraries[provider]?.userID == userID
     }
 
     /// A platform's whole library: 「我喜欢」 first, then created, then saved playlists.

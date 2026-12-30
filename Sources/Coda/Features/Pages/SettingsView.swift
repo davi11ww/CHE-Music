@@ -342,28 +342,36 @@ private struct DiagSettingsSection: View {
     @AppStorage("diag.libraryLoad") private var libraryLoad = false
     @AppStorage("diag.exploreLoad") private var exploreLoad = false
 
+    private var snapshotText: String {
+        let mode = AggregateMode.shared
+        let model = AggregateHomeModel.shared
+        let homeRows = model.homes.map { "\($0.provider.rawValue):daily=\($0.daily.count),slots=\($0.discovery.contents.count)" }
+        return "homes=\(model.homes.count)[\(homeRows.joined(separator: ","))] "
+            + "lib=\(mode.libraries.mapValues(\.playlists.count)) loading=\(mode.loadingProviders.map(\.rawValue))"
+    }
+
     var body: some View {
         Section {
-            Toggle("极光", isOn: $aurora)
-            Toggle("封面墙", isOn: $coverWall)
-            Toggle("专属精选自动滚动", isOn: $autoScroll)
-            Toggle("精选页", isOn: $picks)
-            Toggle("听歌模式动画", isOn: $listeningAnim)
-            Toggle("首页数据加载", isOn: $homeLoad)
-            Toggle("音乐库数据加载", isOn: $libraryLoad)
-            Toggle("探索页数据加载", isOn: $exploreLoad)
+            Toggle("极光诊断", isOn: $aurora)
+            Toggle("封面墙诊断", isOn: $coverWall)
+            Toggle("专属精选滚动诊断", isOn: $autoScroll)
+            Toggle("精选页诊断", isOn: $picks)
+            Toggle("听歌模式动画诊断", isOn: $listeningAnim)
+            Toggle("首页加载诊断", isOn: $homeLoad)
+            Toggle("音乐库加载诊断", isOn: $libraryLoad)
+            Toggle("探索页加载诊断", isOn: $exploreLoad)
         } header: {
-            Text("诊断（二分定位卡死）")
+            Text("诊断（只记日志，不影响功能）")
         } footer: {
-            Text("默认全关。逐个打开一个，杀掉后台重新打开 App；打开哪个就卡死，记下它，再到运行日志导出发回。")
+            Text("默认全关、重启自动重置。开关不再关闭任何界面或数据加载；打开某项只往 Documents/运行日志.log 写入当前模块数据量快照与切换标记，方便定位后回传日志。")
         }
-        .onChange(of: aurora) { DiagFlags.mark("开关 极光=\($0)") }
-        .onChange(of: coverWall) { DiagFlags.mark("开关 封面墙=\($0)") }
-        .onChange(of: autoScroll) { DiagFlags.mark("开关 自动滚动=\($0)") }
-        .onChange(of: picks) { DiagFlags.mark("开关 精选=\($0)") }
-        .onChange(of: listeningAnim) { DiagFlags.mark("开关 听歌动画=\($0)") }
-        .onChange(of: homeLoad) { DiagFlags.mark("开关 首页加载=\($0)") }
-        .onChange(of: libraryLoad) { DiagFlags.mark("开关 音乐库加载=\($0)") }
-        .onChange(of: exploreLoad) { DiagFlags.mark("开关 探索加载=\($0)") }
+        .onChange(of: aurora) { DiagFlags.mark("极光诊断=\($0) \(snapshotText)") }
+        .onChange(of: coverWall) { DiagFlags.mark("封面墙诊断=\($0) \(snapshotText)") }
+        .onChange(of: autoScroll) { DiagFlags.mark("精选滚动诊断=\($0) \(snapshotText)") }
+        .onChange(of: picks) { DiagFlags.mark("精选页诊断=\($0) \(snapshotText)") }
+        .onChange(of: listeningAnim) { DiagFlags.mark("听歌动画诊断=\($0) \(snapshotText)") }
+        .onChange(of: homeLoad) { DiagFlags.mark("首页加载诊断=\($0) \(snapshotText)") }
+        .onChange(of: libraryLoad) { DiagFlags.mark("音乐库加载诊断=\($0) \(snapshotText)") }
+        .onChange(of: exploreLoad) { DiagFlags.mark("探索加载诊断=\($0) \(snapshotText)") }
     }
 }
