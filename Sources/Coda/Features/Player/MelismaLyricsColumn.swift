@@ -113,6 +113,12 @@ struct MelismaLyricsColumn: View {
         if !overlayStyle {
             config.layout.focusPosition = 0.30
         }
+        // Focus advance is decided in document(): only a clear pause
+        // (>= 1s) moves to the next line early to wait; fast lines
+        // with small gaps enter on their own cue. MelismaKit's own
+        // lead-in/bridge would advance every line, so both are off.
+        config.behavior.timing.isLeadInEnabled = false
+        config.behavior.timing.bridgeShortGap = 0
         config.motion.springDuration = 0.55
         config.motion.springBounce = 0.35
         config.behavior.interaction.browseResumeDelay = 3.5
@@ -348,15 +354,13 @@ struct MelismaLyricsColumn: View {
         // line's range there so focus scrolls to it and waits, like
         // Apple Music. Gaps of 3.5s+ stay interludes with dots.
         let gap = previousFinish.map { start - $0 }
-        // Only bridge a real pause. MelismaKit starts its focus
-        // lead-in ~1s before the range start, so beginning the
-        // range at the previous finish scrolled to the next line
-        // while the previous was still being sung. Offset by the
-        // lead-in (plus a vocal tail) so the scroll happens after
-        // the line finishes, during the pause, then waits — AM.
-        let waitsFromPrevious = gap.map { $0 >= 0.8 && $0 <= 3.5 } ?? false
+        // Only bridge a clear pause (>= 1s): scroll to the next
+        // line just after this one finishes (+0.3s vocal tail) and
+        // wait there, like AM. Small gaps (fast singing) never
+        // advance early; the line enters on its own cue.
+        let waitsFromPrevious = gap.map { $0 >= 1.0 && $0 <= 3.5 } ?? false
         let rangeStart = waitsFromPrevious
-            ? min(start - 0.15, (previousFinish ?? start) + min(1.05, (gap ?? 0) - 0.15))
+            ? min(start - 0.4, (previousFinish ?? start) + 0.3)
             : start
         let range = LyricRange(rangeStart, max(end, start))
 
