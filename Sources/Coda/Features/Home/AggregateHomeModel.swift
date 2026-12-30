@@ -62,6 +62,8 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
     }
 
     func load(force: Bool) async {
+        DiagFlags.mark("home.load 开始 force=\(force) 开关=\(DiagFlags.homeLoad)")
+        guard DiagFlags.homeLoad else { return }
         // Every request below reads this platform as the current one.
         // No unstructured wrapper: a force refresh cancels the in-flight
         // load for real, and the gates keep cancelled work from

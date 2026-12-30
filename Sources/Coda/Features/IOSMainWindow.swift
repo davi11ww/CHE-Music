@@ -893,7 +893,7 @@ public struct IOSMainWindow: View {
             .preferredColorScheme(settings.appearance.colorScheme)
             // `.preferredColorScheme(nil)` does not reliably hand a fixed theme
             // back to the system; set the windows' own style too.
-            .onAppear { Self.applyWindowStyle(settings.appearance) }
+            .onAppear { DiagFlags.mark("root appear \(DiagFlags.summary)"); Self.applyWindowStyle(settings.appearance) }
             .onChange(of: settings.appearance) { Self.applyWindowStyle($0) }
             .environment(\.openLogin, loginRouter.action { showLogin = true })
             .environment(\.openDestination, destinationRouter.action(openDestination))

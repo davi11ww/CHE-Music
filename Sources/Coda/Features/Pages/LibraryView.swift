@@ -69,6 +69,8 @@ struct LibraryView: View {
     }
 
     private func refresh(force: Bool) async {
+        DiagFlags.mark("library.refresh force=\(force) 开关=\(DiagFlags.libraryLoad)")
+        guard DiagFlags.libraryLoad else { return }
         // Opening the library always asks for its data. The old
         // profile-statistics shortcut returned after the sublists, so
         // playlists depended on bootstrap/home having loaded them —

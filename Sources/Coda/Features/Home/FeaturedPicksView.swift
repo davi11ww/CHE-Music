@@ -30,6 +30,16 @@ struct FeaturedPicksView: View {
     }
 
     var body: some View {
+        if !DiagFlags.picks {
+            Text("精选已关闭（诊断）").foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .onAppear { DiagFlags.mark("picks 关闭占位") }
+        } else {
+        picksBody
+        }
+    }
+
+    private var picksBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: HomeLayout.sectionSpacing) {
                 AppTabRootTitleHeader(pageGapBelow: HomeLayout.sectionSpacing + 8)

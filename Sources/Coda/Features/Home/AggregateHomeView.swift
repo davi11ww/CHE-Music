@@ -208,7 +208,7 @@ private struct LoopingFeaturedScroll: View {
             // while the app is not active or the row is off screen.
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(240))
-                guard centered, entered, scroll.visible, scenePhase == .active,
+                guard DiagFlags.autoScroll, centered, entered, scroll.visible, scenePhase == .active,
                       slots.count >= 3, slots.allSatisfy({ $0.feature != nil }),
                       !scroll.touching,
                       Date().timeIntervalSince(scroll.lastTouch) > 3 else { continue }

@@ -63,6 +63,8 @@ struct SettingsView: View {
                 SyncSettingsLink()
             }
 
+            DiagSettingsSection()
+
             Section {
                 SettingsPageLink(page: .runLog, title: "运行日志", systemImage: "list.bullet.rectangle")
                 SettingsPageLink(page: .about, title: "关于", systemImage: "info.circle")
@@ -317,5 +319,40 @@ private struct AboutSettingsPage: View {
         SettingsPageForm { AboutSections(showsDisclaimer: $showsDisclaimer) }
             .sheet(isPresented: $showsDisclaimer) { DisclaimerView() }
             .settingsPageTitle("关于")
+    }
+}
+
+
+/// 二分诊断开关：默认全关新表面，逐个打开、杀后台冷启动定位卡死。
+private struct DiagSettingsSection: View {
+    @AppStorage("diag.aurora") private var aurora = false
+    @AppStorage("diag.coverWall") private var coverWall = false
+    @AppStorage("diag.autoScroll") private var autoScroll = false
+    @AppStorage("diag.picks") private var picks = false
+    @AppStorage("diag.listeningAnim") private var listeningAnim = false
+    @AppStorage("diag.homeLoad") private var homeLoad = false
+    @AppStorage("diag.libraryLoad") private var libraryLoad = false
+
+    var body: some View {
+        Section {
+            Toggle("极光", isOn: $aurora)
+            Toggle("封面墙", isOn: $coverWall)
+            Toggle("专属精选自动滚动", isOn: $autoScroll)
+            Toggle("精选页", isOn: $picks)
+            Toggle("听歌模式动画", isOn: $listeningAnim)
+            Toggle("首页数据加载", isOn: $homeLoad)
+            Toggle("音乐库数据加载", isOn: $libraryLoad)
+        } header: {
+            Text("诊断（二分定位卡死）")
+        } footer: {
+            Text("默认全关。逐个打开一个，杀掉后台重新打开 App；哪个打开就卡死，记下它，再到运行日志导出发回。")
+        }
+        .onChange(of: aurora) { DiagFlags.mark("开关 极光=\($0)") }
+        .onChange(of: coverWall) { DiagFlags.mark("开关 封面墙=\($0)") }
+        .onChange(of: autoScroll) { DiagFlags.mark("开关 自动滚动=\($0)") }
+        .onChange(of: picks) { DiagFlags.mark("开关 精选=\($0)") }
+        .onChange(of: listeningAnim) { DiagFlags.mark("开关 听歌动画=\($0)") }
+        .onChange(of: homeLoad) { DiagFlags.mark("开关 首页加载=\($0)") }
+        .onChange(of: libraryLoad) { DiagFlags.mark("开关 音乐库加载=\($0)") }
     }
 }

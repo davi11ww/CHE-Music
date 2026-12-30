@@ -93,6 +93,9 @@ struct AuroraBackdropView: View {
     ]
 
     var body: some View {
+        if !DiagFlags.aurora {
+            base.ignoresSafeArea().allowsHitTesting(false)
+        } else {
         ZStack {
             base
             GeometryReader { geometry in
@@ -129,6 +132,7 @@ struct AuroraBackdropView: View {
         }
         .task(id: coverURLs.prefix(12).map(\.absoluteString)) {
             if !vivid { await loadCoverColors() }
+        }
         }
     }
 
@@ -232,7 +236,7 @@ struct HomeCoverWall: View {
     var body: some View {
         ZStack(alignment: .top) {
             Color.clear
-            if coverURLs.count >= 4 {
+            if DiagFlags.coverWall, coverURLs.count >= 4 {
                 wall
                     .opacity(wallOpacity)
                     .offset(y: min(max(-scrollOffset * 0.35, 0), 120))
