@@ -835,7 +835,7 @@ enum MusicVideoLookup {
             }
             group.addTask {
                 let t0 = CACurrentMediaTime()
-                let list = await withTimeout(seconds: 5.5) {
+                let list: [MVStreamCandidate] = await withTimeout(seconds: 5.5) { () async -> [MVStreamCandidate] in
                     let fetcher = MotionCoverFetcher(session: MotionCoverFetcher.defaultSession)
                     return await fetcher.neteaseMVCandidates(title: title, artist: artist, duration: duration, mvid: neteaseMVID)
                 } ?? []
