@@ -584,32 +584,20 @@ enum MusicVideoLookup {
         var fullList: [MVStreamCandidate] = []
         var previewList: [MVStreamCandidate] = []
 
-        await withTaskGroup(of: (Bool, [MVStreamCandidate]).self, returning: Void.self) { group in
-            group.addTask {
-                let list = await self.withTimeout(seconds: 6.5) {
-                    await self.qqCandidates(title: title, artist: artist, duration: duration, track: track, knownVID: knownVID)
-                } ?? []
-                return (false, list)
-            }
-            group.addTask {
-                let list = await self.withTimeout(seconds: 6.5) {
-                    let fetcher = MotionCoverFetcher(session: MotionCoverFetcher.defaultSession)
-                    return await fetcher.neteaseMVCandidates(title: title, artist: artist, duration: duration, mvid: neteaseMVID)
-                } ?? []
-                return (false, list)
-            }
-            group.addTask {
-                let list = await self.withTimeout(seconds: 4.5) {
-                    await self.appleMVPreviews(title: title, artist: artist)
-                } ?? []
-                return (true, list)
-            }
-            // Every branch carries its own timeout above; simple iteration never
-            // touches `group.next()` from an escaping closure.
-            for await (isPreview, list) in group {
-                if isPreview { previewList.append(contentsOf: list) } else { fullList.append(contentsOf: list) }
-            }
-        }
+        // Every branch carries its own timeout above.
+        async let qqList: [MVStreamCandidate] = await withTimeout(seconds: 6.5) {
+            await qqCandidates(title: title, artist: artist, duration: duration, track: track, knownVID: knownVID)
+        } ?? []
+        async let neteaseList: [MVStreamCandidate] = await withTimeout(seconds: 6.5) {
+            let fetcher = MotionCoverFetcher(session: MotionCoverFetcher.defaultSession)
+            return await fetcher.neteaseMVCandidates(title: title, artist: artist, duration: duration, mvid: neteaseMVID)
+        } ?? []
+        async let appleList: [MVStreamCandidate] = await withTimeout(seconds: 4.5) {
+            await appleMVPreviews(title: title, artist: artist)
+        } ?? []
+        let branches = await (qqList, neteaseList, appleList)
+        fullList = branches.0 + branches.1
+        previewList = branches.2
 
         var result = Self.rank(fullList, previews: previewList)
         if !result.contains(where: { !$0.isPreview && $0.hasAudio }) {
