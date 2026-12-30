@@ -229,11 +229,16 @@ struct FeaturedPicksView: View {
                         ForEach(Array(mvTracks[row..<min(row + 2, mvTracks.count)]), id: \.id) { track in
                     Button { playMV(track) } label: {
                         VStack(alignment: .leading, spacing: 6) {
+                            // Deterministic 16:9 box: aspectRatio(.fill)
+                            // on the image let its intrinsic size drive
+                            // the card height, so MV rows came out
+                            // uneven/oversized. The clear sizer fixes
+                            // the box; the cover fills and clips inside.
                             ZStack {
+                                Color.clear
+                                    .aspectRatio(16 / 9, contentMode: .fit)
                                 CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(256), animated: false)
-                                    .aspectRatio(16 / 9, contentMode: .fill)
-                                    .frame(maxWidth: .infinity)
-                                    .clipped()
+                                    .aspectRatio(contentMode: .fill)
                                 Color.black.opacity(0.18)
                                 if resolvingMV == mvKey(track) {
                                     ProgressView().tint(.white)
@@ -244,6 +249,8 @@ struct FeaturedPicksView: View {
                                         .shadow(color: .black.opacity(0.4), radius: 6, y: 2)
                                 }
                             }
+                            .frame(maxWidth: .infinity)
+                            .clipped()
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                             Text(track.name)
                                 .font(.system(size: 14, weight: .semibold))
@@ -253,6 +260,7 @@ struct FeaturedPicksView: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                     }
                         .buttonStyle(.interactiveCard)

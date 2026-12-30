@@ -197,6 +197,42 @@ final class PlatformLoadGate {
     }
 }
 
+/// 全局数据到达预算：所有页面的回复转换/注册分片共用一道闸，
+/// 任一时刻只跑一片（≤10 条），片间留 8ms 给触摸与滚动。
+/// 用户实测只要有数据加载的页面都有几率卡死——单页限流不够，
+/// 多页同挂时各页分片叠加仍能饱和主线程，必须全局串行分片。
+@MainActor
+final class ArrivalBudget {
+    static let shared = ArrivalBudget()
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func chunk(_ body: @MainActor () throws -> Void) async rethrows {
+        if busy {
+            await withCheckedContinuation { waiters.append($0) }
+        } else {
+            busy = true
+        }
+        do {
+            try body()
+        } catch {
+            release()
+            throw error
+        }
+        // 片间让出：触摸/滚动先行，下一片随后。
+        try? await Task.sleep(for: .milliseconds(8))
+        release()
+    }
+
+    private func release() {
+        if waiters.isEmpty {
+            busy = false
+        } else {
+            waiters.removeFirst().resume()
+        }
+    }
+}
+
 /// 单平台超时隔离：慢/挂的平台到时放弃（取消其任务并记日志），
 /// 不拖住错峰队列与后面的平台。被放弃的加载其闸门记失败、短 TTL
 /// 内不重试，手动刷新（force）可绕过。

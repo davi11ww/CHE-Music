@@ -61,9 +61,15 @@ extension ScriptPlatform: PlatformSongCatalog {
         let items = await PluginModels.playlistsAsync(value, provider: provider)
         var result: [PlaylistSummary] = []
         result.reserveCapacity(items.count)
-        for (index, item) in items.enumerated() {
-            result.append(try store.playlist(item, owned: item.isOwned ?? false, liked: store.isFavoritesPlaylist(item)))
-            if index % 25 == 24 { try? await Task.sleep(for: .milliseconds(2)) }
+        var index = 0
+        while index < items.count {
+            let slice = Array(items[index..<min(index + 10, items.count)])
+            try await ArrivalBudget.shared.chunk {
+                for item in slice {
+                    result.append(try store.playlist(item, owned: item.isOwned ?? false, liked: store.isFavoritesPlaylist(item)))
+                }
+            }
+            index += slice.count
         }
         return result
     }
@@ -138,9 +144,15 @@ extension ScriptPlatform: PlatformSearching, PlatformLikedSongs, PlatformRecentP
         let items = await PluginModels.playlistsAsync(try await checked("library@1", "getUserPlaylists"), provider: provider)
         var result: [PlaylistSummary] = []
         result.reserveCapacity(items.count)
-        for (index, item) in items.enumerated() {
-            result.append(try store.playlist(item, owned: item.isOwned ?? false, liked: store.isFavoritesPlaylist(item)))
-            if index % 100 == 99 { await Task.yield() }
+        var index = 0
+        while index < items.count {
+            let slice = Array(items[index..<min(index + 10, items.count)])
+            try await ArrivalBudget.shared.chunk {
+                for item in slice {
+                    result.append(try store.playlist(item, owned: item.isOwned ?? false, liked: store.isFavoritesPlaylist(item)))
+                }
+            }
+            index += slice.count
         }
         return result
     }
