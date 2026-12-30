@@ -17,10 +17,11 @@ enum DiagFlags {
     static var listeningAnim: Bool { on("listeningAnim") }
     static var homeLoad: Bool { on("homeLoad") }
     static var libraryLoad: Bool { on("libraryLoad") }
+    static var exploreLoad: Bool { on("exploreLoad") }
 
     static var summary: String {
         "极光=\(aurora) 封面墙=\(coverWall) 自动滚动=\(autoScroll) 精选=\(picks) "
-            + "听歌动画=\(listeningAnim) 首页加载=\(homeLoad) 音乐库加载=\(libraryLoad)"
+            + "听歌动画=\(listeningAnim) 首页加载=\(homeLoad) 音乐库加载=\(libraryLoad) 探索加载=\(exploreLoad)"
     }
 
     /// 启动分步打点：相对进程启动的毫秒数，写运行日志（异步落盘）。

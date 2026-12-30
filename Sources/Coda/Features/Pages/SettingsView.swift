@@ -332,6 +332,7 @@ private struct DiagSettingsSection: View {
     @AppStorage("diag.listeningAnim") private var listeningAnim = false
     @AppStorage("diag.homeLoad") private var homeLoad = false
     @AppStorage("diag.libraryLoad") private var libraryLoad = false
+    @AppStorage("diag.exploreLoad") private var exploreLoad = false
 
     var body: some View {
         Section {
@@ -342,6 +343,7 @@ private struct DiagSettingsSection: View {
             Toggle("听歌模式动画", isOn: $listeningAnim)
             Toggle("首页数据加载", isOn: $homeLoad)
             Toggle("音乐库数据加载", isOn: $libraryLoad)
+            Toggle("探索页数据加载", isOn: $exploreLoad)
         } header: {
             Text("诊断（二分定位卡死）")
         } footer: {
@@ -354,5 +356,6 @@ private struct DiagSettingsSection: View {
         .onChange(of: listeningAnim) { DiagFlags.mark("开关 听歌动画=\($0)") }
         .onChange(of: homeLoad) { DiagFlags.mark("开关 首页加载=\($0)") }
         .onChange(of: libraryLoad) { DiagFlags.mark("开关 音乐库加载=\($0)") }
+        .onChange(of: exploreLoad) { DiagFlags.mark("开关 探索加载=\($0)") }
     }
 }

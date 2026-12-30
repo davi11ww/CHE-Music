@@ -160,6 +160,7 @@ final class HomeViewModel: ObservableObject {
     /// holds back the rest. Not cancelled by the page that asked for it.
     func loadToplists(of providers: [MusicProvider], force: Bool = false,
                       fetch: @escaping @MainActor () async throws -> [ToplistItem] = { try await MusicLibrary.toplists() }) async {
+        guard DiagFlags.exploreLoad else { return }
         await Task {
             let providers = providers.filter { $0.supports(.toplists) }
             let key = providers.map(\.rawValue).joined(separator: "|") + ":\(MusicProviderContext.shared.ticket)"

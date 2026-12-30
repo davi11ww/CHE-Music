@@ -32,7 +32,7 @@ struct ExploreShelves: View {
                     .pageSection(kind: "explore-hot-songs", estimatedHeight: 300)
             }
         }
-        .task(id: ExploreCatalog.providers) { await catalog.load() }
+        .task(id: ExploreCatalog.providers) { if DiagFlags.exploreLoad { await catalog.load() } }
     }
 }
 
@@ -174,7 +174,7 @@ private struct ExploreCategoryShelf: View {
             }
         }
         .accessibilityIdentifier("exploreShelf-\(category.title)")
-        .task(id: ExploreCategoryModel.refreshKey(of: category)) { await model.refresh(category) }
+        .task(id: ExploreCategoryModel.refreshKey(of: category)) { if DiagFlags.exploreLoad { await model.refresh(category) } }
     }
 
     private var pageLoading: HorizontalPageLoading {
@@ -233,8 +233,8 @@ struct ExploreCategoryView: View {
             }
         }
         .navigationTitle(LocalizedStringKey(title))
-        .task { await catalog.load() }
-        .task(id: ExploreCategoryModel.refreshKey(of: category)) { await model.refresh(category) }
+        .task { if DiagFlags.exploreLoad { await catalog.load() } }
+        .task(id: ExploreCategoryModel.refreshKey(of: category)) { if DiagFlags.exploreLoad { await model.refresh(category) } }
     }
 }
 
