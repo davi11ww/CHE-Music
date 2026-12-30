@@ -310,11 +310,21 @@ final class AggregateHomeModel: ObservableObject {
     private(set) var sectionRevision = 0
     private var observations: [String: AnyCancellable] = [:]
     private var cachedFeatureSlots: [AggregateFeatureSlot]?
-    var cachedAmbientCoverURLs: [URL]?
+    /// 环境封面集（极光配色 + 封面墙）：由模型在后台防抖后算一次再发布，
+    /// 视图 body 只读这份存好的数组（O(1)）。上一版把它做成计算属性：
+    /// `ambientCoverFrozen` 从没有人置 true，于是每 600ms 首页一发布缓存作废，
+    /// 音乐库/探索/精选/首页每个 body 一读就在主线程把全部平台首页与
+    /// `AggregateMode.playlists(of:)` 重扫一遍，永远不停。
+    /// 只由 `rebuildAmbientCoverPool()`（HomeAmbientBackdrop.swift 的扩展）写入。
+    @Published var ambientCoverSnapshot: [URL] = []
     /// 上一份可用封面集：数据波重算变少/为空时保留，墙不消失。
     var lastAmbientCoverURLs: [URL] = []
-    /// 真实封面集已冻结（≥12 张）：填充缓存未冻结，数据到达时重算。
+    /// 真实封面集已冻结：之后不再重算，只在账号/平台集合变化时解冻。
     var ambientCoverFrozen = false
+    /// 冻结前的重算次数：小曲库（凑不满 28 张）也能在几轮之后停下来。
+    var ambientCoverRebuilds = 0
+    /// 只在 `scheduleAmbientCoverRebuild()`（HomeAmbientBackdrop.swift 扩展）里读写。
+    var ambientCoverRebuild: Task<Void, Never>?
     private var libraryObservation: AnyCancellable?
     private var loadTask: Task<Void, Never>?
     private var loadTaskIsForce = false
@@ -329,6 +339,7 @@ final class AggregateHomeModel: ObservableObject {
             .sink { [weak self] _ in
                 self?.cachedFeatureSlots = nil
                 self?.sectionRevision &+= 1
+                self?.scheduleAmbientCoverRebuild()
                 self?.objectWillChange.send()
             }
     }
@@ -350,11 +361,15 @@ final class AggregateHomeModel: ObservableObject {
         // stays until a new real set freezes over it; with no
         // providers left there is nothing to show it over.
         if next.isEmpty {
-            cachedAmbientCoverURLs = nil
             ambientCoverFrozen = false
+            ambientCoverRebuilds = 0
             lastAmbientCoverURLs = []
-        } else if !ambientCoverFrozen {
-            cachedAmbientCoverURLs = nil
+            if !ambientCoverSnapshot.isEmpty { ambientCoverSnapshot = [] }
+        } else {
+            // 平台/账号集合变了：解冻一次让新集合的真实封面能追加进来；
+            // 快照与 lastAmbientCoverURLs 都不清（只增不撤），墙不闪。
+            ambientCoverFrozen = false
+            ambientCoverRebuilds = 0
         }
         homes = next
         // One merged, globally throttled invalidation for all platforms:
@@ -369,9 +384,10 @@ final class AggregateHomeModel: ObservableObject {
             .sink { [weak self] _ in
                 self?.cachedFeatureSlots = nil
                 self?.sectionRevision &+= 1
-                if self?.ambientCoverFrozen == false { self?.cachedAmbientCoverURLs = nil }
+                self?.scheduleAmbientCoverRebuild()
                 self?.objectWillChange.send()
             }
+        scheduleAmbientCoverRebuild()
     }
 
     func home(of provider: MusicProvider) -> AggregateProviderHome? { homes.first { $0.provider == provider } }

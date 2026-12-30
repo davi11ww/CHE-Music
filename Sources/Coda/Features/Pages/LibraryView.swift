@@ -29,7 +29,13 @@ struct LibraryView: View {
         .textCase(nil)
         .onAppear { DiagFlags.mark("音乐库 appear") }
         .appTabRootNavigationTitle(String(localized: "音乐库"))
-        .panelRefresh(key: "ios-library:\(account.sessionRevision):\(account.libraryRevision):\(SidebarResources.playbackRevision)") { force in
+        // key 只跟账号会话走。之前把 libraryRevision / playbackRevision 拼进
+        // key：每次资料库刷新、每次播放上报（云历史 0.25s 一条）、收藏/歌单
+        // 变动都会改 context → `.task(id:)` 取消并重启整个音乐库刷新链。30 秒
+        // 反复切页/滑动后，上一轮还没收尾的新一轮又叠上来，发布风暴把主线程
+        // 挤死。资料库变化仍会经 `.panelDataChanged` → 8s 节流 `runForRevision`
+        // 触发刷新，不需要靠换 key 来强制重启。
+        .panelRefresh(key: "ios-library:\(account.sessionRevision)") { force in
             await refresh(force: force)
             // 收藏排在歌单之后，不抢全局加载预算。
             await AggregateCollections.shared.refresh(force: force)

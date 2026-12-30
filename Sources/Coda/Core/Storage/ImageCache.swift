@@ -1,4 +1,5 @@
 import CryptoKit
+import Dispatch
 import Foundation
 import ImageIO
 import os
@@ -30,17 +31,33 @@ actor ImageCache {
         let generation: UInt64
         let task: Task<PlatformImage?, Never>
         var preview: PlatformImage?
-        /// Number of live `image(for:)` callers awaiting `task`. When the last
-        /// caller cancels we cancel the shared task so it stops holding one of
-        /// the 4 network permits while coalesced callers keep it alive.
-        var waiterCount = 1
+        /// 该次共享加载的等待者计数（随请求一起创建，旧代取消不会误伤新请求）。
+        let waiters: LoadWaiters
+    }
+    /// 共享加载的等待者计数：取消时同步减计数，最后一个等待者取消才取消共享
+    /// task。取消逻辑在 onCancel 线程直接执行——不再为每次 cell 滑走起一个
+    /// MainActor Task 回 actor 改状态（滚动时一次几十上百个），也不再按 key 去
+    /// inflight 里找（同 key 新代请求会被旧代取消误杀 waiterCount）。
+    private final class LoadWaiters: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 1
+        private var task: Task<PlatformImage?, Never>?
+        func attach(_ task: Task<PlatformImage?, Never>) { lock.withLock { self.task = task } }
+        func add() { lock.withLock { count += 1 } }
+        func remove() {
+            let cancelled: Task<PlatformImage?, Never>? = lock.withLock {
+                count -= 1
+                return count <= 0 ? task : nil
+            }
+            cancelled?.cancel()
+        }
     }
     private var inflight: [String: Request] = [:]
     /// 图片加载预算：快速滚动时几百个 cell 同时请求封面，磁盘探测/
-    /// 解码/网络齐发会挤爆 CPU 与主线程发布。内存命中不占预算；
-    /// 其余最多 6 路并发，其余排队（cell 滑走取消即退出队列）。
-    private var activeLoads = 0
-    private let maxConcurrentLoads = 4
+    /// 解码/网络齐发会挤爆 CPU 与主线程发布。内存命中不占预算；其余最多
+    /// 4 路并发，排队走 FIFO + 12s 等待上限（不再每 40ms 轮询 actor——
+    /// 那在排队上百时会变成每秒数千次唤醒）。主线程卡死看门狗触发时整队放弃。
+    private let permits: LoadPermits
 
     init(directory: URL = CodaPaths.imageCache, session: URLSession = .shared,
          lifetime: TimeInterval = 30 * 86_400, maximumDiskBytes: Int64 = 256 * 1_024 * 1_024,
@@ -62,6 +79,10 @@ actor ImageCache {
         memory.totalCostLimit = 80 * 1024 * 1024
         #endif
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let permits = LoadPermits(limit: 4, waitTimeout: 12)
+        self.permits = permits
+        // 主线程卡死看门狗触发时整队放弃排队中的图片请求（不依赖主线程）。
+        MainThreadStallRelay.register { permits.cancelQueued() }
     }
 
     private static func loadOfflineArtwork(for url: URL) async -> Data? {
@@ -79,25 +100,22 @@ actor ImageCache {
         let sourceURL = url.imageSourceURL
         let requestGeneration = generation
         if let existing = inflight[key], existing.generation == requestGeneration {
-            inflight[key]?.waiterCount += 1
+            let waiters = existing.waiters
+            let sharedTask = existing.task
+            waiters.add()
             if let onCachedImage, let preview = existing.preview { await onCachedImage(preview) }
             return await withTaskCancellationHandler {
-                await existing.task.value
+                await sharedTask.value
             } onCancel: {
-                Task { await self.releaseCaller(key: key, generation: requestGeneration) }
+                waiters.remove()
             }
         }
         // Register the complete load before its first actor hop. Recycled rows
         // requesting the same cover share disk I/O and decoding as well as HTTP.
         let task = Task<PlatformImage?, Never> { [self] in
-            let queuedAt = Date()
-            while activeLoads >= maxConcurrentLoads {
-                if Task.isCancelled || Date().timeIntervalSince(queuedAt) > 20 { return nil }
-                try? await Task.sleep(for: .milliseconds(40))
-            }
+            guard await permits.acquire() else { return nil }
+            defer { permits.release() }
             if Task.isCancelled { return nil }
-            activeLoads += 1
-            defer { activeLoads -= 1 }
             if diskBytes == nil { try? trimDisk() }
             let resident = memory.object(forKey: url.absoluteString as NSString)
             let diskKey = Self.cacheKey(for: sourceURL)
@@ -142,27 +160,22 @@ actor ImageCache {
             }
             return image
         }
-        inflight[key] = Request(generation: requestGeneration, task: task, preview: nil)
+        let waiters = LoadWaiters()
+        waiters.attach(task)
+        inflight[key] = Request(generation: requestGeneration, task: task, preview: nil, waiters: waiters)
         let result = await withTaskCancellationHandler {
             await task.value
         } onCancel: {
-            Task { await self.releaseCaller(key: key, generation: requestGeneration) }
+            waiters.remove()
         }
         if inflight[key]?.generation == requestGeneration { inflight[key] = nil }
         // Smaller fallbacks must not prevent a later resolution upgrade.
         return result
     }
 
-    private func releaseCaller(key: String, generation: UInt64) {
-        guard let request = inflight[key], request.generation == generation else { return }
-        var updated = request
-        updated.waiterCount -= 1
-        if updated.waiterCount <= 0 {
-            updated.task.cancel()
-            inflight[key] = nil
-        } else {
-            inflight[key] = updated
-        }
+    /// 封面墙专用缩略图解码：纯函数、不碰 actor 状态、不占 4 个网络名额。
+    nonisolated static func wallThumbnail(from data: Data, url: URL) -> PlatformImage? {
+        decode(data, for: url)
     }
 
     /// The source cover is cached as usual; only the composed heart variant
@@ -530,5 +543,75 @@ extension CachedAsyncImage where Placeholder == DefaultCachedImagePlaceholder {
         self.init(url: url, animated: animated) {
             DefaultCachedImagePlaceholder()
         }
+    }
+}
+
+/// 图片加载并发闸：FIFO、有等待上限、主线程卡死看门狗触发时整队放弃。
+/// 状态由 NSLock 保护（与 PlatformLoadGate 同一套路），continuation 只在锁外 resume。
+final class LoadPermits: @unchecked Sendable {
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+    private let lock = NSLock()
+    private let limit: Int
+    private let waitTimeout: TimeInterval
+    private var active = 0
+    private var queue: [Waiter] = []
+
+    init(limit: Int, waitTimeout: TimeInterval) {
+        self.limit = limit
+        self.waitTimeout = waitTimeout
+    }
+
+    func acquire() async -> Bool {
+        if Task.isCancelled { return false }
+        let id = UUID()
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            lock.lock()
+            if active < limit, queue.isEmpty {
+                active += 1
+                lock.unlock()
+                continuation.resume(returning: true)
+                return
+            }
+            queue.append(Waiter(id: id, continuation: continuation))
+            lock.unlock()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + waitTimeout) { [weak self] in
+                self?.expire(id)
+            }
+        }
+    }
+
+    func release() {
+        var next: CheckedContinuation<Bool, Never>?
+        lock.lock()
+        if !queue.isEmpty {
+            next = queue.removeFirst().continuation
+        } else {
+            active = max(0, active - 1)
+        }
+        lock.unlock()
+        next?.resume(returning: true)
+    }
+
+    /// 等待超时：放弃这一个排队请求（立即返回 nil）。
+    func expire(_ id: UUID) {
+        var continuation: CheckedContinuation<Bool, Never>?
+        lock.lock()
+        if let index = queue.firstIndex(where: { $0.id == id }) {
+            continuation = queue.remove(at: index).continuation
+        }
+        lock.unlock()
+        continuation?.resume(returning: false)
+    }
+
+    /// 主线程卡死看门狗触发：排队中的图片请求全部立即放弃。
+    func cancelQueued() {
+        lock.lock()
+        let waiters = queue
+        queue.removeAll()
+        lock.unlock()
+        for waiter in waiters { waiter.continuation.resume(returning: false) }
     }
 }

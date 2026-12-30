@@ -106,6 +106,7 @@ private struct PanelRefreshModifier: ViewModifier {
     @MainActor private final class Inflight {
         var task: Task<Void, Never>?
         var isForce = false
+        var needsForce = false
         var generation = 0
         var lastRevisionRun = Date.distantPast
     }
@@ -125,14 +126,29 @@ private struct PanelRefreshModifier: ViewModifier {
     }
 
     /// Plain passes join the work in flight; a force pass (pull to
-    /// refresh) joins an in-flight force pass and cancels a plain one
-    /// instead of running a second copy beside it.
+    /// refresh) cancels a plain pass and takes over instead of running a
+    /// second copy beside it.
+    ///
+    /// 关键改动（build 218）：**绝不 `await previous.value`**。上一轮 work 里
+    /// 可能挂着不响应取消的非结构化刷新（平台波次 / 闸门冷却 / 歌单同步），
+    /// 旧代码会让新一轮 run()（以及所有在这里等待的面板）无限期挂在旧的
+    /// work 上：切页/滑动的 `.task(id:)` 取消重启只会叠出更多等待者，30 秒
+    /// 后主线程被刷新链的发布挤死。现在旧的被取消就立即放手（代际号让旧
+    /// 一轮回来时不再清理新状态），force 若撞上在飞的 force 则记 `needsForce`
+    /// 待其收尾后再补跑一轮。
     @MainActor
     private func run(force: Bool = false) async {
         if let previous = inflight.task {
-            if !force || inflight.isForce { await previous.value; return }
-            previous.cancel()
-            await previous.value
+            // 上一轮的宿主 `.task` 已被取消（切 tab / 页面换上下文）或本次是
+            // force 接管：立刻放手开新一轮，不等旧 work 收尾。
+            if previous.isCancelled || (force && !inflight.isForce) {
+                previous.cancel()
+                inflight.task = nil
+                inflight.isForce = false
+            } else {
+                if force { inflight.needsForce = true }
+                return
+            }
         }
         guard !Task.isCancelled else { return }
         inflight.generation += 1
@@ -141,7 +157,13 @@ private struct PanelRefreshModifier: ViewModifier {
         inflight.task = work
         inflight.isForce = force
         await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
-        if inflight.generation == generation { inflight.task = nil; inflight.isForce = false }
+        guard inflight.generation == generation else { return }
+        inflight.task = nil
+        inflight.isForce = false
+        if inflight.needsForce, !Task.isCancelled {
+            inflight.needsForce = false
+            await run(force: true)
+        }
     }
     let action: (Bool) async -> Void
 

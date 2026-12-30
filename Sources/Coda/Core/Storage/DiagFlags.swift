@@ -153,9 +153,31 @@ enum DiagFlags {
                 }
                 if shouldReport {
                     mark("看门狗：主线程已 \(String(format: "%.1f", gap))s 无心跳（疑似卡死，现场=\(breadcrumbSummary())）")
+                    // 硬保护：主线程超 2s 无心跳时，把那些"排队等资源"的异步
+                    // 请求整队放弃（如图片并发闸 LoadPermits 的排队），保证即使
+                    // 某个加载再次卡住也不会继续占着名额把音乐库页拖死。
+                    MainThreadStallRelay.trip()
                 }
             }
         }
+    }
+}
+
+/// 主线程卡死看门狗动作总线：后台看门狗线程在报告「主线程超过 2s 无心跳」时
+/// 触发，让那些守着资源排队的异步请求立刻整队放弃。handler 在后台线程执行，
+/// 必须自行加锁且不得触碰主线程（否则自身会卡在同样的主线程堵点上）。
+enum MainThreadStallRelay {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var handlers: [@Sendable () -> Void] = []
+
+    static func register(_ handler: @escaping @Sendable () -> Void) {
+        lock.withLock { handlers.append(handler) }
+    }
+
+    /// 后台线程调用：锁内拷贝 handler，锁外逐个执行。
+    static func trip() {
+        let snapshot = lock.withLock { handlers }
+        for handler in snapshot { handler() }
     }
 }
 
@@ -209,10 +231,10 @@ final class PlatformLoadGate: @unchecked Sendable {
         }
         let claimed = lock.withLock { granted.remove(ticket) != nil }
         guard claimed else { return }
-        if Task.isCancelled {
-            release()
-            return
-        }
+        // 无论 body 正常返回、被取消还是抛错都归还名额（旧代码在提前 return
+        // 分支外只有一个 release，任何新分支漏写就会永久少一个名额）。
+        defer { release() }
+        if Task.isCancelled { return }
         DiagFlags.note("gate-body:\(label)")
         await GateSlotContext.$inPlatformLoadGate.withValue(true) {
             if let timeout {
@@ -224,7 +246,6 @@ final class PlatformLoadGate: @unchecked Sendable {
             }
         }
         DiagFlags.note("gate-free", trail: false)
-        release()
     }
 
     private func enqueueOrGrant(_ ticket: UUID, _ continuation: CheckedContinuation<Void, Never>) {
@@ -263,25 +284,32 @@ final class PlatformLoadGate: @unchecked Sendable {
         lock.lock()
         lastFinished = Date()
         if running > 0 { running -= 1 }
-        pumpLocked()
+        let ready = pumpLocked()
         lock.unlock()
+        // 绝不在持锁时 resume：resume 可能同步 hop 到 MainActor，主线程堵着时
+        // 这里会变成持锁等待，把整个闸门连同后台线程一起拖住。
+        for continuation in ready { continuation.resume() }
     }
 
-    private func pumpLocked() {
+    /// Caller holds `lock`. Returns the waiters just granted; caller resumes
+    /// them after unlocking.
+    private func pumpLocked() -> [CheckedContinuation<Void, Never>] {
+        var ready: [CheckedContinuation<Void, Never>] = []
         while running < limit, !order.isEmpty {
             if cooldown > 0, Date().timeIntervalSince(lastFinished) < cooldown {
                 scheduleCooldownLocked()
-                return
+                return ready
             }
             let ticket = order.removeFirst()
             guard let continuation = waiters.removeValue(forKey: ticket) else { continue }
             running += 1
             granted.insert(ticket)
-            continuation.resume()
+            ready.append(continuation)
         }
         if running == 0, waiters.isEmpty {
             cooldownTimerActive = false
         }
+        return ready
     }
 
     /// Caller holds `lock`.
@@ -294,8 +322,9 @@ final class PlatformLoadGate: @unchecked Sendable {
             guard let self else { return }
             self.lock.lock()
             self.cooldownTimerActive = false
-            self.pumpLocked()
+            let ready = self.pumpLocked()
             self.lock.unlock()
+            for continuation in ready { continuation.resume() }
         }
     }
 }
