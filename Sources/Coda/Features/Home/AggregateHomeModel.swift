@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import os
 
 /// One enabled platform's recommendations on the aggregated home page.
 @MainActor
@@ -336,6 +337,9 @@ final class AggregateHomeModel: ObservableObject {
     func home(of provider: MusicProvider) -> AggregateProviderHome? { homes.first { $0.provider == provider } }
 
     func load(force: Bool) async {
+        let signpost = OSSignposter(subsystem: "wow.caicai.coda", category: "home-load")
+        let interval = signpost.beginInterval("aggregate-home-load")
+        defer { signpost.endInterval("aggregate-home-load", interval) }
         sync()
         // A few platforms at a time: plugin JavaScript runs on the main
         // actor, and eight platforms loading every module at once

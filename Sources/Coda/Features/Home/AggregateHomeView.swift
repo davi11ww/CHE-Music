@@ -241,6 +241,11 @@ private struct LoopingFeaturedScroll: View {
         } else {
             RoundedRectangle(cornerRadius: Theme.Radius.cover, style: .continuous)
                 .fill(.quaternary.opacity(0.5))
+                .overlay {
+                    Image(systemName: "music.note")
+                        .font(.system(size: 28))
+                        .foregroundStyle(.secondary)
+                }
                 .frame(width: FeaturedCard.width, height: FeaturedCard.height)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("正在加载推荐卡片")
