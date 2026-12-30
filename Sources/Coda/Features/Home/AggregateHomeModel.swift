@@ -302,7 +302,6 @@ final class AggregateHomeModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.cachedFeatureSlots = nil
-                self?.cachedAmbientCoverURLs = nil
                 self?.objectWillChange.send()
             }
     }
@@ -317,7 +316,6 @@ final class AggregateHomeModel: ObservableObject {
         }
         guard next.map(\.id) != homes.map(\.id) else { return }
         cachedFeatureSlots = nil
-        cachedAmbientCoverURLs = nil
         homes = next
         // One merged, globally throttled invalidation for all platforms:
         // per-platform throttles still allowed ~66 page rebuilds a
@@ -330,7 +328,6 @@ final class AggregateHomeModel: ObservableObject {
             .throttle(for: .milliseconds(300), scheduler: DispatchQueue.main, latest: true)
             .sink { [weak self] _ in
                 self?.cachedFeatureSlots = nil
-                self?.cachedAmbientCoverURLs = nil
                 self?.objectWillChange.send()
             }
     }

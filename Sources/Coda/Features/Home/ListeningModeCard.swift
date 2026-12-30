@@ -162,7 +162,12 @@ private struct ModeCardMotion: View {
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .onAppear { visible = true; restart() }
-        .onDisappear { visible = false }
+        .onDisappear {
+            visible = false
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { phase = false }
+        }
         .onChange(of: selected) { restart() }
     }
 }

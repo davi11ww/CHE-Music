@@ -22,13 +22,20 @@ extension AggregateHomeModel {
             for radar in home.radars { add(radar.coverURL?.resizedImageURL(256)) }
             for album in home.albums { add(album.picUrl?.resizedImageURL(256)) }
         }
-        if urls.isEmpty {
-            // Cold start: last session's covers, so the wall and aurora
-            // are there on the first frame instead of popping in. Not
-            // memoized: real covers replace them as homes load.
-            return (UserDefaults.standard.stringArray(forKey: Self.ambientCoverCacheKey) ?? [])
-                .compactMap(URL.init(string:))
+        // Fill a thin early set from last session's covers so the wall
+        // shows on the first frame; once a real set of four or more
+        // lands it is frozen for the session. Recomputing (and
+        // clearing) this on every data wave restarted the aurora
+        // colour tasks and re-tiled the whole cover wall several
+        // times a second right after launch — the one-second freeze.
+        if urls.count < 4 {
+            for url in (UserDefaults.standard.stringArray(forKey: Self.ambientCoverCacheKey) ?? [])
+                .compactMap(URL.init(string:)) {
+                add(url)
+                if urls.count >= 12 { break }
+            }
         }
+        guard urls.count >= 4 else { return urls }
         let strings = urls.map(\.absoluteString)
         if UserDefaults.standard.stringArray(forKey: Self.ambientCoverCacheKey) != strings {
             UserDefaults.standard.set(strings, forKey: Self.ambientCoverCacheKey)
@@ -215,6 +222,7 @@ struct HomeCoverWall: View {
     let scrollOffset: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var entered = false
     private var base: Color { Theme.LikedMusic.background(colorScheme) }
     private var isDark: Bool { colorScheme == .dark }
 
@@ -229,6 +237,12 @@ struct HomeCoverWall: View {
                 wall
                     .opacity(wallOpacity)
                     .offset(y: min(max(-scrollOffset * 0.35, 0), 120))
+                    .onAppear {
+                        // Slide in from the right once, then the rows'
+                        // own seamless loops take over.
+                        guard !entered else { return }
+                        withAnimation(.easeOut(duration: 0.9).delay(0.15)) { entered = true }
+                    }
             }
         }
         .ignoresSafeArea()
@@ -250,6 +264,8 @@ struct HomeCoverWall: View {
             }
             .rotationEffect(.degrees(-7))
             .scaleEffect(1.25)
+            .offset(x: entered ? 0 : width * 0.55)
+            .opacity(entered ? 1 : 0)
             .frame(width: width, height: 380, alignment: .center)
             .frame(width: width, height: 380)
             .clipped()
@@ -326,7 +342,7 @@ private struct CoverWallRow: View {
         .offset(x: shifted ? -sequenceWidth : 0)
         .frame(width: sequenceWidth, alignment: .leading)
         .onAppear { startLoop() }
-        .onDisappear { running = false }
+        .onDisappear { stopLoop() }
         .onChange(of: scenePhase) { startLoop() }
         .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { visible in
             guard tabVisible != visible else { startLoop(); return }
@@ -335,8 +351,17 @@ private struct CoverWallRow: View {
         }
     }
 
+    /// Actually end the repeat-forever animation; merely flipping
+    /// `running` left it compositing off-screen forever.
+    private func stopLoop() {
+        running = false
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { shifted = speed < 0 }
+    }
+
     private func startLoop() {
-        guard tabVisible, scenePhase == .active else { running = false; return }
+        guard tabVisible, scenePhase == .active else { stopLoop(); return }
         guard !running, !Platform.isReduceMotionEnabled, speed != 0 else { return }
         running = true
         // Negative speed runs the same loop backwards: start one

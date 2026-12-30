@@ -160,6 +160,7 @@ private struct LoopingFeaturedScroll: View {
         var lastTouch = Date.distantPast
         var touching = false
         var visible = false
+        var readyAt: Date?
     }
 
     private var pitch: CGFloat { FeaturedCard.width + Theme.Spacing.control }
@@ -211,6 +212,10 @@ private struct LoopingFeaturedScroll: View {
                       slots.count >= 3, slots.allSatisfy({ $0.feature != nil }),
                       !scroll.touching,
                       Date().timeIntervalSince(scroll.lastTouch) > 3 else { continue }
+                // Let the data-arrival wave (covers, colours, wall)
+                // settle before adding motion on top of it.
+                if scroll.readyAt == nil { scroll.readyAt = Date() }
+                guard Date().timeIntervalSince(scroll.readyAt ?? .distantPast) > 2 else { continue }
                 position.scrollTo(x: scroll.offset + 4.08)
             }
         }
