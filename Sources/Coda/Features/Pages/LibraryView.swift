@@ -30,9 +30,9 @@ struct LibraryView: View {
         .onAppear { DiagFlags.mark("音乐库 appear") }
         .appTabRootNavigationTitle(String(localized: "音乐库"))
         .panelRefresh(key: "ios-library:\(account.sessionRevision):\(account.libraryRevision):\(SidebarResources.playbackRevision)") { force in
-            async let saved: Void = AggregateCollections.shared.refresh(force: force)
             await refresh(force: force)
-            await saved
+            // 收藏排在歌单之后，不抢全局加载预算。
+            await AggregateCollections.shared.refresh(force: force)
         }
         .toolbar {
             if isPhone {
@@ -77,6 +77,10 @@ struct LibraryView: View {
         // playlists depended on bootstrap/home having loaded them —
         // arriving here first (or after a slow cold start) showed
         // zeros and 「暂无歌单」. The refresh gates keep repeats cheap.
+        // 进音乐库优先各平台歌单：缓存先行摆出来，错峰激活提前
+        // （仍逐个、间隔 4s），其他平台歌单与基准一起刷新。
+        aggregate.seedCachedLibraries()
+        PluginManager.shared.kickStaggeredActivation(reason: "进入音乐库", initialDelay: 0, interval: 4)
         async let historyLoad: Void = LocalPlaybackHistory.shared.load()
         await account.refreshLibrary(force: force)
         // 音乐库要看全量歌单：首批截断的从缓存展开（无请求）。

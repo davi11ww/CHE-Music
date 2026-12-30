@@ -899,7 +899,13 @@ public struct IOSMainWindow: View {
             // 自定义 pager 里同挂，onAppear 分不清真进入，用 tab 切换。
             .onChange(of: selectedTab) { tab in
                 guard tab != .home else { return }
-                PluginManager.shared.kickStaggeredActivation(reason: "进入\(tab)", initialDelay: 6, interval: 6)
+                // 音乐库优先歌单：激活提前但仍逐个；精选/探索不加速，
+                // 打开不触发全平台加载。
+                if tab == .library {
+                    PluginManager.shared.kickStaggeredActivation(reason: "进入音乐库", initialDelay: 0, interval: 4)
+                } else {
+                    PluginManager.shared.kickStaggeredActivation(reason: "进入\(tab)", initialDelay: 6, interval: 6)
+                }
             }
             .onChange(of: settings.appearance) { Self.applyWindowStyle($0) }
             .environment(\.openLogin, loginRouter.action { showLogin = true })

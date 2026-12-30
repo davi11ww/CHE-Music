@@ -234,6 +234,19 @@ final class AggregateMode: ObservableObject {
         }
     }
 
+    /// 缓存先行：进音乐库立刻把各平台上次的歌单摆出来（无请求），
+    /// 网络随后逐个刷新替换，不等激活/加载才有内容。
+    func seedCachedLibraries() {
+        for provider in providers where provider != account.provider {
+            guard let userID = userID(of: provider) else { continue }
+            if libraries[provider]?.userID != userID || libraries[provider]?.playlists.isEmpty == true {
+                var library = libraries[provider] ?? Library(userID: userID)
+                library.playlists = LibraryPlaylistCache.playlists(provider: provider, userID: userID)
+                libraries[provider] = library
+            }
+        }
+    }
+
     /// 只加载一个平台的歌单/喜欢：平台错峰到达时渐进补齐用。
     func refreshOne(_ provider: MusicProvider, force: Bool = false) async {
         guard provider != account.provider, isEnabled(provider), userID(of: provider) != nil else { return }
@@ -289,13 +302,26 @@ final class AggregateMode: ObservableObject {
         }
     }
 
-    /// 全局限并发 2：与首页/收藏/到达补齐共用一道闸。
+    /// 全局加载预算（1 平台+冷却）：与首页/收藏/到达补齐共用一道闸。
+    /// 失败且仍无歌单时隔 2 秒重试一次（force 绕过失败 TTL），
+    /// 慢/挂平台不至于整页缺席到下次手动刷新。
     private func load(_ provider: MusicProvider, force: Bool) async {
         await PlatformLoadGate.shared.withSlot { await loadUngated(provider, force: force) }
+        guard provider.isAvailable, libraries[provider]?.playlists.isEmpty != false,
+              libraries[provider]?.error != nil, !Task.isCancelled else { return }
+        try? await Task.sleep(for: .seconds(2))
+        DiagFlags.mark("\(provider.rawValue) 音乐库失败重试")
+        await PlatformLoadGate.shared.withSlot { await loadUngated(provider, force: true) }
     }
 
     private func loadUngated(_ provider: MusicProvider, force: Bool) async {
         guard let userID = userID(of: provider) else { return }
+        // 插件还没激活：只摆缓存，不发请求、不吃刷新闸门、不记失败
+        // （否则失败 TTL 会把激活后的到达补齐也挡住，歌单出不来）。
+        guard provider.isAvailable else {
+            seedCachedLibraries()
+            return
+        }
         if libraries[provider]?.userID != userID {
             // Cache first: last session's playlists show at once instead
             // of 「0 个歌单」 while the platform answers.
