@@ -30,4 +30,28 @@ enum DiagFlags {
         let ms = Int(Date().timeIntervalSince(start) * 1000)
         RunLog.info(.performance, "[diag +\(ms)ms] \(step)")
     }
+
+    /// 主线程心跳：后台每 500ms 向主队列投递，间隔异常即主线程被占，
+    /// 日志里能读出卡死发生的时刻与持续时长。
+    private static var heartbeatStarted = false
+    private static var lastBeat = Date()
+    static func startHeartbeat() {
+        guard !heartbeatStarted else { return }
+        heartbeatStarted = true
+        lastBeat = Date()
+        mark("心跳启动")
+        DispatchQueue.global(qos: .utility).async {
+            while true {
+                Thread.sleep(forTimeInterval: 0.5)
+                DispatchQueue.main.async {
+                    let now = Date()
+                    let gap = now.timeIntervalSince(lastBeat)
+                    if gap > 0.9 {
+                        mark("主线程心跳间隔 \(String(format: "%.2f", gap))s（卡顿）")
+                    }
+                    lastBeat = now
+                }
+            }
+        }
+    }
 }

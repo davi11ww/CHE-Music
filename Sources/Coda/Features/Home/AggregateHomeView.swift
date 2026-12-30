@@ -91,6 +91,7 @@ struct AggregateHomeView: View {
                 withAnimation(.easeOut(duration: 0.9)) { backdropShown = true }
             }
         }
+        .onAppear { DiagFlags.mark("推荐页 appear") }
         .appTabRootNavigationTitle(String(localized: "推荐"))
         .task(id: likedKey) {
             for home in model.homes { await home.loadSuggestions(force: false) }

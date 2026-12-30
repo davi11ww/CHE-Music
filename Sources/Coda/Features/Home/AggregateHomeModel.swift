@@ -303,6 +303,7 @@ final class AggregateHomeModel: ObservableObject {
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
+                DiagFlags.mark("home 数据发布")
                 self?.cachedFeatureSlots = nil
                 self?.objectWillChange.send()
             }

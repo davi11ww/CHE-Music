@@ -27,6 +27,7 @@ struct LibraryView: View {
             }
         }
         .textCase(nil)
+        .onAppear { DiagFlags.mark("音乐库 appear") }
         .appTabRootNavigationTitle(String(localized: "音乐库"))
         .panelRefresh(key: "ios-library:\(account.sessionRevision):\(account.libraryRevision):\(SidebarResources.playbackRevision)") { force in
             async let saved: Void = AggregateCollections.shared.refresh(force: force)

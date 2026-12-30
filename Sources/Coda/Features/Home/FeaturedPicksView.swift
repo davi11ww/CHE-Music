@@ -68,6 +68,7 @@ struct FeaturedPicksView: View {
                 AuroraBackdropView(coverURLs: model.ambientCoverURLs, vivid: true)
             }
         }
+        .onAppear { DiagFlags.mark("精选页 appear 开关=\(DiagFlags.picks)") }
         .appTabRootNavigationTitle(String(localized: "精选"))
         #if os(iOS)
         .fullScreenCover(item: $mvPlayback) { playback in
