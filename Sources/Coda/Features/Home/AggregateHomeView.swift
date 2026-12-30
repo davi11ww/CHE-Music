@@ -38,6 +38,11 @@ struct AggregateHomeView: View {
     /// this view, every quantized step rebuilt the whole page
     /// (section list included) mid-scroll — 划快了就卡。
     @StateObject private var scrollBox = HomeScrollBox()
+    /// The sentinel's resting minY. It is not 0 (top padding, title
+    /// lift and safe area all shift it), and treating the raw value
+    /// as scroll distance faded the cover wall out a moment after
+    /// launch — 闪一下消失 — once the first preference landed.
+    @State private var scrollBaseline: CGFloat?
     /// Launch entrance: aurora and cover wall fade in, cards fly in.
     @State private var backdropShown = false
 
@@ -93,7 +98,12 @@ struct AggregateHomeView: View {
         }
         .coordinateSpace(name: "aggregateHomeScroll")
         .onPreferenceChange(HomeScrollOffsetKey.self) { value in
-            let quantized = (value / 120).rounded() * 120
+            // First report is the resting position; everything is
+            // measured from there, so the wall is fully present at
+            // the top and only fades as the user actually scrolls.
+            if scrollBaseline == nil { scrollBaseline = value }
+            let distance = value - (scrollBaseline ?? value)
+            let quantized = (distance / 120).rounded() * 120
             if quantized != scrollBox.offset { scrollBox.offset = quantized }
         }
         .environment(\.denseTrackRows, true)

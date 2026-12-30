@@ -337,8 +337,18 @@ final class AggregateHomeModel: ObservableObject {
         }
         guard next.map(\.id) != homes.map(\.id) else { return }
         cachedFeatureSlots = nil
-        cachedAmbientCoverURLs = nil
-        ambientCoverFrozen = false
+        // A frozen cover set is never cleared by a provider/account
+        // sync: clearing it let the wall flash in from cache, vanish
+        // while platforms reloaded, then return. The frozen set
+        // stays until a new real set freezes over it; with no
+        // providers left there is nothing to show it over.
+        if next.isEmpty {
+            cachedAmbientCoverURLs = nil
+            ambientCoverFrozen = false
+            lastAmbientCoverURLs = []
+        } else if !ambientCoverFrozen {
+            cachedAmbientCoverURLs = nil
+        }
         homes = next
         // One merged, globally throttled invalidation for all platforms:
         // per-platform throttles still allowed ~66 page rebuilds a
