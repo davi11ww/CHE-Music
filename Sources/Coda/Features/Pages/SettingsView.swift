@@ -15,6 +15,7 @@ enum SettingsPage: Hashable {
     case storage
     case sync
     case runLog
+    case diag
     case about
     case licenses
 }
@@ -63,9 +64,8 @@ struct SettingsView: View {
                 SyncSettingsLink()
             }
 
-            DiagSettingsSection()
-
             Section {
+                SettingsPageLink(page: .diag, title: "诊断", systemImage: "stethoscope")
                 SettingsPageLink(page: .runLog, title: "运行日志", systemImage: "list.bullet.rectangle")
                 SettingsPageLink(page: .about, title: "关于", systemImage: "info.circle")
             }
@@ -95,6 +95,7 @@ struct SettingsPageView: View {
         case .storage: StorageSettingsPage()
         case .sync: SyncSettingsPage()
         case .runLog: RunLogView()
+        case .diag: DiagSettingsPage()
         case .about: AboutSettingsPage()
         case .licenses: OpenSourceLicensesView()
         }
@@ -323,7 +324,14 @@ private struct AboutSettingsPage: View {
 }
 
 
-/// 二分诊断开关：默认全关新表面，逐个打开、杀后台冷启动定位卡死。
+/// 二分诊断开关（二级页）：默认全开，逐个关闭、杀后台冷启动定位卡死。
+private struct DiagSettingsPage: View {
+    var body: some View {
+        SettingsPageForm { DiagSettingsSection() }
+            .settingsPageTitle("诊断")
+    }
+}
+
 private struct DiagSettingsSection: View {
     @AppStorage("diag.aurora") private var aurora = true
     @AppStorage("diag.coverWall") private var coverWall = true
@@ -347,7 +355,7 @@ private struct DiagSettingsSection: View {
         } header: {
             Text("诊断（二分定位卡死）")
         } footer: {
-            Text("默认全关。逐个打开一个，杀掉后台重新打开 App；哪个打开就卡死，记下它，再到运行日志导出发回。")
+            Text("默认全开。逐个关闭一个，杀掉后台重新打开 App；关掉哪个就不卡，记下它，再到运行日志导出发回。")
         }
         .onChange(of: aurora) { DiagFlags.mark("开关 极光=\($0)") }
         .onChange(of: coverWall) { DiagFlags.mark("开关 封面墙=\($0)") }
