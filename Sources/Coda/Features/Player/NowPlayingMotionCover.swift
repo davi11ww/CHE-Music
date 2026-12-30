@@ -257,7 +257,6 @@ final class LoopingVideoView: UIView {
         player.preventsDisplaySleepDuringVideoPlayback = false
         player.audiovisualBackgroundPlaybackPolicy = .pauses
         player.automaticallyWaitsToMinimizeStalling = true
-        if #available(iOS 18.0, *) { player.allowsConstrainedNetworkAccess = true }
         attach(url: url)
         let layer = layer as! AVPlayerLayer
         layer.videoGravity = .resizeAspectFill

@@ -210,7 +210,7 @@ private struct LoopingFeaturedScroll: View {
         }
         .onDisappear { appeared = false }
         .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { tabVisible = $0 }
-        .task(id: slots.compactMap { $0.feature?.coverURL.absoluteString }.joined(separator: "|")) {
+        .task(id: slots.compactMap { $0.feature?.coverURL?.absoluteString }.joined(separator: "|")) {
             preloadCovers()
         }
     }

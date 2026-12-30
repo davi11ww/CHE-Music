@@ -281,7 +281,7 @@ private final class MVSheetPlayerModel: ObservableObject {
 
     private func installFailureObservers() {
         endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTimeNotification,
+            forName: AVPlayerItem.didPlayToEndTimeNotification,
             object: nil, queue: .main
         ) { [weak self] note in
             Task { @MainActor in
@@ -293,7 +293,7 @@ private final class MVSheetPlayerModel: ObservableObject {
             }
         }
         failureObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemFailedToPlayToEndTimeNotification,
+            forName: AVPlayerItem.failedToPlayToEndTimeNotification,
             object: nil, queue: .main
         ) { [weak self] note in
             Task { @MainActor in

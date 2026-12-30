@@ -166,7 +166,6 @@ struct MelismaLyricsColumn: View {
             // capture-state flip makes `controller.attach(newView)` create a fresh
             // display link configured with the new fpsCap, while controller keeps
             // the current document and playback position. Happens ONLY on flip.
-            .id("melisma-fpscap-\(fpsCapForCurrentMode)")
             .onLineTap { event in
                 // event.seekTime is on the lyric timeline; convert back to
                 // media time before handing it to the player.
@@ -185,6 +184,7 @@ struct MelismaLyricsColumn: View {
                 handleUserScroll(event)
             }
             #endif
+            .id("melisma-fpscap-\(fpsCapForCurrentMode)")
             .frame(width: geometry.size.width + 32)
             .offset(x: -16)
             .accessibilityIdentifier("syncedLyricsScroll")

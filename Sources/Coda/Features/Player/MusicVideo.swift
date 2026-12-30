@@ -176,7 +176,7 @@ final class MusicVideoModel: ObservableObject {
     /// (used by the explicit replay button on preview fallbacks).
     func replayCurrent() {
         guard let url = videoURL else { return }
-        PlayerLayerView.replaySharedPlayer(for: url)
+        SyncedMusicVideoView.PlayerLayerView.replaySharedPlayer(for: url)
     }
 
     private func apply(_ list: [MVStreamCandidate], chosen: MVStreamCandidate?) {
@@ -252,7 +252,7 @@ struct SyncedMusicVideoView: UIViewRepresentable {
         override init(frame: CGRect) {
             super.init(frame: frame)
             backgroundColor = .black
-            layer.videoGravity = .resizeAspectFill
+            playerLayer.videoGravity = .resizeAspectFill
         }
 
         @available(*, unavailable)
@@ -261,7 +261,7 @@ struct SyncedMusicVideoView: UIViewRepresentable {
         deinit { stop() }
 
         private func applyGravity() {
-            layer.videoGravity = aspectFill ? .resizeAspectFill : .resizeAspect
+            playerLayer.videoGravity = aspectFill ? .resizeAspectFill : .resizeAspect
         }
 
         func load(url: URL, headers: [String: String] = [:]) {
@@ -296,7 +296,7 @@ struct SyncedMusicVideoView: UIViewRepresentable {
             // On weak networks, buffer briefly rather than chop frames.
             player.automaticallyWaitsToMinimizeStalling = true
             endObserver = NotificationCenter.default.addObserver(
-                forName: .AVPlayerItemDidPlayToEndTimeNotification,
+                forName: AVPlayerItem.didPlayToEndTimeNotification,
                 object: player.currentItem, queue: .main
             ) { [weak self] _ in
                 guard let self, self.loops else { return }
@@ -444,9 +444,10 @@ final class KTVAmbientFrameSampler {
         let capturedNow = UIScreen.main.isCaptured
         if lastLoggedCapture != capturedNow {
             lastLoggedCapture = capturedNow
-            ScreenCaptureMonitor.shared.noteApplied("MV氛围底采样", capturedNow
+            let detail = capturedNow
                 ? "已降频至约3fps 64px缩略预模糊（共享主MV解码器，0额外AVPlayer）"
-                : "正常8fps 64px缩略预模糊（共享主MV解码器，0额外AVPlayerLayer）")
+                : "正常8fps 64px缩略预模糊（共享主MV解码器，0额外AVPlayerLayer）"
+            Task { @MainActor in ScreenCaptureMonitor.shared.noteApplied("MV氛围底采样", detail) }
         }
         let interval: CFTimeInterval = capturedNow ? 0.35 : (1.0 / 8.0)
         let now = CACurrentMediaTime()
@@ -583,7 +584,7 @@ enum MusicVideoLookup {
         var fullList: [MVStreamCandidate] = []
         var previewList: [MVStreamCandidate] = []
 
-        await withTaskGroup(of: (Bool, [MVStreamCandidate]).self) { group in
+        await withTaskGroup(of: (Bool, [MVStreamCandidate]).self, returning: Void.self) { group in
             group.addTask {
                 let list = await self.withTimeout(seconds: 6.5) {
                     await self.qqCandidates(title: title, artist: artist, duration: duration, track: track, knownVID: knownVID)
@@ -818,7 +819,7 @@ enum MusicVideoLookup {
     // MARK: - Apple official MV previews (clearly labeled preview clips)
 
     static func appleMVPreviews(title: String, artist: String) async -> [MVStreamCandidate] {
-        let asciiRatio = artist.unicodeScalars.filter { $0.isASCII }.count / max(artist.unicodeScalars.count, 1)
+        let asciiRatio = Double(artist.unicodeScalars.filter { $0.isASCII }.count) / Double(max(artist.unicodeScalars.count, 1))
         let storefronts = asciiRatio > 0.9 ? ["us", "cn"] : ["cn", "us"]
         return await withTaskGroup(of: [MVStreamCandidate].self) { group in
             for sf in storefronts {
@@ -899,7 +900,7 @@ enum MusicVideoLookup {
         request.httpMethod = "POST"
         request.httpBody = payload
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(SyncedMusicVideoView.PlayerLayerView.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(AppleCatalogClient.userAgent, forHTTPHeaderField: "User-Agent")
         for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               (response as? HTTPURLResponse).map({ $0.statusCode == 200 }) ?? true,

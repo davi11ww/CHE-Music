@@ -382,6 +382,13 @@ struct MotionCoverFetcher: Sendable {
         return nil
     }
 
+    private struct M8tecResponse: Decodable {
+        let url: String?
+        let url_tall: String?
+        let artist: String?
+        let album: String?
+    }
+
     private func m8tecSearch(artist: String, album: String, track: Track) async throws -> MotionCoverMatcher.Outcome? {
         var address = URLComponents(string: "https://artwork.m8tec.top/api/v1/artwork/search")!
         address.queryItems = [

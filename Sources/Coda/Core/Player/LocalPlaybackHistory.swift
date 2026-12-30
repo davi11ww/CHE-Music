@@ -53,7 +53,7 @@ final class LocalPlaybackHistory: ObservableObject {
                 }
             }
             // Normalize legacy archives too (merge duplicate songs, sort newest first).
-            result = Self.mergeRecords([], into: result, limit: limit)
+            result = Self.mergeRecords([], into: result, limit: Self.limit)
             let changed = !pending.isEmpty
             pending = []
             records = result

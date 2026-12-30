@@ -136,7 +136,7 @@ struct AggregateLibrarySections: View {
     private var inset: CGFloat { insetsHeaders ? Theme.Layout.contentInset : 0 }
 
     var body: some View {
-        if !recentAlbums.isEmpty { recentAlbumsSection }
+        if !recentPlayItems.isEmpty { recentAlbumsSection }
         playlistSection
         if !collections.albums.isEmpty { albumSection }
     }

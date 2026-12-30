@@ -34,7 +34,7 @@ private func wallTileLoadURLs(for poolURL: URL) -> [URL] {
     }
     push(poolURL)
     if isSizeSafeCoverHost(poolURL), let small = poolURL.absoluteString.resizedImageURL(160) {
-        push(URL(string: small))
+        push(small)
     }
     return result
 }
@@ -270,6 +270,8 @@ private struct AuroraPlatformRepresentable: PlatformViewRepresentable {
 }
 
 private final class AuroraBackingView: PlatformView {
+    /// iOS `layer` is non-optional, macOS `layer` is optional; normalize once.
+    private var backingLayer: CALayer? { layer }
     private let blobLayers: [CALayer] = (0..<4).map { _ in CALayer() }
     private var currentDiameter: CGFloat = 0
     private var currentColorKeys = ""
@@ -286,8 +288,8 @@ private final class AuroraBackingView: PlatformView {
         isUserInteractionEnabled = false
         backgroundColor = .clear
         #endif
-        layer?.backgroundColor = nil
-        if let rootLayer = layer {
+        backingLayer?.backgroundColor = nil
+        if let rootLayer = backingLayer {
             rootLayer.masksToBounds = true
             for blob in blobLayers {
                 blob.anchorPoint = CGPoint(x: 0.5, y: 0.5)
@@ -390,7 +392,7 @@ private final class AuroraBackingView: PlatformView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         isHidden = false
-        layer?.isHidden = false
+        backingLayer?.isHidden = false
         if colorKey != currentColorKeys {
             let colorChangedBefore = currentColorKeys.isEmpty
             for (i, blob) in blobLayers.enumerated() {
@@ -475,9 +477,9 @@ private final class AuroraBackingView: PlatformView {
             blob.beginTime = 0
         }
         // Remove CATransition too so hidden->visible never shows a ghost snapshot.
-        layer?.removeAllAnimations()
+        backingLayer?.removeAllAnimations()
         isHidden = true
-        layer?.isHidden = true
+        backingLayer?.isHidden = true
         CATransaction.commit()
         lastActiveState = false
         lastCaptureApplied = nil
