@@ -67,7 +67,7 @@ struct ListeningModeCard: View, Equatable {
                 .resizable()
                 .scaledToFill()
                 .frame(width: side, height: side)
-            ModeCardMotion(mode: mode, side: side)
+            ModeCardMotion(mode: mode, side: side, selected: isCurrent)
             icon
                 .renderingMode(.template)
                 .resizable()
@@ -120,8 +120,18 @@ struct ListeningModeCard: View, Equatable {
 private struct ModeCardMotion: View {
     let mode: String
     let side: CGFloat
+    var selected = false
     @State private var phase = false
+    @State private var visible = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private func restart() {
+        guard !reduceMotion, visible || selected else { return }
+        phase = false
+        withAnimation(.easeInOut(duration: 5.5 + seed * 3.5).repeatForever(autoreverses: true)) {
+            phase = true
+        }
+    }
 
     private var seed: Double {
         Double(mode.utf8.reduce(0) { ($0 &* 31 &+ Int($1)) & 0xFF }) / 255
@@ -151,12 +161,9 @@ private struct ModeCardMotion: View {
         .frame(width: side, height: side)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .onAppear {
-            guard !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 5.5 + seed * 3.5).repeatForever(autoreverses: true)) {
-                phase = true
-            }
-        }
+        .onAppear { visible = true; restart() }
+        .onDisappear { visible = false }
+        .onChange(of: selected) { restart() }
     }
 }
 

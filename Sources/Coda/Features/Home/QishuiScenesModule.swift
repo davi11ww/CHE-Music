@@ -138,7 +138,7 @@ private struct QishuiSceneShelf: View {
         }
         .padding(16)
         .frame(width: 220, height: height, alignment: .topLeading)
-        .background(.ultraThinMaterial,
+        .background(Color.white.opacity(0.08),
                     in: RoundedRectangle(cornerRadius: ListeningModeCard.cornerRadius, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: ListeningModeCard.cornerRadius, style: .continuous)

@@ -20,7 +20,7 @@ struct FeaturedCard: View {
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            FeaturedCoverArtwork(url: coverURL, fallbackColor: provider.palette[2])
+            FeaturedCoverArtwork(url: coverURL, fallbackColor: provider.palette[2], animated: animated)
                 .scaleEffect(animated && flowing ? 1.09 : 1.0)
             if animated { flowShapes }
             labels
@@ -112,11 +112,13 @@ struct FeaturedCard: View {
 private struct FeaturedCoverArtwork: View {
     let url: URL?
     let fallbackColor: Color
+    var animated = false
     @State private var imageState: CachedImageState
 
-    init(url: URL?, fallbackColor: Color) {
+    init(url: URL?, fallbackColor: Color, animated: Bool = false) {
         self.url = url
         self.fallbackColor = fallbackColor
+        self.animated = animated
         let seeded = url.flatMap { ImageCache.shared.cachedImage(for: $0) }
         _imageState = State(initialValue: CachedImageState(url: url, image: seeded))
     }
@@ -127,6 +129,9 @@ private struct FeaturedCoverArtwork: View {
         ZStack(alignment: .top) {
             fallbackColor
             if let image {
+                // Animated cards skip the mirrored blur layer: it
+                // re-blurs under the moving shapes every frame.
+                if !animated {
                 // The mirrored cover continues the artwork's own colors below its edge.
                 Image(platformImage: image)
                     .resizable()
@@ -139,6 +144,7 @@ private struct FeaturedCoverArtwork: View {
                     .frame(width: side, height: side)
                     // Starts under the still opaque part of the cover, so its edge never shows.
                     .offset(y: side * 0.66)
+                }
                 Image(platformImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)

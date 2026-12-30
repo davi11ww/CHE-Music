@@ -72,7 +72,7 @@ struct PlatformPlaylistsView: View {
         let playlists = LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedOrder), to: entries).map(\.playlist)
         ScenePreservingScrollView {
             VStack(spacing: Theme.Spacing.section) {
-                if playlists.isEmpty && mode.loadingProviders.contains(provider) {
+                if playlists.isEmpty && (mode.loadingProviders.contains(provider) || mode.libraries[provider] == nil) {
                     MusicLibraryCardLoadingView()
                 } else if let error = mode.libraries[provider]?.error, playlists.isEmpty {
                     ErrorStateView(message: error) { Task { await mode.refresh(force: true) } }
@@ -309,7 +309,7 @@ struct AggregateLibrarySections: View {
     private func platformGroup(_ provider: MusicProvider, entries: [LibraryPlaylistEntry]) -> some View {
         let collapsed = collapsedProviders.contains(provider.rawValue)
         let error = mode.libraries[provider]?.error
-        let loading = entries.isEmpty && mode.isLoadingLibrary(provider)
+        let loading = entries.isEmpty && (mode.isLoadingLibrary(provider) || mode.libraries[provider] == nil)
         return VStack(alignment: .leading, spacing: 2) {
             Button { toggleCollapsed(provider) } label: {
                 HStack(spacing: Theme.Spacing.small) {
@@ -584,7 +584,7 @@ struct AggregateLibrarySections: View {
     @ViewBuilder
     private var emptyState: some View {
         Group {
-            if !mode.loadingProviders.isEmpty {
+            if !mode.loadingProviders.isEmpty || mode.providers.contains(where: { mode.libraries[$0] == nil }) {
                 ProgressView()
             } else if mode.providers.contains(where: { mode.libraries[$0]?.error != nil }) {
                 EmptyView()

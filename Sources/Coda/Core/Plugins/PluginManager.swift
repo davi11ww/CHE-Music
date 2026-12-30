@@ -205,7 +205,15 @@ final class PluginManager: ObservableObject {
                 RunLog.warning(.plugin, "上次启动插件时应用意外退出，已暂停：\(crashed.sorted().joined(separator: "、"))")
             }
             let starts = plugins.filter { $0.isApproved && !crashed.contains($0.id) && isInUse($0) }.compactMap { start($0.id) }
-            for start in starts { await start.value }
+            // Never hold the first frame hostage to the slowest plugin:
+            // wait at most 1.5 s for activation, the rest finish in the
+            // background and their platforms appear as they land.
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { for start in starts { await start.value } }
+                group.addTask { try? await Task.sleep(for: .seconds(1.5)) }
+                await group.next()
+                group.cancelAll()
+            }
             isBootstrapped = true
         }
         bootstrapTask = task

@@ -101,7 +101,7 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
     /// still arrives later, the card simply appears.
     private func settleWatchdog(_ part: FeaturedPart) {
         Task { [weak self] in
-            try? await Task.sleep(for: .seconds(20))
+            try? await Task.sleep(for: .seconds(9))
             guard let self, !Task.isCancelled else { return }
             settledParts.insert(part)
         }
@@ -317,19 +317,20 @@ final class AggregateHomeModel: ObservableObject {
         cachedFeatureSlots = nil
         cachedAmbientCoverURLs = nil
         homes = next
-        let ids = Set(next.map(\.id))
-        observations = observations.filter { ids.contains($0.key) }
-        for home in next where observations[home.id] == nil {
-            // Several slots finish together; redraw the page once for each burst.
-            observations[home.id] = Publishers.Merge3(home.objectWillChange, home.discovery.objectWillChange,
-                                                      home.suggestions.objectWillChange)
-                .throttle(for: .milliseconds(120), scheduler: DispatchQueue.main, latest: true)
-                .sink { [weak self] _ in
-                    self?.cachedFeatureSlots = nil
-                    self?.cachedAmbientCoverURLs = nil
-                    self?.objectWillChange.send()
-                }
-        }
+        // One merged, globally throttled invalidation for all platforms:
+        // per-platform throttles still allowed ~66 page rebuilds a
+        // second with eight platforms, each clearing the slot/section
+        // caches and recomputing the whole page.
+        observations = [:]
+        let publishers = next.flatMap { [$0.objectWillChange, $0.discovery.objectWillChange,
+                                         $0.suggestions.objectWillChange] }
+        observations["merged"] = Publishers.MergeMany(publishers)
+            .throttle(for: .milliseconds(300), scheduler: DispatchQueue.main, latest: true)
+            .sink { [weak self] _ in
+                self?.cachedFeatureSlots = nil
+                self?.cachedAmbientCoverURLs = nil
+                self?.objectWillChange.send()
+            }
     }
 
     func home(of provider: MusicProvider) -> AggregateProviderHome? { homes.first { $0.provider == provider } }

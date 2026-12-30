@@ -191,6 +191,7 @@ private struct LoopingFeaturedScroll: View {
             scroll.visible = true
             guard !centered else { return }
             centered = true
+            scroll.offset = sequenceWidth
             position.scrollTo(x: sequenceWidth)
             entered = true
         }
@@ -207,6 +208,7 @@ private struct LoopingFeaturedScroll: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(240))
                 guard centered, entered, scroll.visible, scenePhase == .active,
+                      slots.count >= 3, slots.allSatisfy({ $0.feature != nil }),
                       !scroll.touching,
                       Date().timeIntervalSince(scroll.lastTouch) > 3 else { continue }
                 position.scrollTo(x: scroll.offset + 4.08)
@@ -220,7 +222,10 @@ private struct LoopingFeaturedScroll: View {
         } action: { _, newOffset in
             scroll.offset = newOffset
             // Recenter by exactly one sequence: the visible cards are
-            // identical, so the jump is invisible even mid-fling.
+            // identical, so the jump is invisible. Idle only — doing it
+            // inside the geometry callback mid-fling feeds back into
+            // itself, and with too few cards it ping-pongs.
+            guard slots.count >= 3, !scroll.touching else { return }
             if newOffset < sequenceWidth * 0.5 {
                 position.scrollTo(x: newOffset + sequenceWidth)
             } else if newOffset > sequenceWidth * 1.5 {
@@ -234,7 +239,8 @@ private struct LoopingFeaturedScroll: View {
         if let feature = slot.feature {
             AggregateFeatureCard(feature: feature).equatable()
         } else {
-            SkeletonView(cornerRadius: Theme.Radius.cover)
+            RoundedRectangle(cornerRadius: Theme.Radius.cover, style: .continuous)
+                .fill(.quaternary.opacity(0.5))
                 .frame(width: FeaturedCard.width, height: FeaturedCard.height)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("正在加载推荐卡片")

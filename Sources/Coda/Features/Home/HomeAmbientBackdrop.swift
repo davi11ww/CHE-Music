@@ -59,8 +59,11 @@ struct AuroraBackdropView: View {
     var vivid = false
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.tabVisibility) private var tabVisibility
     @State private var colors: [Color] = AuroraBackdropView.fallbackPalette
     @State private var drifting = false
+    @State private var tabVisible = true
 
     private var base: Color { Theme.LikedMusic.background(colorScheme) }
     private var isDark: Bool { colorScheme == .dark }
@@ -107,13 +110,30 @@ struct AuroraBackdropView: View {
                 colors = Self.fallbackPalette
                 withAnimation(.easeInOut(duration: 0.7)) { colors = Self.vividPalette }
             }
-            guard !Platform.isReduceMotionEnabled else { return }
-            withAnimation(.easeInOut(duration: vivid ? 9 : 17).repeatForever(autoreverses: true)) {
-                drifting = true
-            }
+            startDrift()
+        }
+        .onDisappear { drifting = false }
+        .onChange(of: scenePhase) { startDrift() }
+        .onReceive(tabVisibility?.isVisible ?? .init(true)) { visible in
+            tabVisible = visible
+            startDrift()
         }
         .task(id: coverURLs.prefix(12).map(\.absoluteString)) {
             if !vivid { await loadCoverColors() }
+        }
+    }
+
+    /// Four tabs each carry an aurora; only the visible one may drift.
+    /// Sixteen repeat-forever layers compositing off-screen is fill
+    /// rate the visible page pays for.
+    private func startDrift() {
+        guard !Platform.isReduceMotionEnabled, tabVisible, scenePhase == .active else {
+            if !tabVisible || scenePhase != .active { drifting = false }
+            return
+        }
+        guard !drifting else { return }
+        withAnimation(.easeInOut(duration: vivid ? 9 : 17).repeatForever(autoreverses: true)) {
+            drifting = true
         }
     }
 
@@ -228,15 +248,9 @@ struct HomeCoverWall: View {
             }
             .rotationEffect(.degrees(-7))
             .scaleEffect(1.25)
-            .frame(width: width, height: 330, alignment: .center)
-            .frame(width: width, height: 330)
+            .frame(width: width, height: 380, alignment: .center)
+            .frame(width: width, height: 380)
             .clipped()
-            .overlay {
-                // Frosted veil without a live backdrop blur: a translucent
-                // wash plus the dissolve gradient. Static layers composite
-                // for free while the rows move underneath.
-                base.opacity(isDark ? 0.28 : 0.34)
-            }
             .overlay {
                 // The wash itself thins out toward the bottom; it must
                 // never end in solid base colour, or the wall's lower
@@ -244,7 +258,7 @@ struct HomeCoverWall: View {
                 // aurora underneath.
                 LinearGradient(
                     stops: [
-                        .init(color: base.opacity(isDark ? 0.30 : 0.35), location: 0),
+                        .init(color: base.opacity(0.18), location: 0),
                         .init(color: base.opacity(0.02), location: 0.35),
                         .init(color: base.opacity(0.20), location: 0.70),
                         .init(color: base.opacity(0), location: 1),
@@ -260,15 +274,15 @@ struct HomeCoverWall: View {
                 LinearGradient(
                     stops: [
                         .init(color: .black, location: 0),
-                        .init(color: .black, location: 0.48),
-                        .init(color: .black.opacity(0.55), location: 0.74),
-                        .init(color: .clear, location: 1),
+                        .init(color: .black, location: 0.30),
+                        .init(color: .black.opacity(0.55), location: 0.62),
+                        .init(color: .clear, location: 0.92),
                     ],
                     startPoint: .top, endPoint: .bottom
                 )
             }
         }
-        .frame(height: 330)
+        .frame(height: 380)
     }
 
     /// One row's tile sequence: enough tiles to cover the (tilted, scaled)
@@ -276,7 +290,7 @@ struct HomeCoverWall: View {
     /// fills the wall. The sequence is what gets duplicated for the loop.
     private func rowURLs(row: Int, width: CGFloat) -> [URL] {
         let count = Int(width * 1.25 / CoverWallRow.pitch) + 2
-        return (0..<count).map { coverURLs[(row * 5 + $0) % coverURLs.count] }
+        return (0..<count).map { coverURLs[(row * 5 + $0) % coverURLs.count].resizedImageURL(160) ?? coverURLs[(row * 5 + $0) % coverURLs.count] }
     }
 }
 
@@ -287,6 +301,10 @@ private struct CoverWallRow: View {
     let urls: [URL]
     /// Points per second; sign is direction.
     let speed: Double
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.tabVisibility) private var tabVisibility
+    @State private var tabVisible = true
+    @State private var running = false
 
     static let tile: CGFloat = 74
     static let pitch: CGFloat = tile + 10
@@ -302,15 +320,25 @@ private struct CoverWallRow: View {
         }
         .offset(x: shifted ? -sequenceWidth : 0)
         .frame(width: sequenceWidth, alignment: .leading)
-        .onAppear {
-            guard !Platform.isReduceMotionEnabled, speed != 0 else { return }
-            // Negative speed runs the same loop backwards: start one
-            // sequence to the left (identical picture) and slide right.
-            if speed < 0 { shifted = true }
-            withAnimation(.linear(duration: Double(sequenceWidth) / abs(speed))
-                .repeatForever(autoreverses: false)) {
-                shifted.toggle()
-            }
+        .onAppear { startLoop() }
+        .onDisappear { running = false }
+        .onChange(of: scenePhase) { startLoop() }
+        .onReceive(tabVisibility?.isVisible ?? .init(true)) { visible in
+            tabVisible = visible
+            startLoop()
+        }
+    }
+
+    private func startLoop() {
+        guard tabVisible, scenePhase == .active else { running = false; return }
+        guard !running, !Platform.isReduceMotionEnabled, speed != 0 else { return }
+        running = true
+        // Negative speed runs the same loop backwards: start one
+        // sequence to the left (identical picture) and slide right.
+        if speed < 0 { shifted = true }
+        withAnimation(.linear(duration: Double(sequenceWidth) / abs(speed))
+            .repeatForever(autoreverses: false)) {
+            shifted.toggle()
         }
     }
 

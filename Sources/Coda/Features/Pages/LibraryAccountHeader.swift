@@ -6,6 +6,16 @@ struct LibraryAccountEntry: Identifiable, Equatable {
     let nickname: String
     let avatarURL: String?
     var id: MusicProvider { provider }
+
+    init(provider: MusicProvider, nickname: String, avatarURL: String?) {
+        self.provider = provider
+        self.nickname = nickname
+        // Plain-http avatars are blocked by ATS and render as empty
+        // circles; the same hosts serve https.
+        self.avatarURL = avatarURL.map {
+            $0.hasPrefix("http://") ? "https://" + $0.dropFirst(7) : $0
+        }
+    }
 }
 
 extension LibraryAccountEntry {

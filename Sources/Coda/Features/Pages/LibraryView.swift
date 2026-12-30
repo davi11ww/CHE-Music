@@ -108,7 +108,7 @@ struct LibraryView: View {
                 accountHeaderContent(entries: entries)
                 Divider().overlay(.white.opacity(0.14))
                 HStack(spacing: 0) {
-                    profileStat(value: history.records.count, label: "最近播放")
+                    profileStat(value: history.records.count, label: "本地最近")
                     profileStat(value: downloads.downloadedTracks.count, label: "已下载")
                     profileStat(value: entries.count, label: "关联平台")
                 }
