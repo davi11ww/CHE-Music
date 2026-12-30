@@ -12,7 +12,7 @@ enum DiagFlags {
     /// Bump to force every switch back off on upgrade: a user who turned
     /// them all on is frozen out of the app and cannot reach Settings to
     /// undo it, so the reset has to happen before any switch is read.
-    private static let resetVersion = 3
+    private static let resetVersion = 4
     private static var didResetCheck = false
 
     private static func ensureReset() {
@@ -22,6 +22,7 @@ enum DiagFlags {
         guard defaults.integer(forKey: "diag.resetVersion") < resetVersion else { return }
         for key in keys { defaults.set(false, forKey: "diag.\(key)") }
         defaults.set(resetVersion, forKey: "diag.resetVersion")
+        cacheLock.withLock { cache = [:] }
         mark("诊断开关已强制重置 resetVersion=\(resetVersion) 全部关闭")
     }
 

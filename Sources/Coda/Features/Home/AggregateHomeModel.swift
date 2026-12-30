@@ -337,10 +337,13 @@ final class AggregateHomeModel: ObservableObject {
             .removeDuplicates()
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.cachedFeatureSlots = nil
-                self?.sectionRevision &+= 1
-                self?.scheduleAmbientCoverRebuild()
-                self?.objectWillChange.send()
+                guard let self else { return }
+                // 资料库歌单到达只影响专属精选借用封面，不改首页分区列表；
+                // 不再 bump `sectionRevision`（否则每次音乐库发布都会让
+                // `AggregateSection.cachedAll` 缓存失效并在主线程全量重建分区）。
+                self.cachedFeatureSlots = nil
+                self.scheduleAmbientCoverRebuild()
+                self.objectWillChange.send()
             }
     }
 
@@ -366,10 +369,14 @@ final class AggregateHomeModel: ObservableObject {
             lastAmbientCoverURLs = []
             if !ambientCoverSnapshot.isEmpty { ambientCoverSnapshot = [] }
         } else {
-            // 平台/账号集合变了：解冻一次让新集合的真实封面能追加进来；
-            // 快照与 lastAmbientCoverURLs 都不清（只增不撤），墙不闪。
-            ambientCoverFrozen = false
-            ambientCoverRebuilds = 0
+            // 平台错峰激活时 `browsingProviders` 每加一个平台就变一次；
+            // 若在每次集合变化都解冻，冻结形同虚设（真机日志里同一池 36 张
+            // 在 +2s/+12s/+16s/+20s 反复解冻再冻结）。已冻结的非空快照保持
+            // 冻结，只在用户手动刷新（force）时显式解冻一次补新封面。
+            if ambientCoverSnapshot.isEmpty {
+                ambientCoverFrozen = false
+                ambientCoverRebuilds = 0
+            }
         }
         homes = next
         // One merged, globally throttled invalidation for all platforms:
@@ -532,5 +539,15 @@ final class AggregateHomeModel: ObservableObject {
             .filter { !$0.isEmpty && seen.insert($0).inserted }
         guard names.count > limit else { return names.joined(separator: "、") }
         return String(localized: "\(names.prefix(limit).joined(separator: "、"))以及其他")
+    }
+}
+
+extension AggregateHomeModel {
+    /// 仅在用户主动下拉刷新（force）时解冻一次封面池：追加新封面，不清空旧快照。
+    @MainActor
+    func unfreezeAmbientCoversForRefresh() {
+        ambientCoverFrozen = false
+        ambientCoverRebuilds = 0
+        scheduleAmbientCoverRebuild()
     }
 }

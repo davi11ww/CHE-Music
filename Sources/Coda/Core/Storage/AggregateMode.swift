@@ -97,6 +97,41 @@ final class AggregateMode: ObservableObject {
         order.filter { isEnabled($0) && userID(of: $0) != nil }
     }
 
+    /// 资料库首屏分组列表：不等插件错峰激活就先把基准平台与所有已启用、
+    /// 有保存账号的平台摆出来（先摆本地歌单缓存，实时数据到后原地替换）。
+    /// 避免真机进音乐库前 4~20s 只看到部分平台或空列表。
+    var libraryDisplayProviders: [MusicProvider] {
+        var result: [MusicProvider] = []
+        var seen = Set<MusicProvider>()
+        func append(_ provider: MusicProvider) {
+            guard !seen.contains(provider) else { return }
+            seen.insert(provider)
+            result.append(provider)
+        }
+        if account.isLoggedIn { append(account.provider) }
+        for provider in order {
+            if isEnabled(provider),
+               MusicAccountManager.shared.accounts.contains(where: { $0.provider == provider }) {
+                append(provider)
+            }
+        }
+        for provider in providers { append(provider) }
+        return result
+    }
+
+    /// 缓存读取用的账号 ID：插件尚未激活时 `liveUserID` 可能为空，
+    /// 退回该平台的最后保存账号 ID 以便命中本地歌单缓存键。
+    func cacheUserID(of provider: MusicProvider) -> String? {
+        if let live = userID(of: provider), !live.isEmpty { return live }
+        if provider == account.provider { return account.isLoggedIn ? account.displayUserID : nil }
+        return MusicAccountManager.shared.accounts.last(where: { $0.provider == provider })?.userID
+    }
+
+    /// 进音乐库时主动重试一次缓存播种（磁盘缓存晚于首次 seed 完成时立即补齐）。
+    func refreshCachedSeed() {
+        seedCachedLibraries()
+    }
+
     /// Enabled platforms whose recommendations and charts are aggregated:
     /// the signed-in ones plus those switched on as a guest.
     var browsingProviders: [MusicProvider] {
@@ -245,8 +280,8 @@ final class AggregateMode: ObservableObject {
     func seedCachedLibraries() {
         var next = libraries
         var changed = false
-        for provider in providers where provider != account.provider {
-            guard let userID = userID(of: provider) else { continue }
+        for provider in libraryDisplayProviders where provider != account.provider {
+            guard let userID = cacheUserID(of: provider) else { continue }
             guard next[provider]?.userID != userID || next[provider]?.playlists.isEmpty == true else { continue }
             let cached = Array(LibraryPlaylistCache.playlists(provider: provider, userID: userID).prefix(60))
             guard !cached.isEmpty else { continue }
@@ -411,7 +446,13 @@ final class AggregateMode: ObservableObject {
 
     /// A platform's whole library: 「我喜欢」 first, then created, then saved playlists.
     func playlists(of provider: MusicProvider) -> [PlaylistSummary] {
-        let all = provider == account.provider ? account.userPlaylists : libraries[provider]?.playlists ?? []
+        var all = provider == account.provider ? account.userPlaylists : libraries[provider]?.playlists ?? []
+        if all.isEmpty, let uid = cacheUserID(of: provider) {
+            // 首屏缓存兜底（纯内存字典 O(1) 查询，主线程不做磁盘解码）：
+            // 网络资料库尚未返回时先显示上次真实缓存的歌单。
+            let cached = LibraryPlaylistCache.playlists(provider: provider, userID: uid)
+            if !cached.isEmpty { all = cached }
+        }
         let liked = provider == account.provider ? account.likedSongsPlaylist?.id : all.first(where: \.isLikedSongsList)?.id
         // Created IDs once: isCreated per playlist rebuilt the
         // created list and linear-scanned it — O(n²) per body pass.

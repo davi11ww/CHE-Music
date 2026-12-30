@@ -117,6 +117,7 @@ struct AggregateHomeView: View {
         }
         .onChange(of: mode.browsingProviders) { _ in model.sync() }
         .panelRefresh(key: "aggregate-home:\(providerKey)") { force in
+            if force { model.unfreezeAmbientCoversForRefresh() }
             await model.load(force: force)
             if force { await mode.refresh(force: true) }
         }
@@ -439,20 +440,40 @@ private struct AggregateSection: Identifiable, Equatable {
         // 专辑 → 歌曲 → 歌手 → 歌单 → 歌曲 → 专辑 → 歌曲 → 歌单 …
         // 听歌模式整块下移：排在两轮内容之后。加载中其它分区还没到
         // 时它也沉在现有内容末尾，不顶到专属精选正下方。
-        var round = 0
-        var ai = 0, si = 0, pi = 0, ri = 0
-        while ai < albums.count || si < songs.count || pi < playlists.count || ri < artists.count {
+        //
+        // build 215 (`0b97af0`) 把 removeFirst() 换成下标时留下了死循环：
+        // 条件含 `ri < artists.count`，而 `ri` 只在 `round == 0` 自增。
+        // 只要有 2 个及以上平台的推荐歌手上架（artists.count >= 2），
+        // 第一轮后 `ri` 永远停在 1，`while` 在主线程永不退出（不分配内存、
+        // 不返回、不触发 measure 日志），触摸/心跳彻底卡死——真机日志里
+        // 四段 build 218 均在 18~32s 平台陆续上架后死于这里。
+        // 改为上界固定的 for 循环（轮数 <= 专辑/歌曲/歌单最大数量 + 1），
+        // 结构上不可能死循环；首位歌手只放一次，其余歌手从剩余数组接续，
+        // 不再重复输出 `artists[0]` 造成 ForEach 同 id 冲突。
+        let maxRounds = max(albums.count, max(songs.count, playlists.count)) + 1
+        var ai = 0, si = 0, pi = 0
+        var appendedLeadArtist = false
+        for _ in 0..<maxRounds {
+            if ai >= albums.count && si >= songs.count && pi >= playlists.count { break }
             if ai < albums.count { ordered.append(albums[ai]); ai += 1 }
             if si < songs.count { ordered.append(songs[si]); si += 1 }
-            if round == 0, ri < artists.count { ordered.append(artists[ri]); ri += 1 }
+            if !appendedLeadArtist, !artists.isEmpty {
+                ordered.append(artists[0])
+                appendedLeadArtist = true
+            }
             if pi < playlists.count { ordered.append(playlists[pi]); pi += 1 }
             if si < songs.count { ordered.append(songs[si]); si += 1 }
-            round += 1
         }
+        if !appendedLeadArtist, !artists.isEmpty { ordered.append(artists[0]) }
         ordered.insert(contentsOf: scenes, at: min(8, ordered.count))
-        ordered += artists
+        let artistsRemainderStart = appendedLeadArtist && !artists.isEmpty ? 1 : 0
+        if artists.count > artistsRemainderStart {
+            ordered.append(contentsOf: artists[artistsRemainderStart...])
+        }
         ordered += rest.filter { if case .scenes = $0.content { false } else { true } }
-        return ordered
+        // 防御性去重：同 id 的 section 只保留第一次出现的位置，保证 ForEach id 唯一。
+        var seenSectionIDs = Set<String>()
+        return ordered.filter { seenSectionIDs.insert($0.id).inserted }
     }
 
     /// Sections of one kind are equally tall.

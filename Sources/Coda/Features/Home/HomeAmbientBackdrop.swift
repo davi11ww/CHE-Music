@@ -289,50 +289,103 @@ struct AuroraBackdropView: View {
     }
 }
 
-/// 封面墙固定 4×7 槽位 + 自己的解码图仓库。
-///
-/// 硬约束（build 218 起）：
-/// - **占位永不消失**：`slots` 恒为 28 格（`nil` 表示该格暂无候选，只画占位砖）。
-///   候选为空/加载失败/超时/冷却/账号切换都不会清空槽位，整墙也不再因为任何
-///   加载状态条件挂载或淡出。
-/// - **失败只冷却、只单格替换**：失败的 URL 记 45s 冷却后留在原格显示占位；候选池
-///   里还有没在屏上的可用候选时把这一格换成它，否则原地等冷却到点重试。
-/// - **与 ImageCache 完全解耦**：自己的 ephemeral URLSession + ImageIO 缩略图解码
-///   （后台线程，8s 请求超时），不占 ImageCache 的 4 个共享名额，不和音乐库/
-///   首页封面互相拖死。
-/// - **不在首页时停跑**：`setVisible(false)` 后不再发请求、不再发布，停留在
-///   音乐库/其他 tab 时封面墙零主线程工作。
-/// - **发布合并**：0.15s 内的多张解码合并成一次 `images` 发布，避免整墙反复重排。
+/// 封面墙取图与槽位调度：
+/// - 固定 28 格占位槽位永不减少、失败只保留占位不连坐，真实封面到一张盖一张；
+/// - 取图回到真机验证过能出 28 张封面的 `ImageCache` 通道（build 217 日志
+///   多次 `已出图=28`），每张图外加 8s 硬超时竞速（超时即放弃本次并立即释放并发名额）；
+/// - 并发名额账本 `WallPermitLedger` 用锁在后台直接释放，**不依赖 MainActor 回调**
+///   才能腾出并发位——即使主线程短暂繁忙也不会像 build 218 那样 3 个加载挂住
+///   后整墙永久只有占位砖；
+/// - 每 15s 自动巡检补缺，单 URL 指数退避冷却（最长 60s）互不传染；
+/// - 首图成功立即写日志，其余按 3s 节流输出完整计数。
+private nonisolated final class WallPermitLedger: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tickets: [Int: String] = [:]
+    private var nextTicket = 1
+    private let limit: Int
+
+    init(limit: Int) { self.limit = limit }
+
+    func acquire(urlKey: String) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard tickets.count < limit else { return nil }
+        let ticket = nextTicket
+        nextTicket += 1
+        tickets[ticket] = urlKey
+        return ticket
+    }
+
+    func release(ticket: Int) {
+        lock.lock()
+        tickets[ticket] = nil
+        lock.unlock()
+    }
+
+    func activeKeys() -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return Set(tickets.values)
+    }
+
+    var activeCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return tickets.count
+    }
+}
+
+private nonisolated final class WallOnceGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if claimed { return false }
+        claimed = true
+        return true
+    }
+}
+
+private enum CoverWallLoader {
+    static func fetch(_ poolURL: URL) async -> PlatformImage? {
+        // 与 build 217 验证过能出图的通道一致：ImageCache 内部已做并发上限、
+        // 合并同 URL 请求、ImageIO 缩略图解码与磁盘/内存缓存。
+        let targets = wallTileLoadURLs(for: poolURL)
+        for target in targets {
+            if Task.isCancelled { return nil }
+            if let image = await ImageCache.shared.image(for: target) { return image }
+        }
+        return nil
+    }
+}
+
 @MainActor
 private final class CoverWallImageHub: ObservableObject {
     static let shared = CoverWallImageHub()
     static let slotCount = 28
     static let slotsPerRow = 7
     private static let cacheKey = "ambientCoverURLsCache"
-    /// Slot visitation order that spreads early covers evenly across all 4
-    /// rows (col 0 of rows 0..3, then col 1 of rows 0..3, ...).
     static let fillOrder: [Int] = (0..<slotsPerRow).flatMap { col in
         (0..<4).map { row in row * slotsPerRow + col }
     }
-    private static let maxConcurrent = 3
-    private static let failCooldown: TimeInterval = 45
+    private static let maxConcurrent = 4
+    private static let loadTimeout: TimeInterval = 8
 
-    /// 固定 28 格；nil 只代表"这格暂时没有候选 URL"（画占位砖）。一旦有过候选
-    /// 就只增不减。
     @Published private(set) var slots: [URL?] = Array(repeating: nil, count: CoverWallImageHub.slotCount)
-    /// 已解码的封面（160px 缩略图），按 URL 常驻。
     @Published private(set) var images: [String: PlatformImage] = [:]
 
+    private let ledger = WallPermitLedger(limit: CoverWallImageHub.maxConcurrent)
     private var candidates: [URL] = []
+    private var candidateSignature = ""
     private var failedUntil: [String: Date] = [:]
-    private var inflight = Set<String>()
-    private var loading = 0
+    private var failAttempts: [String: Int] = [:]
     private var visible = true
-    private var hasCovers = false
-    private var pendingPublish: [String: PlatformImage] = [:]
-    private var publishTask: Task<Void, Never>?
-    private var retryTask: Task<Void, Never>?
     private var lastLogAt = Date.distantPast
+    private var retryTask: Task<Void, Never>?
+    private var successCount = 0
+    private var failCount = 0
+    private var timeoutCount = 0
 
     var rows: [[URL?]] {
         (0..<4).map { row in
@@ -346,23 +399,39 @@ private final class CoverWallImageHub: ObservableObject {
         return Date() >= until
     }
 
-    /// 首页在台前才跑。不在首页时整个封面墙停跑：不发请求、不发布。
     func setVisible(_ value: Bool) {
-        guard visible != value else { return }
+        let changed = visible != value
         visible = value
-        if value { enqueueMissing() }
+        if value {
+            enqueueMissing()
+            startRetryLoopIfNeeded()
+        } else if changed {
+            retryTask?.cancel()
+            retryTask = nil
+        }
     }
 
     func setCandidates(_ urls: [URL]) {
-        candidates = urls
-        if !urls.isEmpty { hasCovers = true }
+        var seen = Set<String>()
+        let unique = urls.filter { seen.insert($0.absoluteString).inserted }
+        if !unique.isEmpty {
+            // 只增不撤：候选变空时绝不把已有候选或槽位清掉。
+            candidates = unique
+        }
         fillSlots()
         enqueueMissing()
-        logSummary()
+        let signature = candidates.map(\.absoluteString).joined(separator: "|")
+        if signature != candidateSignature {
+            candidateSignature = signature
+            logSummary(force: true)
+        } else {
+            logSummary()
+        }
+        startRetryLoopIfNeeded()
     }
 
-    /// 槽位只补不撤：先把重复占用的格/空格升级为尚未用过的候选，候选不足 28
-    /// 时用候选池循环铺满；候选为空时原样保留（占位仍在）。
+    /// 槽位只补不撤：保留每格已有 URL；重复占位的格只换成还没上墙的候选；
+    /// 候选不足 28 个时才循环候选补满，候选为空时一格都不动。
     private func fillSlots() {
         guard !candidates.isEmpty else { return }
         var next = slots
@@ -394,55 +463,16 @@ private final class CoverWallImageHub: ObservableObject {
         for index in duplicateSlots {
             if let url = takeFresh() { next[index] = url }
         }
-        var cycle = 0
-        for index in Self.fillOrder where next[index] == nil {
-            next[index] = candidates[cycle % candidates.count]
-            cycle += 1
+        if !candidates.isEmpty {
+            var cycle = 0
+            for index in Self.fillOrder where next[index] == nil {
+                next[index] = candidates[cycle % candidates.count]
+                cycle += 1
+            }
         }
         if next != slots { slots = next }
     }
 
-    private func enqueueMissing() {
-        guard visible, hasCovers else { return }
-        var seen = Set<String>()
-        for index in Self.fillOrder {
-            guard loading < Self.maxConcurrent else { break }
-            guard let url = slots[index] else { continue }
-            let key = url.absoluteString
-            guard seen.insert(key).inserted else { continue }
-            guard images[key] == nil, !inflight.contains(key), allows(url) else { continue }
-            inflight.insert(key)
-            loading += 1
-            startLoad(url)
-        }
-    }
-
-    private func startLoad(_ url: URL) {
-        let key = url.absoluteString
-        let targets = wallTileLoadURLs(for: url)
-        Task.detached(priority: .utility) { [weak self] in
-            let image = await CoverWallLoader.fetch(targets)
-            await MainActor.run { self?.complete(key: key, image: image) }
-        }
-    }
-
-    private func complete(key: String, image: PlatformImage?) {
-        inflight.remove(key)
-        loading = max(0, loading - 1)
-        if let image {
-            pendingPublish[key] = image
-            schedulePublish()
-        } else {
-            failedUntil[key] = Date().addingTimeInterval(Self.failCooldown)
-            swapFailedSlots(key)
-            scheduleRetry()
-        }
-        enqueueMissing()
-        logSummary()
-    }
-
-    /// 失败的 URL 留在格上（占位）；只有候选中还有没在屏上的可用项时才把
-    /// 这一格的 URL 换成它。任何情况下都不会把格子清空。
     private func swapFailedSlots(_ key: String) {
         let onScreen = Set(slots.compactMap { $0?.absoluteString })
         guard let replacement = candidates.first(where: { candidate in
@@ -458,39 +488,78 @@ private final class CoverWallImageHub: ObservableObject {
         if changed { slots = next }
     }
 
-    private func schedulePublish() {
-        guard publishTask == nil else { return }
-        publishTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(150))
-            guard let self else { return }
-            self.publishTask = nil
-            self.flushPublish()
+    private func enqueueMissing() {
+        guard visible else { return }
+        let inFlight = ledger.activeKeys()
+        var seen = Set<String>()
+        for index in Self.fillOrder {
+            guard ledger.activeCount < Self.maxConcurrent else { break }
+            guard let url = slots[index] else { continue }
+            let key = url.absoluteString
+            guard images[key] == nil else { continue }
+            guard !inFlight.contains(key), seen.insert(key).inserted else { continue }
+            guard allows(url) else { continue }
+            guard let ticket = ledger.acquire(urlKey: key) else { continue }
+            startLoad(url, ticket: ticket, key: key)
         }
     }
 
-    private func flushPublish() {
-        guard !pendingPublish.isEmpty else { return }
-        var next = images
-        for (key, image) in pendingPublish { next[key] = image }
-        pendingPublish.removeAll()
-        if next.count > 96 {
-            let onScreen = Set(slots.compactMap { $0?.absoluteString })
-            for old in Array(next.keys) where !onScreen.contains(old) {
-                next.removeValue(forKey: old)
-                if next.count <= 96 { break }
+    private func startLoad(_ url: URL, ticket: Int, key: String) {
+        let ledger = self.ledger
+        let gate = WallOnceGate()
+        // 真正的下载任务：完成后若竞速获胜则释放名额并通知主线程记图。
+        let fetchTask = Task.detached(priority: .utility) { [weak self] in
+            let image = await CoverWallLoader.fetch(url)
+            guard gate.claim() else { return }
+            ledger.release(ticket: ticket)
+            Task { @MainActor [weak self] in
+                self?.complete(key: key, image: image, timedOut: false)
             }
         }
-        images = next
-        persistVerified()
+        // 硬超时兜底：8 秒未回（不论 ImageCache 内部卡在排队、磁盘还是网络），
+        // 立刻在后台释放并发名额，绝不让一格把整墙并发位永久吃光。
+        Task.detached(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: .seconds(CoverWallImageHub.loadTimeout))
+            if Task.isCancelled { return }
+            guard gate.claim() else { return }
+            fetchTask.cancel()
+            ledger.release(ticket: ticket)
+            Task { @MainActor [weak self] in
+                self?.complete(key: key, image: nil, timedOut: true)
+            }
+        }
     }
 
-    private func scheduleRetry() {
-        guard retryTask == nil else { return }
+    private func complete(key: String, image: PlatformImage?, timedOut: Bool) {
+        if let image {
+            images[key] = image
+            failedUntil[key] = nil
+            failAttempts[key] = nil
+            successCount += 1
+        } else {
+            if timedOut { timeoutCount += 1 } else { failCount += 1 }
+            let attempt = min(4, (failAttempts[key] ?? 0) + 1)
+            failAttempts[key] = attempt
+            let delay = min(60, 8.0 * pow(2.0, Double(attempt - 1)))
+            failedUntil[key] = Date().addingTimeInterval(delay)
+            swapFailedSlots(key)
+        }
+        persistVerified()
+        logSummary(force: image != nil && images.count <= 2)
+        enqueueMissing()
+    }
+
+    private func startRetryLoopIfNeeded() {
+        guard visible, retryTask == nil else { return }
         retryTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(30))
-            guard let self else { return }
-            self.retryTask = nil
-            self.enqueueMissing()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                guard let self, !Task.isCancelled else { return }
+                guard self.visible else { return }
+                self.fillSlots()
+                self.enqueueMissing()
+                self.logSummary()
+            }
         }
     }
 
@@ -510,40 +579,13 @@ private final class CoverWallImageHub: ObservableObject {
         }
     }
 
-    private func logSummary() {
+    private func logSummary(force: Bool = false) {
         let now = Date()
-        guard now.timeIntervalSince(lastLogAt) >= 4 else { return }
+        guard force || now.timeIntervalSince(lastLogAt) >= 3 else { return }
         lastLogAt = now
         let distinct = Set(slots.compactMap { $0?.absoluteString }).count
-        DiagFlags.mark("封面墙 槽位=\(slots.count) 去重=\(distinct) 已出图=\(images.count) 冷却中=\(failedUntil.count) 并发=\(loading)")
-    }
-}
-
-/// 封面墙自己的取图：独立 ephemeral 会话（8s 请求 / 10s 资源超时）+ ImageIO
-/// 160px 缩略图解码，全程后台线程；不经过 ImageCache、不占它的 4 个网络名额。
-private enum CoverWallLoader {
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.urlCache = URLCache(memoryCapacity: 8 * 1024 * 1024, diskCapacity: 0, directory: nil)
-        config.requestCachePolicy = .returnCacheDataElseLoad
-        config.timeoutIntervalForRequest = 8
-        config.timeoutIntervalForResource = 10
-        config.httpMaximumConnectionsPerHost = 3
-        config.waitsForConnectivity = false
-        return URLSession(configuration: config)
-    }()
-
-    static func fetch(_ targets: [URL]) async -> PlatformImage? {
-        for target in targets {
-            if Task.isCancelled { return nil }
-            var request = URLRequest(url: target, timeoutInterval: 8)
-            request.cachePolicy = .returnCacheDataElseLoad
-            guard let (data, response) = try? await session.data(for: request),
-                  (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
-                  let image = ImageCache.wallThumbnail(from: data, url: target) else { continue }
-            return image
-        }
-        return nil
+        let cooling = failedUntil.values.filter { Date() < $0 }.count
+        DiagFlags.mark("封面墙 槽位=\(slots.count) 候选=\(candidates.count) 去重=\(distinct) 已出图=\(images.count) 在途=\(ledger.activeCount) 成功=\(successCount) 失败=\(failCount) 超时=\(timeoutCount) 冷却中=\(cooling)")
     }
 }
 
@@ -580,6 +622,10 @@ struct HomeCoverWall: View {
         .onAppear {
             hub.setCandidates(coverURLs)
             hub.setVisible(tabVisibility?.isVisible.value ?? TabVisibility.alwaysVisible.isVisible.value)
+        }
+        .task(id: coverURLs) {
+            // 候选快照非空变化时显式同步；即使背景层视图身份未重建也能拉到新池。
+            hub.setCandidates(coverURLs)
         }
         .onChange(of: coverURLs) { _, new in hub.setCandidates(new) }
         .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { visible in

@@ -72,7 +72,7 @@ struct PlatformPlaylistsView: View {
         let playlists = LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedOrder), to: entries).map(\.playlist)
         ScenePreservingScrollView {
             VStack(spacing: Theme.Spacing.section) {
-                if playlists.isEmpty && (mode.loadingProviders.contains(provider) || mode.libraries[provider] == nil) {
+                if playlists.isEmpty && (!mode.providers.contains(provider) || mode.loadingProviders.contains(provider) || mode.libraries[provider] == nil) {
                     MusicLibraryCardLoadingView()
                 } else if let error = mode.libraries[provider]?.error, playlists.isEmpty {
                     ErrorStateView(message: error) { Task { await mode.refresh(force: true) } }
@@ -278,7 +278,9 @@ struct AggregateLibrarySections: View {
 
     private var collapsedProviders: Set<String> {
         if storedCollapsed == "\u{1}unset" {
-            return Set(mode.providers.dropFirst().map(\.rawValue))
+            // 默认全部展开：用户进音乐库第一屏就能直接看到真实歌单，
+            // 不再只看到一排折叠分组头（点开后才出歌单）。
+            return Set<String>()
         }
         return Set(storedCollapsed.split(separator: ",").map(String.init))
     }
@@ -299,17 +301,23 @@ struct AggregateLibrarySections: View {
     /// platforms signed in the merged list reads as clutter.
     private func platformShelves(_ entries: [LibraryPlaylistEntry]) -> some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-            ForEach(mode.providers) { provider in
+            ForEach(mode.libraryDisplayProviders) { provider in
                 platformGroup(provider, entries: entries.filter { $0.provider == provider })
             }
         }
         .padding(.horizontal, inset)
+        .task {
+            mode.refreshCachedSeed()
+        }
     }
 
     private func platformGroup(_ provider: MusicProvider, entries: [LibraryPlaylistEntry]) -> some View {
         let collapsed = collapsedProviders.contains(provider.rawValue)
         let error = mode.libraries[provider]?.error
-        let loading = entries.isEmpty && (mode.isLoadingLibrary(provider) || mode.libraries[provider] == nil)
+        // 尚未轮到错峰激活的平台也算加载中：展示明确「平台接入中 / 正在加载」态，
+        // 不闪一下「暂无歌单」空白再突然冒出歌单。
+        let activating = !mode.providers.contains(provider)
+        let loading = entries.isEmpty && (activating || mode.isLoadingLibrary(provider) || mode.libraries[provider] == nil)
         return VStack(alignment: .leading, spacing: 2) {
             Button { toggleCollapsed(provider) } label: {
                 HStack(spacing: Theme.Spacing.small) {
@@ -356,7 +364,7 @@ struct AggregateLibrarySections: View {
                                     Button("重试") { Task { await mode.refresh(force: true) } }
                                 }
                             } else {
-                                Text("暂无歌单")
+                                Text(activating ? "平台接入中…" : "暂无歌单")
                             }
                         }
                         .font(Theme.Typography.secondary)
@@ -364,7 +372,10 @@ struct AggregateLibrarySections: View {
                         .frame(maxWidth: .infinity, minHeight: 72)
                     } else {
                         PlatformGroupPlaylists(entries: entries,
-                                               open: { openDestination(.playlist($0.playlist.id)) },
+                                               open: { entry in
+                                                   DiagFlags.note("ui:open-playlist:\(entry.provider.rawValue)", trail: true)
+                                                   openDestination(.playlist(entry.playlist.id))
+                                               },
                                                menu: { playlistMenu($0) })
                         if let error {
                             HStack(spacing: Theme.Spacing.small) {
@@ -384,11 +395,11 @@ struct AggregateLibrarySections: View {
     }
 
     /// Marks tell the platforms apart only once there is more than one.
-    private var showsPlatformBadges: Bool { mode.providers.count > 1 }
+    private var showsPlatformBadges: Bool { mode.libraryDisplayProviders.count > 1 }
 
     /// Every platform's 「我喜欢」, then the lists the user made, then the saved ones.
     private var defaultEntries: [LibraryPlaylistEntry] {
-        let all = mode.providers.flatMap { provider in
+        let all = mode.libraryDisplayProviders.flatMap { provider in
             mode.orderedPlaylists(of: provider, likedID: likedID(of: provider))
                 .map { LibraryPlaylistEntry(playlist: $0, provider: provider) }
         }
@@ -792,7 +803,6 @@ private struct PlatformGroupPlaylists<Menu: View>: View {
     let entries: [LibraryPlaylistEntry]
     let open: (LibraryPlaylistEntry) -> Void
     @ViewBuilder let menu: (LibraryPlaylistEntry) -> Menu
-    @State private var singleTracks: [Track] = []
 
     var body: some View {
         if let main = entries.first {
@@ -811,7 +821,7 @@ private struct PlatformGroupPlaylists<Menu: View>: View {
                     }
                     .frame(height: 146)
                 } else {
-                    singlePlaylistTracks(main)
+                    singleInfoCard(main)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -869,49 +879,41 @@ private struct PlatformGroupPlaylists<Menu: View>: View {
         .contextMenu { menu(entry) }
     }
 
-    @ViewBuilder
-    private func singlePlaylistTracks(_ entry: LibraryPlaylistEntry) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            LazyHGrid(rows: [GridItem(.fixed(68), spacing: 10),
-                             GridItem(.fixed(68), spacing: 10)],
-                      spacing: 10) {
-                ForEach(singleTracks.prefix(40)) { track in
-                    Button { open(entry) } label: {
-                        HStack(spacing: 10) {
-                            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(192))
-                                .frame(width: 52, height: 52)
-                                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(track.name)
-                                    .font(.system(size: 15, weight: .medium))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Text(track.artistNames)
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(8)
-                        .frame(width: 216, height: 68, alignment: .leading)
-                        .background(.primary.opacity(0.05),
-                                    in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.pressable)
+    /// 只有一个歌单的平台（如 AM 当前只返回 1 个歌单）右侧不再在视图
+    /// 出现时私自发一条不受平台闸门约束的 `playlistDetail` 网络请求（旧版
+    /// `.task` 会随分组出现/重建反复拉详情并回写 @State 触发重排，点分组
+    /// 时叠加在主线程上放大卡顿）。改为纯静态信息卡，点击走同一个 `open`
+    /// 进入歌单详情页按需加载。
+    private func singleInfoCard(_ entry: LibraryPlaylistEntry) -> some View {
+        Button { open(entry) } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                Image(systemName: "music.note.list")
+                    .font(.system(size: 22, weight: .regular))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 36, height: 36)
+                Text(entry.playlist.name)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                HStack(spacing: 4) {
+                    Text("\(entry.playlist.trackCount) 首")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
                 }
             }
-            .padding(.trailing, 2)
+            .padding(10)
+            .frame(width: 180, height: 146, alignment: .leading)
+            .background(.primary.opacity(0.05),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(Rectangle())
         }
-        .frame(height: 146)
-        .task(id: entry.id) {
-            guard singleTracks.isEmpty else { return }
-            if let page = try? await MusicProviderContext.scope(entry.provider, {
-                try await MusicLibrary.playlistDetail(id: entry.playlist.id)
-            }) {
-                singleTracks = page.playlist.tracks
-            }
-        }
+        .buttonStyle(.pressable)
+        .contextMenu { menu(entry) }
     }
 }
