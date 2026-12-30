@@ -148,7 +148,7 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         // A failed half keeps its previous content and is asked again next time.
         if let freshAlbums { albums = freshAlbums }
         if let freshArtists { artists = freshArtists }
-        success = freshAlbums != nil && freshArtists != nil
+        success = freshAlbums != nil || freshArtists != nil
     }
 
     private func loadScenes(force: Bool) async {
@@ -330,7 +330,7 @@ final class AggregateHomeModel: ObservableObject {
         let publishers = next.flatMap { [$0.objectWillChange, $0.discovery.objectWillChange,
                                          $0.suggestions.objectWillChange] }
         observations["merged"] = Publishers.MergeMany(publishers)
-            .throttle(for: .milliseconds(300), scheduler: DispatchQueue.main, latest: true)
+            .throttle(for: .milliseconds(600), scheduler: DispatchQueue.main, latest: true)
             .sink { [weak self] _ in
                 self?.cachedFeatureSlots = nil
                 self?.objectWillChange.send()

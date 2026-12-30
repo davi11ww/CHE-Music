@@ -9,11 +9,16 @@ final class PanelRefreshGate {
     private var current: Ticket?
     private var successfulKey: String?
     private var fetchedAt: Date?
+    private var failedKey: String?
+    private var failedAt: Date?
 
     func begin(key: String, lifetime: TimeInterval, force: Bool = false, now: Date = Date()) -> Ticket? {
         if !force {
             if current?.key == key { return nil }
             if successfulKey == key, let fetchedAt, now.timeIntervalSince(fetchedAt) < lifetime { return nil }
+            // A failing module must not re-run the whole wave every
+            // panel-refresh tick: short failure TTL.
+            if failedKey == key, let failedAt, now.timeIntervalSince(failedAt) < min(lifetime, 120) { return nil }
         }
         let ticket = Ticket(key: key)
         current = ticket
@@ -25,10 +30,11 @@ final class PanelRefreshGate {
     func accepts(_ ticket: Ticket) -> Bool { isCurrent(ticket) && !Task.isCancelled }
     func finish(_ ticket: Ticket, success: Bool) {
         guard current == ticket else { return }
-        if success && !Task.isCancelled { successfulKey = ticket.key; fetchedAt = Date() }
+        if success && !Task.isCancelled { successfulKey = ticket.key; fetchedAt = Date(); failedKey = nil }
+        else if !Task.isCancelled { failedKey = ticket.key; failedAt = Date() }
         current = nil
     }
-    func invalidate() { successfulKey = nil; fetchedAt = nil; current = nil }
+    func invalidate() { successfulKey = nil; fetchedAt = nil; failedKey = nil; failedAt = nil; current = nil }
 }
 
 extension Notification.Name {

@@ -346,6 +346,26 @@ private struct AggregateFeatureCard: View, Equatable {
 /// One section of one platform, as data.
 private struct AggregateSection: Identifiable, Equatable {
     enum Content: Equatable {
+        // Shallow: deep [Track] comparison (pluginData dictionaries)
+        // on every publish was part of the arrival-wave freeze.
+        static func == (lhs: Content, rhs: Content) -> Bool {
+            switch (lhs, rhs) {
+            case (.failure(let a, let b), .failure(let c, let d)): return a == c && b == d
+            case (.loading(let a), .loading(let b)): return a == b
+            case (.songs(let a, let t, _), .songs(let b, let u, _)):
+                return t == u && a.count == b.count && a.first?.id == b.first?.id && a.last?.id == b.last?.id
+            case (.scenes(let a, let x), .scenes(let b, let y)):
+                return x == y && a.count == b.count && a.first?.id == b.first?.id
+            case (.playlists(let a, let s, let x), .playlists(let b, let t, let y)):
+                return s == t && x == y && a.count == b.count && a.first?.id == b.first?.id && a.last?.id == b.last?.id
+            case (.albums(let a, let x), .albums(let b, let y)):
+                return x == y && a.count == b.count && a.first?.id == b.first?.id && a.last?.id == b.last?.id
+            case (.artists(let a), .artists(let b)):
+                return a.count == b.count && a.first?.id == b.first?.id && a.last?.id == b.last?.id
+            default: return false
+            }
+        }
+
         case failure(title: String, message: String)
         case loading(title: String)
         case songs([Track], title: String, page: AggregatePage)

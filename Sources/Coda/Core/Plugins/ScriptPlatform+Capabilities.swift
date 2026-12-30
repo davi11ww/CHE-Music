@@ -55,6 +55,19 @@ extension ScriptPlatform: PlatformSongCatalog {
         }
     }
 
+    /// Batched twin: a home-feed block can hold hundreds of playlists,
+    /// and registering them in one main-actor block froze touch.
+    func summariesAsync(_ value: JSONValue?) async throws -> [PlaylistSummary] {
+        let items = await PluginModels.playlistsAsync(value, provider: provider)
+        var result: [PlaylistSummary] = []
+        result.reserveCapacity(items.count)
+        for (index, item) in items.enumerated() {
+            result.append(try store.playlist(item, owned: item.isOwned ?? false, liked: store.isFavoritesPlaylist(item)))
+            if index % 25 == 24 { try? await Task.sleep(for: .milliseconds(2)) }
+        }
+        return result
+    }
+
     func catalogPlaylist(_ id: Int) throws -> ProviderPlaylist {
         try store.catalogPlaylist(id)
     }
@@ -110,7 +123,7 @@ extension ScriptPlatform: PlatformSearching, PlatformLikedSongs, PlatformRecentP
                          playlists: nil, songCount: nil, albumCount: nil, artistCount: total, playlistCount: nil)
         case .playlists:
             let (value, total) = try await page("searchPlaylists")
-            return .init(songs: nil, albums: nil, artists: nil, playlists: try summaries(value),
+            return .init(songs: nil, albums: nil, artists: nil, playlists: try await summariesAsync(value),
                          songCount: nil, albumCount: nil, artistCount: nil, playlistCount: total)
         }
     }
@@ -580,7 +593,8 @@ extension ScriptPlatform: PlatformHomeFeed, PlatformExplore, PlatformQishuiFeed 
             case .songs: content[block.slot] = .songs(try await tracksAsync(entry))
             case .playlists:
                 var seen = Set<Int>()
-                content[block.slot] = .playlists(try summaries(entry).filter { seen.insert($0.id).inserted })
+                content[block.slot] = .playlists(Array(try await summariesAsync(entry)
+                    .filter { seen.insert($0.id).inserted }.prefix(60)))
             }
         }
         return content
@@ -682,7 +696,7 @@ extension ScriptPlatform: PlatformHomeFeed, PlatformExplore, PlatformQishuiFeed 
         let value = try await checked("explore@1", "getSectionItems", .string(feed.id), .number(Double(cursor.offset)), .number(Double(size)))
         var next = cursor
         next.offset += size
-        let playlists = try summaries(value)
+        let playlists = try await summariesAsync(value)
         return .init(playlists: playlists, next: (value["hasMore"]?.bool ?? (playlists.count >= size)) ? next : nil)
     }
 }
@@ -715,26 +729,26 @@ extension ScriptPlatform: PlatformNewAlbums, PlatformTopArtists, PlatformCategor
         }
         let value = try await checked("coda.browse@1", "getCategoryPlaylists", .string(category), .string(order),
                                       .number(Double(limit)), .number(Double(offset)))
-        return .init(playlists: try summaries(value), total: value["total"]?.int, more: value["hasMore"]?.bool)
+        return .init(playlists: try await summariesAsync(value), total: value["total"]?.int, more: value["hasMore"]?.bool)
     }
 
     /// `before` is the plugin's own cursor, passed back as it gave it.
     func highQualityPlaylists(category: String, limit: Int, before: Int) async throws -> HighQualityPlaylistsPage {
         let value = try await checked("coda.browse@1", "getHighQualityPlaylists", .string(category),
                                       .number(Double(limit)), .number(Double(before)))
-        return .init(playlists: try summaries(value), lasttime: value["before"]?.int, more: value["hasMore"]?.bool)
+        return .init(playlists: try await summariesAsync(value), lasttime: value["before"]?.int, more: value["hasMore"]?.bool)
     }
 
     /// Without daily playlists, recommendations stand in.
     func dailyPlaylists() async throws -> [PlaylistSummary] {
         guard has("coda.browse@1", "getDailyCollections") else { return try await playlistRecommendations(limit: 30) }
-        return try summaries(try await checked("coda.browse@1", "getDailyCollections"))
+        return try await summariesAsync(try await checked("coda.browse@1", "getDailyCollections"))
     }
 
     func radarPlaylists() async throws -> [RadarPlaylist] {
         let value = try await checked("coda.browse@1", "getRadarPlaylists")
         let items = PluginModels.items(value)
-        return try zip(items, summaries(.array(items))).map { item, summary in
+        return try await zip(items, summariesAsync(.array(items))).map { item, summary in
             RadarPlaylist(id: summary.id, title: summary.name, subtitle: item["subtitle"]?.string, coverURL: summary.coverURL)
         }
     }
