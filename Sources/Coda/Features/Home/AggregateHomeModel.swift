@@ -387,7 +387,7 @@ final class AggregateHomeModel: ObservableObject {
         }
         // One platform at a time (global budget in PlatformLoadGate
         // enforces it across paths too); arrivals never stack.
-        let homes = platformLimit.map { Array(homes.prefix($0)) } ?? homes
+        let homes = platformLimit.map { Array(self.homes.prefix($0)) } ?? self.homes
         DiagFlags.mark("首页聚合加载 平台=\(homes.map(\.provider.rawValue)) force=\(force) 开关=\(DiagFlags.homeLoad)")
         await withTaskGroup(of: Void.self) { group in
             var index = 0
