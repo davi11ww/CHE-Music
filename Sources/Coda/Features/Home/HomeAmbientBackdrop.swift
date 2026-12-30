@@ -290,7 +290,10 @@ struct HomeCoverWall: View {
     /// fills the wall. The sequence is what gets duplicated for the loop.
     private func rowURLs(row: Int, width: CGFloat) -> [URL] {
         let count = Int(width * 1.25 / CoverWallRow.pitch) + 2
-        return (0..<count).map { coverURLs[(row * 5 + $0) % coverURLs.count].resizedImageURL(160) ?? coverURLs[(row * 5 + $0) % coverURLs.count] }
+        return (0..<count).map { index in
+            let url = coverURLs[(row * 5 + index) % coverURLs.count]
+            return url.resizedImageURL(160) ?? url
+        }
     }
 }
 
