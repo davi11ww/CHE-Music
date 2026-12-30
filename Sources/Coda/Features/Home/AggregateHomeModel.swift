@@ -189,7 +189,7 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
 
     nonisolated private static func milliseconds(since began: ContinuousClock.Instant) -> Int {
         let elapsed = began.duration(to: .now)
-        return elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000
+        return Int(elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000)
     }
 
     var awaitsDaily: Bool {

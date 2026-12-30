@@ -73,7 +73,7 @@ enum HomeFeatureCache {
 
     /// 内存中已有快照的账号键（用于在实时账号/插件就绪前先把缓存卡片摆出来）。
     static func cachedAccounts() -> [(provider: MusicProvider, userID: String)] {
-        let keys = lock.withLock { Array(memory?.keys ?? []) }
+        let keys: [String] = lock.withLock { memory.map { Array($0.keys) } ?? [] }
         return keys.compactMap { raw in
             guard let separator = raw.firstIndex(of: ":") else { return nil }
             let providerRaw = String(raw[..<separator])
