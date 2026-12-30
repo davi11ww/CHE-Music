@@ -165,7 +165,7 @@ final class ExploreCategoryModel: ObservableObject {
             // the same main-actor burst as the home freeze.
             await withTaskGroup(of: (Key, Result<ExplorePage, Error>).self) { group in
                 var index = 0
-                func addNext() {
+                @MainActor func addNext() {
                     guard index < targets.count else { return }
                     let key = targets[index]; index += 1
                     let cursor = states[key]?.next ?? .init()
