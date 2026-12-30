@@ -652,8 +652,8 @@ struct HomeCoverWall: View {
                         urls: row < rows.count ? rows[row] : [],
                         images: images,
                         speed: row.isMultiple(of: 2) ? 7 : -5.5,
-                        active: wallOpacity > 0.02,
-                        entranceDelay: Double(row) * 0.12
+                        entranceDelay: Double(row) * 0.12,
+                        active: wallOpacity > 0.02
                     )
                 }
             }
