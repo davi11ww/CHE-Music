@@ -74,8 +74,8 @@ struct MainWindow: View {
 #endif
     @State private var destinationRouter = DestinationRouter()
     @State private var loginRouter = ActionRouter()
-    @State private var popRouters: [IOSTab: ActionRouter] = [.home: ActionRouter(), .search: ActionRouter(), .library: ActionRouter()]
-    @State private var tabVisibility: [IOSTab: TabVisibility] = [.home: TabVisibility(), .search: TabVisibility(), .library: TabVisibility()]
+    @State private var popRouters: [IOSTab: ActionRouter] = [.home: ActionRouter(), .picks: ActionRouter(), .search: ActionRouter(), .library: ActionRouter()]
+    @State private var tabVisibility: [IOSTab: TabVisibility] = [.home: TabVisibility(), .picks: TabVisibility(visible: false), .search: TabVisibility(visible: false), .library: TabVisibility(visible: false)]
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(iOS)

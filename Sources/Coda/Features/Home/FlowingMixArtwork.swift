@@ -7,7 +7,18 @@ import SwiftUI
 /// changed the environment of two whole tabs and re-checked all their nodes.
 @MainActor
 final class TabVisibility {
-    let isVisible = CurrentValueSubject<Bool, Never>(true)
+    /// Stable fallback for content outside the tab pages. Never write
+    /// `tabVisibility?.isVisible ?? .init(true)` in a view body: that
+    /// mints a fresh subject on every pass, `onReceive` resubscribes
+    /// and immediately replays `true`, the handler writes @State, the
+    /// body rebuilds and mints another subject — an unbounded rebuild
+    /// loop that froze the app on launch (build 187).
+    static let alwaysVisible = TabVisibility()
+    let isVisible: CurrentValueSubject<Bool, Never>
+
+    init(visible: Bool = true) {
+        isVisible = CurrentValueSubject<Bool, Never>(visible)
+    }
 
     func set(_ visible: Bool) {
         if isVisible.value != visible { isVisible.send(visible) }

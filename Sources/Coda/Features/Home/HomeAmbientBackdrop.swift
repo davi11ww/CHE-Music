@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 extension AggregateHomeModel {
@@ -114,7 +115,8 @@ struct AuroraBackdropView: View {
         }
         .onDisappear { drifting = false }
         .onChange(of: scenePhase) { startDrift() }
-        .onReceive(tabVisibility?.isVisible ?? .init(true)) { visible in
+        .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { visible in
+            guard tabVisible != visible else { startDrift(); return }
             tabVisible = visible
             startDrift()
         }
@@ -326,7 +328,8 @@ private struct CoverWallRow: View {
         .onAppear { startLoop() }
         .onDisappear { running = false }
         .onChange(of: scenePhase) { startLoop() }
-        .onReceive(tabVisibility?.isVisible ?? .init(true)) { visible in
+        .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { visible in
+            guard tabVisible != visible else { startLoop(); return }
             tabVisible = visible
             startLoop()
         }

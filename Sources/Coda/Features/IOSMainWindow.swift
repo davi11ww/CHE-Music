@@ -840,6 +840,13 @@ public struct IOSMainWindow: View {
     @State private var nativeTab: IOSTab = .home
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// One stable visibility signal per tab, injected into each tab
+    /// stack. Without it the ambient backdrop fell back to a subject
+    /// minted inside its body and rebuilt forever (build 187 freeze).
+    @State private var tabVisibility: [IOSTab: TabVisibility] = [
+        .home: TabVisibility(), .picks: TabVisibility(visible: false),
+        .search: TabVisibility(visible: false), .library: TabVisibility(visible: false),
+    ]
     @State private var showLogin = false
     @State private var homePath: [Destination] = []
     @State private var picksPath: [Destination] = []
@@ -1356,6 +1363,18 @@ public struct IOSMainWindow: View {
         }
         // The title bar goes too; `landscapeBackButton` stands in for its back button.
         .environment(\.phoneLandscapeChrome, isPhoneLandscape)
+        // Constant reference per tab: switching updates the subject,
+        // not the environment, so pages are not re-diffed on a switch.
+        .environment(\.tabVisibility, tabVisibility[tab])
+        .onAppear { syncTabVisibility() }
+        .onChange(of: selectedTab) { _ in syncTabVisibility() }
+        .onChange(of: leavingTab) { _ in syncTabVisibility() }
+    }
+
+    private func syncTabVisibility() {
+        for (tab, visibility) in tabVisibility {
+            visibility.set(tab == selectedTab || tab == leavingTab)
+        }
     }
 
     /// Every tab stays mounted. The shown one sits in place and the others wait off to
