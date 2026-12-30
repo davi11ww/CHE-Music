@@ -94,6 +94,13 @@ struct LibraryView: View {
                     .padding(.top, Theme.Spacing.component)
                 if !aggregate.providers.isEmpty { AggregateLibrarySections() }
                 PlayerClearanceSpacer()
+                if isPhone {
+                    // The floating player bar plus tab bar cover the
+                    // last platform rows; the iOS 26 safe-area inset
+                    // alone does not clear both, so leave room to
+                    // scroll the final row fully above them.
+                    Color.clear.frame(height: 140)
+                }
             }
             .appTabRootTitleLift()
         }
@@ -130,14 +137,15 @@ struct LibraryView: View {
     }
 
     private func profileStat(value: Int, label: String) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .center, spacing: 2) {
             Text("\(value)")
                 .font(.system(size: 20, weight: .bold, design: .rounded))
+                .monospacedDigit()
             Text(label)
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .center)
     }
 
     private func accountHeaderContent(entries: [LibraryAccountEntry]) -> some View {
@@ -148,7 +156,8 @@ struct LibraryView: View {
             onCloud: { openPhoneShortcut(.cloud) },
             onRecents: { openPhoneShortcut(.recents, requiresLogin: false) },
             onDownloads: { openPhoneShortcut(.downloaded, requiresLogin: false) },
-            extras: profileExtras
+            extras: profileExtras,
+            phoneCard: isPhone
         )
     }
 

@@ -55,6 +55,11 @@ struct LibraryAccountHeader: View {
     let onDownloads: () -> Void
     /// Shortcuts that sit behind "more" where the row is narrow.
     let extras: [LibraryShortcut]
+    /// Phone profile card: one modest avatar, name over the platform
+    /// marks, and the four functions as an equal-width row below —
+    /// the side-by-side layout squeezed everything into the right
+    /// column and read as crooked on a phone.
+    var phoneCard = false
 
     @ObservedObject private var history = LocalPlaybackHistory.shared
     @ObservedObject private var downloads = DownloadManager.shared
@@ -73,19 +78,39 @@ struct LibraryAccountHeader: View {
     private var isWide: Bool { width >= Self.wideWidth }
 
     var body: some View {
-        HStack(alignment: .center, spacing: Theme.Spacing.component) {
-            LibraryAvatarStack(entries: entries, side: Self.height, fansOut: isWide)
-            VStack(alignment: .leading, spacing: 0) {
-                platformLine
-                Spacer(minLength: 2)
-                nameLine
-                Spacer(minLength: 2)
-                shortcuts
+        Group {
+            if phoneCard {
+                phoneBody
+            } else {
+                HStack(alignment: .center, spacing: Theme.Spacing.component) {
+                    LibraryAvatarStack(entries: entries, side: Self.height, fansOut: isWide)
+                    VStack(alignment: .leading, spacing: 0) {
+                        platformLine
+                        Spacer(minLength: 2)
+                        nameLine
+                        Spacer(minLength: 2)
+                        shortcuts
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                }
+                .frame(height: Self.height)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         }
-        .frame(height: Self.height)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+    }
+
+    private var phoneBody: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .center, spacing: 14) {
+                LibraryAvatarStack(entries: Array(entries.prefix(1)), side: 64, fansOut: false)
+                VStack(alignment: .leading, spacing: 6) {
+                    nameLine
+                    platformLine
+                }
+                Spacer(minLength: 0)
+            }
+            circleRow
+        }
     }
 
     @ViewBuilder
@@ -221,20 +246,20 @@ struct LibraryAccountHeader: View {
     private var circleRow: some View {
         HStack(spacing: 0) {
             cloudButton { functionLabel(icon: "icloud", title: String(localized: "云盘"), count: nil) }
-            Spacer(minLength: 8)
+            if !phoneCard { Spacer(minLength: 8) }
             Button(action: onRecents) {
                 functionLabel(icon: "clock", title: String(localized: "最近"), count: history.records.count)
             }
             .buttonStyle(.pressable)
             .accessibilityLabel("最近")
-            Spacer(minLength: 8)
+            if !phoneCard { Spacer(minLength: 8) }
             Button(action: onDownloads) {
                 functionLabel(icon: "arrow.down", title: String(localized: "下载"), count: downloads.downloadedTracks.count)
             }
             .buttonStyle(.pressable)
             .accessibilityLabel("下载")
             if !extras.isEmpty {
-                Spacer(minLength: 8)
+                if !phoneCard { Spacer(minLength: 8) }
                 Menu {
                     ForEach(extras) { extra in
                         Button(action: extra.action) { Label(extra.title, systemImage: extra.icon) }
@@ -266,7 +291,7 @@ struct LibraryAccountHeader: View {
             }
             .lineLimit(1)
         }
-        .frame(minWidth: 56)
+        .frame(minWidth: 56, maxWidth: phoneCard ? .infinity : nil)
         .contentShape(Rectangle())
     }
 
