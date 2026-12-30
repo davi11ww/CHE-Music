@@ -136,7 +136,21 @@ final class ExploreCategoryModel: ObservableObject {
         await Task {
             let key = Self.refreshKey(of: category)
             guard let ticket = gate.begin(key: key, lifetime: 900, force: force) else { return }
-            keys = category.sources.map { Key(source: $0, userID: AggregateMode.shared.userID(of: $0.provider)) }
+            let newKeys = category.sources.map { Key(source: $0, userID: AggregateMode.shared.userID(of: $0.provider)) }
+            // 懒加载下平台逐个到达、key 随之变化：已加载的来源保留
+            // 状态与卡片，只拉新到达的那一个，不整类重拉全部平台。
+            if !force, isSettled, !isLoading, !keys.isEmpty, Set(keys).isSubset(of: Set(newKeys)) {
+                let added = newKeys.filter { !keys.contains($0) }
+                keys = newKeys
+                for addedKey in added { states[addedKey] = State() }
+                if rounds.isEmpty { rounds = [[:]] }
+                generation = UUID()
+                mix()
+                if !added.isEmpty { await run(added, round: 0) }
+                gate.finish(ticket, success: failed.isEmpty)
+                return
+            }
+            keys = newKeys
             generation = UUID()
             states = Dictionary(uniqueKeysWithValues: keys.map { ($0, State()) })
             // The first cards stay until their platform answers again.

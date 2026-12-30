@@ -143,6 +143,8 @@ final class AggregateMode: ObservableObject {
             setEnabled(false, provider: item.provider)
             await adoptBase()
         } else {
+            // 懒加载下该平台插件可能未激活，先按需激活再恢复会话。
+            await PluginManager.shared.activate(provider: item.provider, reason: "启用账号")
             if item.provider == account.provider {
                 try await manager.makeBase(item)
             } else {
@@ -220,7 +222,30 @@ final class AggregateMode: ObservableObject {
     /// the whole page freezes while they answer.
     /// Coalesced like the home load: plain joins in-flight, force
     /// joins an in-flight force and cancels a plain one.
+    /// 进音乐库时把首批截断的歌单从缓存展开为全量（无网络请求）。
+    func expandLibraries() {
+        for (provider, library) in libraries {
+            let full = LibraryPlaylistCache.playlists(provider: provider, userID: library.userID)
+            guard full.count > library.playlists.count else { continue }
+            var next = library
+            next.playlists = provider == .netease ? full
+                : full.map(PlatformCatalogStore.shared.applyingLikedCover)
+            libraries[provider] = next
+        }
+    }
+
+    /// 只加载一个平台的歌单/喜欢：平台错峰到达时渐进补齐用。
+    func refreshOne(_ provider: MusicProvider, force: Bool = false) async {
+        guard provider != account.provider, isEnabled(provider), userID(of: provider) != nil else { return }
+        DiagFlags.mark("聚合音乐库单平台加载 \(provider.rawValue) force=\(force)")
+        await load(provider, force: force)
+    }
+
     func refresh(force: Bool = false) async {
+        // 手动刷新是明确需要其他平台的信号：把错峰排程提前（仍逐个）。
+        if force {
+            PluginManager.shared.kickStaggeredActivation(reason: "手动刷新", initialDelay: 0, interval: 1.5)
+        }
         if let refreshTask {
             if !force || refreshTaskIsForce { await refreshTask.value; return }
             refreshTask.cancel()
@@ -238,6 +263,7 @@ final class AggregateMode: ObservableObject {
     private func performRefresh(force: Bool) async {
         manager.restoreInactiveSessions()
         let active = providers.filter { $0 != account.provider }
+        DiagFlags.mark("聚合音乐库加载 平台=\(active.map(\.rawValue)) force=\(force)")
         for provider in libraries.keys where !active.contains(provider) { libraries[provider] = nil }
         // Sliding window of three; a slow platform never holds back
         // the ones behind it.
@@ -245,23 +271,36 @@ final class AggregateMode: ObservableObject {
             var index = 0
             while index < min(2, active.count) {
                 let provider = active[index]; index += 1
-                group.addTask { await self.load(provider, force: force) }
+                group.addTask {
+                    await PlatformTimeout.run(seconds: 25, label: "\(provider.rawValue) 音乐库") {
+                        await self.load(provider, force: force)
+                    }
+                }
             }
             while await group.next() != nil {
                 guard index < active.count, !Task.isCancelled else { continue }
                 let provider = active[index]; index += 1
-                group.addTask { await self.load(provider, force: force) }
+                group.addTask {
+                    await PlatformTimeout.run(seconds: 25, label: "\(provider.rawValue) 音乐库") {
+                        await self.load(provider, force: force)
+                    }
+                }
             }
         }
     }
 
+    /// 全局限并发 2：与首页/收藏/到达补齐共用一道闸。
     private func load(_ provider: MusicProvider, force: Bool) async {
+        await PlatformLoadGate.shared.withSlot { await loadUngated(provider, force: force) }
+    }
+
+    private func loadUngated(_ provider: MusicProvider, force: Bool) async {
         guard let userID = userID(of: provider) else { return }
         if libraries[provider]?.userID != userID {
             // Cache first: last session's playlists show at once instead
             // of 「0 个歌单」 while the platform answers.
             var library = Library(userID: userID)
-            library.playlists = LibraryPlaylistCache.playlists(provider: provider, userID: userID)
+            library.playlists = Array(LibraryPlaylistCache.playlists(provider: provider, userID: userID).prefix(60))
             libraries[provider] = library
         }
         let gate = gates[provider] ?? PanelRefreshGate()
@@ -296,8 +335,14 @@ final class AggregateMode: ObservableObject {
                 // sends) invalidated every observing tab ~9 times per
                 // platform as data arrived — the launch freeze.
                 var library = libraries[provider] ?? Library(userID: userID)
-                library.playlists = provider == .netease ? playlists
-                    : playlists.map(PlatformCatalogStore.shared.applyingLikedCover)
+                // 首批上限：聚合面先发布前 60 个歌单，全量已存缓存，
+                // 进音乐库时 expandLibraries() 从缓存展开，不再请求。
+                let firstBatch = Array(playlists.prefix(60))
+                if playlists.count > firstBatch.count {
+                    DiagFlags.mark("\(provider.rawValue) 歌单首批截断 \(playlists.count) → \(firstBatch.count)（全量在缓存）")
+                }
+                library.playlists = provider == .netease ? firstBatch
+                    : firstBatch.map(PlatformCatalogStore.shared.applyingLikedCover)
                 if pendingLikes.isEmpty { library.likedIDs = Set(liked) }
                 library.error = nil
                 libraries[provider] = library

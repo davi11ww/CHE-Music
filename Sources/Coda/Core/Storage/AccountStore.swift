@@ -124,6 +124,9 @@ final class AccountStore: ObservableObject {
     }
 
     func changeProvider(_ value: MusicProvider) async {
+        // 懒加载下目标平台插件可能还没激活，先按需激活再切换，
+        // 否则会话恢复落到占位平台上、账号像丢了一样。
+        await PluginManager.shared.activate(provider: value, reason: "切换基准平台")
         RunLog.info(.account, value == provider ? "重新载入 \(value.name) 账号" : "切换平台：\(provider.name) → \(value.name)")
         bootstrapGeneration += 1
         cancelPlaylistSync()
@@ -143,7 +146,12 @@ final class AccountStore: ObservableObject {
     /// Called at launch and after login succeeds.
     func bootstrap() async {
         // Plugin platforms register first, so their saved logins restore.
+        // 懒加载下这里只激活基准平台插件；其余平台在 bootstrap 结束
+        // 8 秒后开始错峰逐个激活（游客/未登录路径也一样，靠 defer）。
         await PluginManager.shared.bootstrap()
+        defer {
+            PluginManager.shared.kickStaggeredActivation(reason: "启动后错峰", initialDelay: 8, interval: 4)
+        }
         observeLibraryNetwork()
         // Adopting another base account bootstraps that one instead.
         if await AggregateMode.shared.adoptBase() { return }
@@ -180,15 +188,23 @@ final class AccountStore: ObservableObject {
         }
         guard isLoggedIn else { return }
         saveSnapshot()
-        await refreshLibrary()
+        // 启动只加载基准平台：其他平台插件尚未激活、数据也不加载，
+        // 随后错峰激活、到达一个补齐一个（PluginManager 排程）。
+        await refreshLibrary(force: true, includeOthers: false)
         if generation == bootstrapGeneration, provider.supports(.collectionArtists) { await refreshSublists(force: true) }
     }
 
-    /// Refreshes the base platform and every other enabled one.
-    func refreshLibrary(force: Bool = true) async {
-        async let others: Void = AggregateMode.shared.refresh(force: force)
-        await refreshActiveLibrary(force: force)
-        await others
+    /// Refreshes the base platform and, unless `includeOthers` is false
+    /// (launch), every other enabled one.
+    func refreshLibrary(force: Bool = true, includeOthers: Bool = true) async {
+        if includeOthers {
+            async let others: Void = AggregateMode.shared.refresh(force: force)
+            await refreshActiveLibrary(force: force)
+            await others
+        } else {
+            DiagFlags.mark("资料库刷新只含基准平台 \(provider.rawValue) force=\(force)")
+            await refreshActiveLibrary(force: force)
+        }
     }
 
     private func refreshActiveLibrary(force: Bool) async {
@@ -246,7 +262,9 @@ final class AccountStore: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] connected in
                 guard let self else { return }
-                if connected { Task { await self.refreshLibrary() } }
+                // 网络恢复只补基准平台（非 force，闸门判新鲜度）；
+                // 其他平台等错峰到达或用户进对应页面，不全量 fan-out。
+                if connected { Task { await self.refreshLibrary(force: false, includeOthers: false) } }
                 else { self.cancelPlaylistSync() }
             }
     }
@@ -262,15 +280,21 @@ final class AccountStore: ObservableObject {
         let ticket = UUID()
         playlistSyncID = ticket
         let playlists = userPlaylists.sorted { $0.isLikedSongsList && !$1.isLikedSongsList }
+        DiagFlags.mark("歌单内容离线同步排程 \(playlists.count) 个歌单（15s 后逐个、间隔让出）")
         playlistSyncTask = Task(priority: .utility) { [weak self] in
             defer { if self?.playlistSyncID == ticket { self?.playlistSyncTask = nil } }
+            // 启动期不跑：等基准平台与首批错峰过去再开始；逐歌单
+            // 之间让出 300ms，Task 继承 MainActor 时不连占主线程。
+            try? await Task.sleep(for: .seconds(15))
             for playlist in playlists {
                 guard !Task.isCancelled, self?.offlineScope == scope else { return }
                 let network = DownloadManager.shared.network
                 guard !network.isKnown || network.connected else { return }
                 let model = PlaylistContent(playlistID: playlist.id)
                 await model.load(summary: playlist, background: true)
+                try? await Task.sleep(for: .milliseconds(300))
             }
+            DiagFlags.mark("歌单内容离线同步结束")
         }
     }
 

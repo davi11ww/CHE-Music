@@ -8,6 +8,11 @@ extension MusicLibrary {
     /// Runs `request` on the platform that owns `id` when that is not the current one.
     private static func routed<T>(_ id: Int?, _ request: () async throws -> T) async throws -> T {
         if let owner = await MusicProviderContext.shared.route(for: id) {
+            // 懒加载：打开未激活平台的歌单/歌曲时才激活它的插件，
+            // 等注册完再发请求，而不是落到占位平台报不支持。
+            if !owner.isAvailable {
+                await PluginManager.shared.activate(provider: owner, reason: "打开该平台内容")
+            }
             return try await MusicProviderContext.scope(owner) { try await request() }
         }
         return try await request()

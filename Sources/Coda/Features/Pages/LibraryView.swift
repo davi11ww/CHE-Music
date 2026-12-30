@@ -79,6 +79,8 @@ struct LibraryView: View {
         // zeros and 「暂无歌单」. The refresh gates keep repeats cheap.
         async let historyLoad: Void = LocalPlaybackHistory.shared.load()
         await account.refreshLibrary(force: force)
+        // 音乐库要看全量歌单：首批截断的从缓存展开（无请求）。
+        aggregate.expandLibraries()
         if account.provider.supports(.collectionArtists) { await account.refreshSublists(force: force) }
         await historyLoad
     }

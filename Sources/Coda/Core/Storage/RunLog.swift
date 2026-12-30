@@ -45,6 +45,17 @@ public enum RunLog {
             .appendingPathComponent("run.log")
     }
 
+    /// 镜像一份到 Documents：文件共享已开（UIFileSharingEnabled），
+    /// 应用卡死打不开设置时，用户也能从「文件」App 取出这份日志。
+    static var documentsURL: URL? {
+        #if os(iOS)
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("运行日志.log")
+        #else
+        return nil
+        #endif
+    }
+
     private static let formatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -105,11 +116,22 @@ public enum RunLog {
         if let commit = info.commit { line += " \(commit)" }
         line += " · \(device) \(os) · \(Locale.current.identifier)"
         RunLog.info(.app, line)
-        queue.async { removeLegacyPlaybackLog() }
+        queue.async {
+            removeLegacyPlaybackLog()
+            // 镜像首次建立时把已有日志整份拷过去，之前的记录不丢。
+            if let mirror = documentsURL, !FileManager.default.fileExists(atPath: mirror.path),
+               let data = try? Data(contentsOf: fileURL) {
+                try? data.write(to: mirror)
+            }
+        }
     }
 
     private static func append(_ line: String) {
-        let url = fileURL
+        append(line, to: fileURL)
+        if let mirror = documentsURL { append(line, to: mirror) }
+    }
+
+    private static func append(_ line: String, to url: URL) {
         let manager = FileManager.default
         if let size = (try? manager.attributesOfItem(atPath: url.path))?[.size] as? Int, size > maximumBytes,
            let data = try? Data(contentsOf: url) {
@@ -149,6 +171,7 @@ public enum RunLog {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async {
                 try? FileManager.default.removeItem(at: fileURL)
+                if let mirror = documentsURL { try? FileManager.default.removeItem(at: mirror) }
                 continuation.resume()
             }
         }

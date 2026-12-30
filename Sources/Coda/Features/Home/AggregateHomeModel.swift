@@ -61,9 +61,16 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         provider.homeDiscoverySlots.filter { !provider.showsSongRows($0) && $0 != .radios }
     }
 
-    func load(force: Bool) async {
-        DiagFlags.mark("home.load 开始 force=\(force) 开关=\(DiagFlags.homeLoad)")
-        guard DiagFlags.homeLoad else { return }
+    /// 精选页有自己的诊断开关：精选开着时它也能驱动加载，不必依赖
+    /// 首页加载开关（之前精选没加载触发、只剩绕过 gate 的 MV 数据）。
+    func load(force: Bool, forPicks: Bool = false) async {
+        DiagFlags.mark("home.load 开始 \(provider.rawValue) force=\(force) 首页开关=\(DiagFlags.homeLoad) 精选开关=\(DiagFlags.picks)")
+        guard DiagFlags.homeLoad || (forPicks && DiagFlags.picks) else { return }
+        // 全局限并发 2（与音乐库/收藏共用），单平台内部模块顺序加载。
+        await PlatformLoadGate.shared.withSlot { await loadUngated(force: force) }
+    }
+
+    private func loadUngated(force: Bool) async {
         // Every request below reads this platform as the current one.
         // No unstructured wrapper: a force refresh cancels the in-flight
         // load for real, and the gates keep cancelled work from
@@ -126,7 +133,7 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         do {
             let tracks = try await MusicLibrary.dailyRecommendSongs()
             guard dailyGate.accepts(ticket) else { return }
-            daily = tracks
+            daily = Array(tracks.prefix(30)) // 首批上限
             dailyError = nil
             success = true
         } catch {
@@ -146,8 +153,8 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         let (freshAlbums, freshArtists) = await (newAlbums, topArtists)
         guard catalogGate.accepts(ticket) else { return }
         // A failed half keeps its previous content and is asked again next time.
-        if let freshAlbums { albums = freshAlbums }
-        if let freshArtists { artists = freshArtists }
+        if let freshAlbums { albums = Array(freshAlbums.prefix(24)) }
+        if let freshArtists { artists = Array(freshArtists.prefix(24)) }
         success = freshAlbums != nil || freshArtists != nil
     }
 
@@ -220,11 +227,14 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
             radarGate.finish(ticket, success: success)
         }
         guard let fresh = try? await MusicLibrary.radarPlaylists(), radarGate.accepts(ticket) else { return }
-        radars = fresh
+        radars = Array(fresh.prefix(12))
         success = true
     }
 
     func loadSuggestions(force: Bool) async {
+        // 与首页加载同一个诊断开关：之前 .task(likedKey) 直达这里，
+        // 开关关着也全平台拉猜你喜欢。
+        guard DiagFlags.homeLoad || DiagFlags.picks else { return }
         guard isSignedIn, provider.supports(.personalizedSuggestions) else { return }
         let liked = AggregateMode.shared.likedIDs(of: provider)
         guard !liked.isEmpty else { return }
@@ -292,6 +302,8 @@ final class AggregateHomeModel: ObservableObject {
     private var observations: [String: AnyCancellable] = [:]
     private var cachedFeatureSlots: [AggregateFeatureSlot]?
     var cachedAmbientCoverURLs: [URL]?
+    /// 真实封面集已冻结（≥4 张）：填充缓存未冻结，数据到达时重算。
+    var ambientCoverFrozen = false
     private var libraryObservation: AnyCancellable?
     private var loadTask: Task<Void, Never>?
     private var loadTaskIsForce = false
@@ -321,6 +333,7 @@ final class AggregateHomeModel: ObservableObject {
         guard next.map(\.id) != homes.map(\.id) else { return }
         cachedFeatureSlots = nil
         cachedAmbientCoverURLs = nil
+        ambientCoverFrozen = false
         homes = next
         // One merged, globally throttled invalidation for all platforms:
         // per-platform throttles still allowed ~66 page rebuilds a
@@ -333,6 +346,7 @@ final class AggregateHomeModel: ObservableObject {
             .throttle(for: .milliseconds(600), scheduler: DispatchQueue.main, latest: true)
             .sink { [weak self] _ in
                 self?.cachedFeatureSlots = nil
+                if self?.ambientCoverFrozen == false { self?.cachedAmbientCoverURLs = nil }
                 self?.objectWillChange.send()
             }
     }
@@ -343,7 +357,7 @@ final class AggregateHomeModel: ObservableObject {
     /// joins an in-flight force load and cancels a plain one. Without
     /// this, pull-to-refresh during the launch load doubled every
     /// platform request.
-    func load(force: Bool) async {
+    func load(force: Bool, forPicks: Bool = false) async {
         if let loadTask {
             if !force || loadTaskIsForce { await loadTask.value; return }
             loadTask.cancel()
@@ -351,32 +365,44 @@ final class AggregateHomeModel: ObservableObject {
         }
         loadGeneration += 1
         let generation = loadGeneration
-        let task = Task { await performLoad(force: force) }
+        let task = Task { await performLoad(force: force, forPicks: forPicks) }
         loadTask = task
         loadTaskIsForce = force
         await task.value
         if loadGeneration == generation { loadTask = nil; loadTaskIsForce = false }
     }
 
-    private func performLoad(force: Bool) async {
+    private func performLoad(force: Bool, forPicks: Bool = false) async {
         let signpost = OSSignposter(subsystem: "wow.caicai.coda", category: "home-load")
         let interval = signpost.beginInterval("aggregate-home-load")
         defer { signpost.endInterval("aggregate-home-load", interval) }
         sync()
+        if force {
+            PluginManager.shared.kickStaggeredActivation(reason: "首页手动刷新", initialDelay: 0, interval: 1.5)
+        }
         // Sliding window, not batches: at most two platforms loading,
         // and a finished one is replaced at once instead of the whole
         // batch waiting on its slowest member.
         let homes = homes
+        DiagFlags.mark("首页聚合加载 平台=\(homes.map(\.provider.rawValue)) force=\(force) 开关=\(DiagFlags.homeLoad)")
         await withTaskGroup(of: Void.self) { group in
             var index = 0
             while index < min(2, homes.count) {
                 let home = homes[index]; index += 1
-                group.addTask { await home.load(force: force) }
+                group.addTask {
+                    await PlatformTimeout.run(seconds: 40, label: "\(home.provider.rawValue) 首页") {
+                        await home.load(force: force, forPicks: forPicks)
+                    }
+                }
             }
             while await group.next() != nil {
                 guard index < homes.count, !Task.isCancelled else { continue }
                 let home = homes[index]; index += 1
-                group.addTask { await home.load(force: force) }
+                group.addTask {
+                    await PlatformTimeout.run(seconds: 40, label: "\(home.provider.rawValue) 首页") {
+                        await home.load(force: force, forPicks: forPicks)
+                    }
+                }
             }
         }
     }

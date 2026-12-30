@@ -8,6 +8,8 @@ extension AggregateHomeModel {
         // Memoized with the feature slots: this getter runs inside view
         // bodies, and recomputing it (plus its UserDefaults cache
         // check) on every pass was part of the launch freeze.
+        // 极光与封面墙都关时不计算（诊断默认关，启动零成本）。
+        guard DiagFlags.aurora || DiagFlags.coverWall else { return [] }
         if let cachedAmbientCoverURLs { return cachedAmbientCoverURLs }
         var seen = Set<String>()
         var urls: [URL] = []
@@ -39,12 +41,18 @@ extension AggregateHomeModel {
         // A set padded from last session's cache must not freeze or
         // overwrite the cache: stale signed URLs would pin the wall
         // and aurora to dead artwork for the whole session.
-        guard realCount >= 4 else { return urls }
+        guard realCount >= 4 else {
+            // 填充结果也缓存（不写回 UserDefaults 缓存）；真实数据
+            // 到达时 merged 发布会清掉未冻结的缓存重算。
+            cachedAmbientCoverURLs = urls
+            return urls
+        }
         let strings = urls.map(\.absoluteString)
         if UserDefaults.standard.stringArray(forKey: Self.ambientCoverCacheKey) != strings {
             UserDefaults.standard.set(strings, forKey: Self.ambientCoverCacheKey)
         }
         cachedAmbientCoverURLs = urls
+        ambientCoverFrozen = true
         return urls
     }
 

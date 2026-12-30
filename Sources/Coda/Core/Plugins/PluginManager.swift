@@ -166,6 +166,15 @@ final class PluginManager: ObservableObject {
     private var bootstrapTask: Task<Void, Never>?
     private var startingMarked: Set<String> = []
     private var isBootstrapped = false
+    /// 懒加载：启动时只激活基准平台的插件，其余已批准、在用的插件先
+    /// 延后，之后错峰逐个激活（或真正需要某平台时按需激活）。八个
+    /// 插件的 JS 激活与回复转换都在主 actor 上，启动齐发会把主线程
+    /// 饱和到触摸无响应（动画照常）——177~203 的打开约 1 秒卡死。
+    private var deferredPluginIDs: [String] = []
+    private var staggerTask: Task<Void, Never>?
+    private var staggerInterval: TimeInterval = 4
+    private var staggerWakeAt = Date.distantPast
+    private var lastStaggerStart: Date?
 
     /// Synced plugins waiting for the user's one confirmation: id → digest.
     @Published private(set) var awaitingApproval: [String: String] =
@@ -205,22 +214,125 @@ final class PluginManager: ObservableObject {
                 Self.log.error("plugins=\(crashed.sorted().joined(separator: ","), privacy: .public) were starting when the app quit; skipped")
                 RunLog.warning(.plugin, "上次启动插件时应用意外退出，已暂停：\(crashed.sorted().joined(separator: "、"))")
             }
-            // Never hold the first frame (or account restore) hostage to
-            // plugin activation: starts run unstructured, slow plugins
-            // register late via onRegistration and their platforms
-            // appear as they land. Awaiting them here — even capped —
-            // kept bootstrap, and everything sequenced after it,
-            // waiting on the slowest plugin.
-            let toStart = plugins.filter { $0.isApproved && !crashed.contains($0.id) && isInUse($0) }
+            // 懒加载：启动只激活基准平台的插件。其他平台不注册就不会
+            // 进入聚合顺序，首页/音乐库/收藏/搜索的聚合加载天然只剩
+            // 基准平台；它们随后错峰逐个激活、到达一个补齐一个，
+            // 绝不在启动时八个齐发饱和主线程。
+            let base = launchBaseProvider(crashed: crashed)
+            let eligible = plugins.filter { $0.isApproved && !crashed.contains($0.id) && isInUse($0) }
+            let toStart = eligible.filter { plugin in
+                plugin.manifest.sources.contains { $0.id == base.rawValue && state(of: $0.id) == .enabled }
+            }
+            deferredPluginIDs = eligible.filter { !toStart.contains($0) }.map(\.id)
             // One UserDefaults write for the whole batch, not one
             // read-modify-write per plugin on the main actor.
             startingMarked = Set(toStart.map(\.id))
             UserDefaults.standard.set(startingMarked.sorted(), forKey: Self.startingKey)
-            _ = toStart.compactMap { start($0.id) }
+            DiagFlags.mark("插件懒加载：基准平台=\(base.rawValue) 启动激活 \(toStart.count) 个 \(toStart.map(\.id))，延后 \(deferredPluginIDs.count) 个 \(deferredPluginIDs)")
+            let starts = toStart.compactMap { start($0.id, reason: "启动基准平台") }
+            // 只等基准平台这一个（上限 6s）：账号恢复随后一趟走完，
+            // 不必等它迟到注册再 changeProvider 重跑 bootstrap。
+            // isBootstrapped 在等待后才置位，等待期间的注册不会触发
+            // 那条重跑路径；超时迟到则仍走旧路径。
+            for startTask in starts { await Self.wait(startTask, timeout: 6) }
             isBootstrapped = true
+            DiagFlags.mark("基准平台激活等待结束 已注册平台=\(PlatformRegistry.providers.map(\.rawValue))")
         }
         bootstrapTask = task
         await task.value
+    }
+
+    private static func wait(_ task: Task<Void, Never>, timeout: TimeInterval) async {
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { await task.value }
+            group.addTask { try? await Task.sleep(for: .seconds(timeout)) }
+            _ = await group.next()
+            group.cancelAll()
+        }
+    }
+
+    /// 启动基准平台：用户平台顺序里第一个已登录且启用的平台（与
+    /// `AggregateMode.adoptBase` 会选的一致），其次当前平台的已登录
+    /// 账号、任一已登录账号、当前平台、第一个启用的插件平台。
+    private func launchBaseProvider(crashed: Set<String>) -> MusicProvider {
+        let defaults = UserDefaults.standard
+        let disabled = Set(defaults.stringArray(forKey: "music.aggregate.disabledProviders") ?? [])
+        let savedOrder = defaults.stringArray(forKey: "music.aggregate.providerOrder") ?? []
+        let accounts = MusicAccountManager.shared.accounts
+        let accountProviders = Set(accounts.map(\.provider.rawValue))
+        func servable(_ raw: String) -> Bool {
+            guard !disabled.contains(raw), let plugin = owner(ofSource: raw) else { return false }
+            return plugin.isApproved && !crashed.contains(plugin.id) && state(of: raw) == .enabled
+        }
+        for raw in savedOrder where accountProviders.contains(raw) && servable(raw) {
+            if let provider = MusicProvider(rawValue: raw) { return provider }
+        }
+        let current = MusicProviderContext.shared.current
+        if accountProviders.contains(current.rawValue), servable(current.rawValue) { return current }
+        for account in accounts where servable(account.provider.rawValue) { return account.provider }
+        if servable(current.rawValue) { return current }
+        for plugin in plugins where plugin.isApproved && !crashed.contains(plugin.id) {
+            if let source = plugin.manifest.sources.first(where: { state(of: $0.id) == .enabled && !disabled.contains($0.id) }),
+               let provider = MusicProvider(rawValue: source.id) { return provider }
+        }
+        return current
+    }
+
+    /// 按需激活某平台的插件并等它注册（上限 12s）：打开该平台的歌单/
+    /// 歌曲、启用该平台账号、切换基准平台时调用。已注册直接返回；
+    /// matchOnly 平台不注册为平台，只启动不等。
+    func activate(provider: MusicProvider, reason: String) async {
+        guard !provider.isAvailable, let plugin = owner(ofSource: provider.rawValue),
+              plugin.isApproved, state(of: provider.rawValue) != .disabled else { return }
+        DiagFlags.mark("按需激活平台 \(provider.rawValue) 原因=\(reason)")
+        if runtimes[plugin.id] == nil { start(plugin.id, reason: reason) }
+        guard state(of: provider.rawValue) == .enabled else { return }
+        let deadline = Date().addingTimeInterval(12)
+        while !provider.isAvailable, Date() < deadline, !Task.isCancelled {
+            if case .failed = status(of: plugin.id) { break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        DiagFlags.mark("按需激活结束 \(provider.rawValue) 已注册=\(provider.isAvailable)")
+    }
+
+    /// 错峰激活延后的插件：一次一个、间隔数秒。启动后由账号
+    /// bootstrap 排程（首个延迟较长）；用户进入精选/探索/音乐库或
+    /// 手动刷新时再次调用会把排程提前、间隔缩短，但相邻两次激活
+    /// 至少间隔 2s，快速切页也不会变成齐发。
+    func kickStaggeredActivation(reason: String, initialDelay: TimeInterval, interval: TimeInterval) {
+        guard !deferredPluginIDs.isEmpty else { return }
+        staggerInterval = min(staggerInterval, interval)
+        var wake = Date().addingTimeInterval(initialDelay)
+        if let lastStaggerStart { wake = max(wake, lastStaggerStart.addingTimeInterval(2)) }
+        staggerWakeAt = staggerTask == nil ? wake : min(staggerWakeAt, wake)
+        DiagFlags.mark("错峰激活排程 原因=\(reason) 待激活=\(deferredPluginIDs.count) 间隔=\(staggerInterval)s")
+        guard staggerTask == nil else { return }
+        staggerTask = Task { @MainActor in
+            while !deferredPluginIDs.isEmpty, !Task.isCancelled {
+                while Date() < staggerWakeAt, !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+                guard let next = nextDeferredPluginID() else { break }
+                deferredPluginIDs.removeAll { $0 == next }
+                if let plugin = plugin(next), plugin.isApproved, isInUse(plugin), runtimes[next] == nil {
+                    lastStaggerStart = Date()
+                    start(next, reason: "错峰激活")
+                }
+                staggerWakeAt = Date().addingTimeInterval(staggerInterval)
+            }
+            staggerTask = nil
+            DiagFlags.mark("错峰激活结束 已注册平台=\(PlatformRegistry.providers.map(\.rawValue))")
+        }
+    }
+
+    /// 延后插件里用户平台顺序最靠前的那个先激活。
+    private func nextDeferredPluginID() -> String? {
+        let savedOrder = UserDefaults.standard.stringArray(forKey: "music.aggregate.providerOrder") ?? []
+        func rank(_ id: String) -> Int {
+            guard let plugin = plugin(id) else { return Int.max }
+            return plugin.manifest.sources.compactMap { savedOrder.firstIndex(of: $0.id) }.min() ?? Int.max
+        }
+        return deferredPluginIDs.min { rank($0) < rank($1) }
     }
 
     private func load() async {
@@ -344,8 +456,10 @@ final class PluginManager: ObservableObject {
     // MARK: - Running
 
     @discardableResult
-    func start(_ id: String) -> Task<Void, Never>? {
+    func start(_ id: String, reason: String = "手动") -> Task<Void, Never>? {
         guard let plugin = plugin(id), plugin.isApproved, runtimes[id] == nil else { return nil }
+        deferredPluginIDs.removeAll { $0 == id }
+        DiagFlags.mark("插件激活 \(id) 原因=\(reason) 已激活运行时=\(runtimes.count + 1) 待激活=\(deferredPluginIDs.count)")
         let directory = plugin.isDevelopment ? developmentDirectory(of: plugin) : PluginDirectories.package(id)
         let runtime = PluginRuntime(manifest: plugin.manifest, directory: directory, dataDirectory: PluginDirectories.data(id),
                                     legacyKeys: plugin.legacyKeys)
@@ -387,6 +501,7 @@ final class PluginManager: ObservableObject {
     }
 
     func stop(_ id: String) {
+        deferredPluginIDs.removeAll { $0 == id }
         guard let runtime = runtimes.removeValue(forKey: id) else { return }
         for source in runtime.manifest.sources {
             if platforms.removeValue(forKey: source.id) != nil, let provider = MusicProvider(rawValue: source.id) {
@@ -429,8 +544,9 @@ final class PluginManager: ObservableObject {
         } else {
             platforms[source] = ScriptPlatform(runtime: runtime, source: manifestSource, registration: registration)
         }
+        var arriving = false
         if state(of: source) == .enabled, let platform = platforms[source] {
-            let arriving = !(PlatformRegistry.platform(for: provider) === platform)
+            arriving = !(PlatformRegistry.platform(for: provider) === platform)
             PlatformRegistry.register(platform)
             if arriving {
                 MusicAccountManager.shared.restoreSession(onArrivalOf: provider)
@@ -446,6 +562,33 @@ final class PluginManager: ObservableObject {
             PlatformRegistry.unregister(provider)
         }
         refreshLyricProviders()
+        if arriving {
+            DiagFlags.mark("平台注册 \(provider.rawValue) 已注册=\(PlatformRegistry.providers.map(\.rawValue))")
+            // 渐进补齐：错峰/按需到达的非基准平台，只顺序加载它自己
+            // 一份（歌单/喜欢 → 收藏 → 首页模块），聚合页先有基准
+            // 平台内容、其他平台到达后逐个补上，不假装已有数据。
+            // 基准平台由 bootstrap 与首页 panelRefresh 加载，不重复。
+            if isBootstrapped, provider != AccountStore.shared.provider {
+                Task { @MainActor in
+                    AggregateHomeModel.shared.sync()
+                    // 每阶段单独超时：慢/挂平台不拖住后面的平台到达。
+                    if DiagFlags.libraryLoad {
+                        await PlatformTimeout.run(seconds: 25, label: "\(provider.rawValue) 音乐库") {
+                            await AggregateMode.shared.refreshOne(provider)
+                        }
+                        await PlatformTimeout.run(seconds: 25, label: "\(provider.rawValue) 收藏") {
+                            await AggregateCollections.shared.load(provider)
+                        }
+                    }
+                    if DiagFlags.homeLoad, let home = AggregateHomeModel.shared.home(of: provider) {
+                        await PlatformTimeout.run(seconds: 40, label: "\(provider.rawValue) 首页") {
+                            await home.load(force: false)
+                        }
+                    }
+                    DiagFlags.mark("平台渐进加载结束 \(provider.rawValue)")
+                }
+            }
+        }
     }
 
     private func record(_ id: String, _ level: String, _ message: String) {

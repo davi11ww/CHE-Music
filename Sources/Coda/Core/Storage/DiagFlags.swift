@@ -12,7 +12,7 @@ enum DiagFlags {
     /// Bump to force every switch back off on upgrade: a user who turned
     /// them all on is frozen out of the app and cannot reach Settings to
     /// undo it, so the reset has to happen before any switch is read.
-    private static let resetVersion = 2
+    private static let resetVersion = 3
     private static var didResetCheck = false
 
     private static func ensureReset() {
@@ -22,11 +22,32 @@ enum DiagFlags {
         guard defaults.integer(forKey: "diag.resetVersion") < resetVersion else { return }
         for key in keys { defaults.set(false, forKey: "diag.\(key)") }
         defaults.set(resetVersion, forKey: "diag.resetVersion")
+        mark("诊断开关已强制重置 resetVersion=\(resetVersion) 全部关闭")
     }
+
+    /// 进程内缓存：开关在 view body 里被反复读，每次读 UserDefaults
+    /// 是启动期无谓开销。设置里拨开关经 didChange 通知失效缓存，
+    /// 仍即时生效（诊断协议本就是改完杀后台冷启动）。
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cache: [String: Bool] = [:]
+    nonisolated(unsafe) private static var cacheObserverInstalled = false
 
     private static func on(_ key: String) -> Bool {
         ensureReset()
-        return UserDefaults.standard.bool(forKey: "diag.\(key)")
+        return cacheLock.withLock {
+            if !cacheObserverInstalled {
+                cacheObserverInstalled = true
+                NotificationCenter.default.addObserver(
+                    forName: UserDefaults.didChangeNotification, object: nil, queue: nil
+                ) { _ in
+                    cacheLock.withLock { cache = [:] }
+                }
+            }
+            if let cached = cache[key] { return cached }
+            let value = UserDefaults.standard.bool(forKey: "diag.\(key)")
+            cache[key] = value
+            return value
+        }
     }
     static var aurora: Bool { on("aurora") }
     static var coverWall: Bool { on("coverWall") }
@@ -49,27 +70,104 @@ enum DiagFlags {
         RunLog.info(.performance, "[diag +\(ms)ms] \(step)")
     }
 
-    /// 主线程心跳：后台每 500ms 向主队列投递，间隔异常即主线程被占，
-    /// 日志里能读出卡死发生的时刻与持续时长。
+    /// 每个平台本进程的第一次插件请求时刻：与插件激活/注册打点一起，
+    /// 能从日志证明启动时只有基准平台在发请求、其他平台何时才开始。
+    private static let requestLock = NSLock()
+    nonisolated(unsafe) private static var requestedSources: Set<String> = []
+    static func firstRequest(source: String, detail: String) {
+        let first = requestLock.withLock { requestedSources.insert(source).inserted }
+        if first { mark("平台首请求 \(source) \(detail)") }
+    }
+
+    /// 主线程心跳看门狗：后台线程每 500ms 向主队列投递一拍并自己检查
+    /// 上一拍的时刻。旧实现把间隔计算放在主线程闭包里，主线程永久
+    /// 卡死时日志永远写不出来；现在超过 2s 无心跳由后台线程直接写
+    /// RunLog（其写入队列与主线程无关），卡死持续时每 5s 再记一次，
+    /// 主线程恢复时补记总间隔。
     private static var heartbeatStarted = false
-    private static var lastBeat = Date()
+    private static let beatLock = NSLock()
+    nonisolated(unsafe) private static var lastBeat = Date()
+    nonisolated(unsafe) private static var lastStallReport = Date.distantPast
     static func startHeartbeat() {
         guard !heartbeatStarted else { return }
         heartbeatStarted = true
-        lastBeat = Date()
-        mark("心跳启动")
+        beatLock.withLock { lastBeat = Date() }
+        mark("心跳看门狗启动")
         DispatchQueue.global(qos: .utility).async {
             while true {
                 Thread.sleep(forTimeInterval: 0.5)
                 DispatchQueue.main.async {
                     let now = Date()
-                    let gap = now.timeIntervalSince(lastBeat)
-                    if gap > 0.9 {
-                        mark("主线程心跳间隔 \(String(format: "%.2f", gap))s（卡顿）")
+                    let gap = beatLock.withLock { () -> TimeInterval in
+                        let gap = now.timeIntervalSince(lastBeat)
+                        lastBeat = now
+                        return gap
                     }
-                    lastBeat = now
+                    if gap > 0.9 {
+                        mark("主线程心跳间隔 \(String(format: "%.2f", gap))s（卡顿恢复）")
+                    }
+                }
+                let now = Date()
+                let (gap, shouldReport) = beatLock.withLock { () -> (TimeInterval, Bool) in
+                    let gap = now.timeIntervalSince(lastBeat)
+                    let shouldReport = gap > 2 && now.timeIntervalSince(lastStallReport) > 5
+                    if shouldReport { lastStallReport = now }
+                    return (gap, shouldReport)
+                }
+                if shouldReport {
+                    mark("看门狗：主线程已 \(String(format: "%.1f", gap))s 无心跳（疑似卡死，后台线程记录）")
                 }
             }
+        }
+    }
+}
+
+/// 全局平台加载限并发：任一时刻最多 2 个平台在加载（首页/音乐库/
+/// 收藏/到达补齐共用）。各聚合加载内部已有窗口 2，但几条路径叠加
+/// 时仍可能 4-6 个平台同时回主 actor 转换/发布；这道闸把总量压住。
+/// 等待用轮询而非 continuation，超时取消时不会留下悬挂的等待者。
+@MainActor
+final class PlatformLoadGate {
+    static let shared = PlatformLoadGate(limit: 2)
+    private let limit: Int
+    private var running = 0
+
+    init(limit: Int) { self.limit = limit }
+
+    func withSlot(_ body: @MainActor () async -> Void) async {
+        while running >= limit {
+            if Task.isCancelled { return }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        if Task.isCancelled { return }
+        running += 1
+        await body()
+        running -= 1
+    }
+}
+
+/// 单平台超时隔离：慢/挂的平台到时放弃（取消其任务并记日志），
+/// 不拖住错峰队列与后面的平台。被放弃的加载其闸门记失败、短 TTL
+/// 内不重试，手动刷新（force）可绕过。
+enum PlatformTimeout {
+    @MainActor
+    static func run(seconds: TimeInterval, label: String,
+                    body: @escaping @MainActor () async -> Void) async {
+        let timedOut = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { @MainActor in
+                await body()
+                return false
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(seconds))
+                return true
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+        if timedOut {
+            DiagFlags.mark("平台加载超时隔离 \(label) 超过 \(Int(seconds))s 已放弃")
         }
     }
 }

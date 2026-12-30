@@ -290,7 +290,9 @@ actor ImageCache {
         } else if let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let width = properties[kCGImagePropertyPixelWidth] as? Int,
                   let height = properties[kCGImagePropertyPixelHeight] as? Int {
-            options[kCGImageSourceThumbnailMaxPixelSize] = max(width, height)
+            // 无尺寸标记的原图按显示上限 downsample 解码（最大展示面
+            // 是播放页 1024），不再整张原图进内存/主线程绘制。
+            options[kCGImageSourceThumbnailMaxPixelSize] = min(max(width, height), 1024)
         } else {
             return PlatformImage(data: data)
         }

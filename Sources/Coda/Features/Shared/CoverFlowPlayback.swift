@@ -111,8 +111,8 @@ struct CoverFlowPlayButton: View {
         .buttonStyle(.plain)
         .accessibilityLabel(pauses ? "暂停" : "播放")
         .accessibilityIdentifier("coverFlowPlay")
-        .onReceive(PlayerService.shared.$isPlaying.removeDuplicates()) { isPlaying = $0 }
-        .onReceive(PlayerService.shared.$source.removeDuplicates()) { source = $0 }
-        .onReceive(PlayerService.shared.$currentTrack.map { $0?.id }.removeDuplicates()) { trackID = $0 }
+        .onReceive(PlayerService.shared.$isPlaying.removeDuplicates()) { if isPlaying != $0 { isPlaying = $0 } }
+        .onReceive(PlayerService.shared.$source.removeDuplicates()) { if source != $0 { source = $0 } }
+        .onReceive(PlayerService.shared.$currentTrack.map { $0?.id }.removeDuplicates()) { if trackID != $0 { trackID = $0 } }
     }
 }

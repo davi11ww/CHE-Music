@@ -100,9 +100,12 @@ struct AggregateHomeView: View {
         .panelRefresh(key: "aggregate-home:\(providerKey)") { force in
             // Not concurrent with the home load: library + liked for
             // every platform arriving in the same burst as the home
-            // modules saturated the main actor.
+            // modules saturated the main actor. 音乐库部分受诊断开关
+            // 控制，之前无条件 force 全平台刷新绕过了 gate。
             await model.load(force: force)
-            await mode.refresh(force: force)
+            if DiagFlags.libraryLoad {
+                await mode.refresh(force: force)
+            }
         }
     }
 

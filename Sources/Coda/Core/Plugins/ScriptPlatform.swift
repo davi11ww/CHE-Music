@@ -73,6 +73,7 @@ final class ScriptPlatform: MusicPlatform {
 
     func call(_ capability: String, _ member: String, _ arguments: JSONValue..., timeout: TimeInterval? = nil) async throws -> JSONValue {
         guard has(capability, member) else { throw MusicProviderError.unsupported }
+        DiagFlags.firstRequest(source: source.id, detail: "\(capability)/\(member)")
         if let sessionUpdate { await sessionUpdate.value }
         let value: JSONValue
         do {
@@ -91,6 +92,7 @@ final class ScriptPlatform: MusicPlatform {
     func checked(_ capability: String, _ member: String, _ arguments: JSONValue...) async throws -> JSONValue {
         let ticket = MusicProviderContext.shared.ticket
         guard has(capability, member) else { throw MusicProviderError.unsupported }
+        DiagFlags.firstRequest(source: source.id, detail: "\(capability)/\(member)")
         if let sessionUpdate { await sessionUpdate.value }
         let value: JSONValue
         do {

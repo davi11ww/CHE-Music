@@ -454,6 +454,7 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
     private var startsAtTop = false
     private var suspended = false
     private var restoring = false
+    private var restoreDeadline = Date.distantPast
     private var applying = false
     private var restoreScheduled = false
     private var settleWork: DispatchWorkItem?
@@ -499,7 +500,10 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
                 else if !self.suspended && !self.startsAtTop { self.offset = self.recorded(scroll) }
             },
             scroll.observe(\.contentSize, options: [.new]) { [weak self] _, _ in
-                if self?.restoring == true { self?.scheduleRestore() }
+                // applying 守卫：layoutIfNeeded 引发的 contentSize 变化
+                // 不能再 scheduleRestore 自激成布局环。
+                guard let self, !self.applying, self.restoring else { return }
+                self.scheduleRestore()
             },
             scroll.observe(\.bounds, options: [.new]) { [weak self] scroll, _ in
                 guard let self, !self.applying, !self.followLeadingInset(of: scroll) else { return }
@@ -563,12 +567,17 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
     }
 
     private func beginRestoring() {
+        // 冷启动在顶部（无保存位置）不需要 restoring 保护，跳过。
+        guard !startsAtTop else { restoring = false; return }
         restoring = true
+        // 硬截止：2s 后无论布局是否稳定都结束 restoring，不无限自激。
+        restoreDeadline = Date().addingTimeInterval(2)
         scheduleRestore()
     }
 
     private func scheduleRestore() {
-        guard !restoreScheduled, !suspended else { return }
+        guard !restoreScheduled, !suspended, !applying else { return }
+        guard Date() < restoreDeadline else { restoring = false; return }
         restoreScheduled = true
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }

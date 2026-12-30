@@ -69,7 +69,7 @@ private struct QishuiSceneShelf: View {
                 if let track { value.trackLine = "\(track.name)-\(track.artistNames)" }
                 return value
             }
-            .removeDuplicates()) { playback = $0 }
+            .removeDuplicates()) { if playback != $0 { playback = $0 } }
         .animation(.spring(response: 0.5, dampingFraction: 0.85), value: playback.mode)
     }
 

@@ -63,7 +63,7 @@ final class HomeDiscoveryModel: ObservableObject {
         var stillLoading = loadingSlots
         for slot in slots {
             if let fresh = server[slot] {
-                merged[slot] = fresh
+                merged[slot] = fresh.firstBatch
                 stillLoading.remove(slot)
             }
         }
@@ -93,7 +93,7 @@ final class HomeDiscoveryModel: ObservableObject {
             for await (slot, fresh) in group {
                 guard !Task.isCancelled, request == token,
                       binding == MusicProviderContext.shared.authenticationKey else { continue }
-                if let fresh { contents[slot] = fresh }
+                if let fresh { contents[slot] = fresh.firstBatch }
                 else { failures.insert(slot) }
                 loadingSlots.remove(slot)
             }
@@ -134,5 +134,16 @@ final class HomeDiscoveryModel: ObservableObject {
     /// Interleave regions so a full first page represents every available region.
     static func mergeSongs(_ groups: [[Track]], limit: Int) -> [Track] {
         HomeSongSuggestionSelection.select(groups, excluding: [], limit: limit)
+    }
+}
+
+extension HomeDiscoveryContent {
+    /// 首批上限：每模块先发布前 24 个歌单 / 30 首歌，渲染与转换
+    /// 不被整包拖住；更多内容进对应分区页按需加载。
+    var firstBatch: HomeDiscoveryContent {
+        switch self {
+        case .playlists(let values): return .playlists(Array(values.prefix(24)))
+        case .songs(let values): return .songs(Array(values.prefix(30)))
+        }
     }
 }

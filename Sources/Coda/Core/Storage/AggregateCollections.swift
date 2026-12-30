@@ -101,8 +101,18 @@ final class AggregateCollections: ObservableObject {
 
     /// Loads the platforms side by side; a slow one never holds back the rest.
     func refresh(force: Bool = false) async {
+        // 与音乐库加载同一个诊断开关：之前这里没 gate，开关关着
+        // 音乐库页一挂载（四页同挂）就全平台拉收藏。
+        guard DiagFlags.libraryLoad else {
+            DiagFlags.mark("收藏聚合加载跳过（音乐库加载开关关）")
+            return
+        }
+        if force {
+            PluginManager.shared.kickStaggeredActivation(reason: "手动刷新", initialDelay: 0, interval: 1.5)
+        }
         MusicAccountManager.shared.restoreInactiveSessions()
         let active = mode.providers
+        DiagFlags.mark("收藏聚合加载 平台=\(active.map(\.rawValue)) force=\(force)")
         let stale = libraries.filter { !active.contains($0.key) || mode.userID(of: $0.key) != $0.value.userID }
         if !stale.isEmpty {
             for provider in stale.keys { libraries[provider] = nil; gates[provider]?.invalidate() }
@@ -115,17 +125,30 @@ final class AggregateCollections: ObservableObject {
             var index = 0
             while index < min(2, active.count) {
                 let provider = active[index]; index += 1
-                group.addTask { await self.load(provider, force: force) }
+                group.addTask {
+                    await PlatformTimeout.run(seconds: 25, label: "\(provider.rawValue) 收藏") {
+                        await self.load(provider, force: force)
+                    }
+                }
             }
             while await group.next() != nil {
                 guard index < active.count, !Task.isCancelled else { continue }
                 let provider = active[index]; index += 1
-                group.addTask { await self.load(provider, force: force) }
+                group.addTask {
+                    await PlatformTimeout.run(seconds: 25, label: "\(provider.rawValue) 收藏") {
+                        await self.load(provider, force: force)
+                    }
+                }
             }
         }
     }
 
+    /// 全局限并发 2（与首页/音乐库共用）。
     func load(_ provider: MusicProvider, force: Bool = false) async {
+        await PlatformLoadGate.shared.withSlot { await loadUngated(provider, force: force) }
+    }
+
+    private func loadUngated(_ provider: MusicProvider, force: Bool) async {
         guard provider.supports(.collectionAlbums) || provider.supports(.collectionArtists),
               mode.providers.contains(provider), let userID = mode.userID(of: provider) else { return }
         let gate = gates[provider] ?? PanelRefreshGate()
@@ -152,13 +175,15 @@ final class AggregateCollections: ObservableObject {
         guard gate.accepts(ticket), mode.userID(of: provider) == userID else { return }
         var library = libraries[provider].flatMap { $0.userID == userID ? $0 : nil } ?? Library(userID: userID)
         var failure: Error?
+        // 首批上限：每平台收藏专辑/歌手先发布前 60，合并与渲染不被
+        // 几百条拖住（完整收藏在各平台自己的收藏页按需看）。
         switch results.0 {
-        case .success(let items): library.albums = items
+        case .success(let items): library.albums = Array(items.prefix(60))
         case .failure(let error): failure = error
         case nil: break
         }
         switch results.1 {
-        case .success(let items): library.artists = items
+        case .success(let items): library.artists = Array(items.prefix(60))
         case .failure(let error): failure = failure ?? error
         case nil: break
         }

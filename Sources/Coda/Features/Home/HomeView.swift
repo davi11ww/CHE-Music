@@ -163,29 +163,41 @@ final class HomeViewModel: ObservableObject {
         guard DiagFlags.exploreLoad else { return }
         await Task {
             let providers = providers.filter { $0.supports(.toplists) }
-            let key = providers.map(\.rawValue).joined(separator: "|") + ":\(MusicProviderContext.shared.ticket)"
-            guard let ticket = refreshGate.begin(key: key, lifetime: 1800, force: force) else { return }
-            var failed: Set<MusicProvider> = []
+            // 懒加载下平台逐个到达：非 force 只拉还没有榜单的新平台，
+            // 已有榜单的不因 key 变化整批重拉。
+            let targets = force ? providers
+                : providers.filter { toplistsByProvider[$0] == nil && !failedToplistProviders.contains($0) }
             toplistsByProvider = toplistsByProvider.filter { providers.contains($0.key) }
-            failedToplistProviders = []
             mixToplists(of: providers)
+            guard !targets.isEmpty else { return }
+            let key = targets.map(\.rawValue).joined(separator: "|") + ":\(MusicProviderContext.shared.ticket)"
+            guard let ticket = refreshGate.begin(key: key, lifetime: 1800, force: force) else { return }
+            var failed: Set<MusicProvider> = force ? [] : failedToplistProviders.intersection(providers)
+            failedToplistProviders = failed
             if toplists.isEmpty { loadingModules.insert(.toplists) } else { loadingModules.remove(.toplists) }
+            // 窗口 2 个平台，不再全部并行齐发。
             await withTaskGroup(of: (MusicProvider, [ToplistItem]?).self) { group in
-                for provider in providers {
+                var index = 0
+                @MainActor func addNext() {
+                    guard index < targets.count else { return }
+                    let provider = targets[index]; index += 1
                     group.addTask { @MainActor in
                         (provider, try? await MusicProviderContext.scope(provider) { try await fetch() })
                     }
                 }
+                addNext(); addNext()
                 for await (provider, charts) in group {
-                    guard refreshGate.accepts(ticket) else { continue }
-                    if let charts {
-                        toplistsByProvider[provider] = Self.leadingFirst(charts)
-                        mixToplists(of: providers)
-                        if !toplists.isEmpty { loadingModules.remove(.toplists) }
-                    } else {
-                        failed.insert(provider)
-                        failedToplistProviders = failed
+                    if refreshGate.accepts(ticket) {
+                        if let charts {
+                            toplistsByProvider[provider] = Self.leadingFirst(charts)
+                            mixToplists(of: providers)
+                            if !toplists.isEmpty { loadingModules.remove(.toplists) }
+                        } else {
+                            failed.insert(provider)
+                            failedToplistProviders = failed
+                        }
                     }
+                    addNext()
                 }
             }
             if refreshGate.isCurrent(ticket) { loadingModules.remove(.toplists) }
