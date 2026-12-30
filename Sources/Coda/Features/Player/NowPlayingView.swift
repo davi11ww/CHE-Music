@@ -52,6 +52,7 @@ struct NowPlayingView: View {
     #if os(iOS)
     @Environment(\.dismissNowPlayingAction) private var dismissNowPlayingAction
     @Environment(\.dismissNowPlayingThenAction) private var dismissNowPlayingThenAction
+    @Environment(\.scenePhase) private var scenePhase
     #endif
 
     @Environment(\.accessibilityReduceMotion) private var reducePlayerMotion
@@ -176,7 +177,15 @@ struct NowPlayingView: View {
             // KTV looks up a real MV for the song; no MV keeps the
             // motion cover as the picture.
             guard player.showNowPlaying else { return }
-            musicVideo.load(for: isKTVLyrics ? player.currentTrack : nil)
+            // Build 227 feedback #3: prefetch the MV lookup while the user is
+            // still on the normal player page (and on every track change), so
+            // entering KTV is a cache hit (URL ready in ~0 ms) instead of
+            // starting the multi-source search at KTV entry. Prefetch never
+            // changes what is displayed for another track.
+            musicVideo.prefetch(for: player.currentTrack)
+            if isKTVLyrics {
+                musicVideo.load(for: player.currentTrack)
+            }
         }
         #endif
         .onChange(of: player.currentTrack?.id) { _ in
@@ -309,10 +318,12 @@ struct NowPlayingView: View {
     }
 
     #if os(iOS)
-    /// KTV's ambient layer: the playing picture itself, blurred and
-    /// stretched over the entire screen, so the area above the MV, the
-    /// lyric/button half below it, and both safe areas are one continuous
-    /// blurred continuation of what is playing — never a solid band.
+    /// KTV's ambient layer: an AM-style **fluid gradient** backdrop (cover
+    /// colours → five slowly drifting soft glows + depth gradient, see
+    /// `KTVFluidBackdrop`) with the playing picture as a blurred, semi-opaque
+    /// continuation on top — never just one static Gaussian-blurred bitmap.
+    /// Everything is Core Animation on the render server: zero per-frame main
+    /// thread drawing, and the lyrics Metal renderer keeps its 120 Hz budget.
     @ViewBuilder
     private func ktvAmbientBackdrop(size: CGSize, immersive: Bool) -> some View {
         if isKTVLyrics {
@@ -321,6 +332,20 @@ struct NowPlayingView: View {
             // transparent at its layer's bounds, so a screen-sized
             // layer left a visible boundary where the blur ran out.
             ZStack {
+                // 1) Fluid gradient base: cover-derived 5-colour glow field
+                //    that drifts slowly (CA keyframes), crossfades on song /
+                //    cover change, and freezes under screen capture / Reduce
+                //    Motion without being removed.
+                KTVFluidBackdrop(
+                    colors: colors,
+                    artworkKey: currentArtworkURL?.absoluteString,
+                    active: player.showNowPlaying && scenePhase == .active,
+                    reduceMotion: reducePlayerMotion
+                )
+                .frame(width: size.width, height: size.height)
+                // 2) Blurred picture continuation on top at partial opacity so
+                //    the fluid glow shows through and the page reads as one
+                //    moving colour wash instead of a flat blur.
                 if let mvURL = musicVideo.videoURL {
                     // Rendered small, scaled up, then blurred: the
                     // blur pass costs a fraction of the full-screen
@@ -330,6 +355,8 @@ struct NowPlayingView: View {
                                          playing: player.isPlaying && player.showNowPlaying)
                         .frame(width: 144, height: 256)
                         .scaleEffect(max(size.width / 144, size.height / 256) * 1.35)
+                        .opacity(0.56)
+                        .animation(.easeInOut(duration: 0.6), value: mvURL)
                 } else if let cover = motionCover.cover {
                     LoopingVideo(url: cover.url,
                                  playing: player.isPlaying && player.showNowPlaying,
@@ -339,6 +366,8 @@ struct NowPlayingView: View {
                         .blur(radius: 16)
                         .drawingGroup()
                         .scaleEffect(max(size.width / 160, size.height / 213) * 1.35)
+                        .opacity(0.42)
+                        .animation(.easeInOut(duration: 0.6), value: cover.url)
                 } else if let artworkImage {
                     Image(platformImage: artworkImage)
                         .resizable()
@@ -347,19 +376,18 @@ struct NowPlayingView: View {
                         .blur(radius: 16)
                         .drawingGroup()
                         .scaleEffect(max(size.width / 160, size.height / 213) * 1.35)
+                        .opacity(0.42)
                 }
-                // One readability veil over the whole blurred picture,
-                // deepening toward the lyrics and controls. It spans the
-                // full height so there is no seam where it starts or ends.
-                // Deeper, calmer grade than a plain blurred cover:
-                // Apple Music's backdrop sits noticeably darker and
-                // less saturated, with the corners falling off, so
-                // white lyrics rest on it instead of competing.
-                LinearGradient(stops: [.init(color: .black.opacity(0.38), location: 0),
-                                       .init(color: .black.opacity(0.44), location: 0.45),
-                                       .init(color: .black.opacity(0.70), location: 1)],
+                // 3) One readability veil over the whole fluid + blurred
+                // picture, deepening toward the lyrics and controls. It spans
+                // the full height so there is no seam where it starts or ends.
+                // Lighter than build 227's pure-blur veil because the depth
+                // gradient now lives in the fluid layer itself.
+                LinearGradient(stops: [.init(color: .black.opacity(0.24), location: 0),
+                                       .init(color: .black.opacity(0.30), location: 0.45),
+                                       .init(color: .black.opacity(0.62), location: 1)],
                                startPoint: .top, endPoint: .bottom)
-                RadialGradient(colors: [.clear, .black.opacity(0.28)],
+                RadialGradient(colors: [.clear, .black.opacity(0.22)],
                                center: .center, startRadius: size.height * 0.32,
                                endRadius: size.height * 0.78)
             }
@@ -401,6 +429,7 @@ struct NowPlayingView: View {
                                      loops: false,
                                      aspectFill: false,
                                      headers: musicVideo.videoHeaders,
+                                     since: musicVideo.ktvEntryAt,
                                      onFailure: { Task { @MainActor in musicVideo.advanceCandidate() } })
                     .transition(.opacity)
             } else {

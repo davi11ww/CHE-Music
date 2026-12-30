@@ -126,13 +126,14 @@ struct MelismaLyricsColumn: View {
         if !overlayStyle {
             config.layout.focusPosition = 0.30
         }
-        // Gap-size based advance (LyricsGapTiming):
-        // - Small gap (< 3.0s): never enter early; conservative timeline holds
-        //   focus on the finished line until the next line's exact cue `start`.
-        // - Large gap (>= 3.0s, no upper bound): melismaLine inserts a single
-        //   invisible lead word starting at previousFinish + 0.25s so focus
-        //   moves to the next line and waits there while real syllables keep
-        //   their exact authored times.
+        // AM-matched advance (LyricsGapTiming, build 227 feedback):
+        // - After the previous line's last syllable ends and a real pause
+        //   begins (gap >= 0.45s, short pause or long interlude), an invisible
+        //   space lead word starting at min(prevFinish + 0.25, firstCue - 0.35)
+        //   moves focus to the next line so it waits on screen; real syllable
+        //   words keep their exact timestamps and sweep only from firstCue.
+        // - Contiguous singing (gap < 0.45s) gets no lead word and switches at
+        //   the next line's own first cue. Never switches before prevFinish.
         config.behavior.timing.isLeadInEnabled = false
         config.behavior.timing.bridgeShortGap = 0
         config.behavior.timing.advanceStrategy = .conservative
@@ -340,19 +341,42 @@ struct MelismaLyricsColumn: View {
 
     static func document(from lyrics: ParsedLyrics, title: String?) -> LyricsDocument {
         let timeline = lyrics.synchronizedLines
-        let groups: [LyricGroup] = timeline.enumerated().compactMap { index, line in
+        struct Entry {
+            let line: TimedLyricLine
+            let display: LyricLine?
+        }
+        // Build the displayed (non-empty) line list ONCE, then derive
+        // previous/next from that list. Build 227 used raw `timeline[index - 1]`
+        // while dropping empty lines with `compactMap`; a blank separator line
+        // made `previousFinish` read the wrong line (its syllables/line.time),
+        // which both mis-sized the gap and broke the first→second line case.
+        let entries: [Entry] = timeline.enumerated().compactMap { index, line in
             guard !line.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return nil
             }
             let display = lyrics.lines.indices.contains(index) ? lyrics.lines[index] : nil
-            let nextTime = timeline.indices.contains(index + 1) ? timeline[index + 1].time : nil
-            // previousFinish is THIS previous line's last syllable end
-            // (clamped to the immediately following line's authored cue
-            // `line.time` so stretched durations never swallow the gap).
-            let previousFinish = index > 0 ? Self.finishTime(of: timeline[index - 1], nextLineTime: line.time) : nil
+            return Entry(line: line, display: display)
+        }
+        let groups: [LyricGroup] = entries.enumerated().map { index, entry in
+            let line = entry.line
+            let next = entries.indices.contains(index + 1) ? entries[index + 1].line : nil
+            let nextTime = next?.time
+            // The TRUE cue of this line (first syllable start for AM / word
+            // timing, line timestamp for plain LRC). AM's line-level
+            // `line.time` can sit ~0.1–0.2 s before its first syllable, so
+            // clamping the previous line's finish to `line.time` both shrank a
+            // real pause to "no gap" and could jump before the previous
+            // syllable actually finished.
+            let currentCue = Self.firstCue(of: line)
+            let previous: TimedLyricLine? = index > 0 ? entries[index - 1].line : nil
+            // previousFinish is the PREVIOUS line's last syllable end (or
+            // start + duration for plain LRC), clamped to THIS line's first
+            // true cue so a stretched authored duration can never swallow a
+            // real pause — and never before the previous syllable ends.
+            let previousFinish = previous.map { Self.finishTime(of: $0, clampTo: currentCue) }
             let main = melismaLine(
                 from: line,
-                display: display,
+                display: entry.display,
                 nextLineTime: nextTime,
                 previousFinish: previousFinish
             )
@@ -369,11 +393,25 @@ struct MelismaLyricsColumn: View {
         )
     }
 
-    /// When a line is actually done being sung: the last syllable's
-    /// end when word timing exists (authored line durations often
-    /// stretch across the pause to the next cue), else the authored
-    /// duration.
-    private static func finishTime(of line: TimedLyricLine, nextLineTime: TimeInterval? = nil) -> TimeInterval {
+    /// True first sung timestamp of a line: the first syllable's start when
+    /// word timing exists (AM TTML / YRC / QRC), otherwise the line timestamp.
+    /// Deliberately NOT `line.time` for word-timed lines (AM line.time is line
+    /// level and can precede the first syllable).
+    static func firstCue(of line: TimedLyricLine) -> TimeInterval {
+        let start = max(0, line.time)
+        if let first = line.syllables.first {
+            return max(0, first.startTime)
+        }
+        return start
+    }
+
+    /// When a line is actually done being sung: the last syllable's end when
+    /// word timing exists (authored line durations often stretch across the
+    /// pause to the next cue), else `start + duration`. `clampTo` is the next
+    /// line's TRUE first cue (never its earlier line-level `time`): malformed
+    /// stretched durations are clamped there so they never fabricate overlap
+    /// or swallow a real pause; the result is never before `start`.
+    private static func finishTime(of line: TimedLyricLine, clampTo: TimeInterval? = nil) -> TimeInterval {
         let start = max(0, line.time)
         let rawEnd: TimeInterval
         if let syllableEnd = line.syllables.map(\.endTime).max() {
@@ -381,9 +419,8 @@ struct MelismaLyricsColumn: View {
         } else {
             rawEnd = start + max(0, line.duration ?? 0)
         }
-        // Clamp malformed stretched durations to the next cue so they never
-        // fabricate overlap or swallow a real pause.
-        return min(rawEnd, max(start, nextLineTime ?? rawEnd))
+        guard let clampTo, clampTo.isFinite else { return rawEnd }
+        return max(start, min(rawEnd, clampTo))
     }
 
     private static func melismaLine(
@@ -407,10 +444,15 @@ struct MelismaLyricsColumn: View {
                                       range: LyricRange(start, max(end, start)))]
             : words(from: line.syllables, furigana: display?.furigana)
         let firstCue = realWords.first?.range.start ?? start
-        // Explicit gap-size rule:
-        // gap >= 3.0s -> leadStart = previousFinish + 0.25 (no 3.5s upper cap);
-        // gap <  3.0s -> nil, line range starts at the real cue so focus never
-        // enters early.
+        // AM-matched advance rule (LyricsGapTiming, build 227 feedback):
+        // - ANY real pause after the previous line's last syllable
+        //   (gap >= 0.45s, short pause or long interlude alike) -> insert the
+        //   invisible space lead word so focus/scroll jumps to this line and
+        //   WAITS there. leadStart = min(prevFinish + 0.25, firstCue - 0.35),
+        //   never before prevFinish. Real words keep their exact authored
+        //   timestamps, so the visible sweep still starts only at firstCue.
+        // - Long interlude (>= 3.0s) therefore waits through the whole pause.
+        // - Contiguous singing (gap < 0.45s) -> nil: switch exactly at firstCue.
         let leadStart = LyricsGapTiming.leadStart(firstCue: firstCue, previousFinish: previousFinish)
         let rangeStart = leadStart ?? firstCue
         let range = LyricRange(rangeStart, max(end, firstCue))

@@ -99,7 +99,12 @@ extension MotionCoverFetcher {
         var out: [MVStreamCandidate] = []
         for id in ids.prefix(2) {
             var idCandidates: [MVStreamCandidate] = []
-            for rung in ["1080", "720", "480", "240"] {
+            // Build 227 #3: 720P first (fastest to start, phone-card sharp, easy
+            // hardware decode), then 1080/480/240 only as a fallback chain when
+            // a higher rung is unavailable. Each rung costs one 0.85s WeAPIGate
+            // slot, so stop at the FIRST rung that returns a playable URL instead
+            // of always paying for two rungs before starting playback.
+            for rung in ["720", "1080", "480", "240"] {
                 if let json = try? await WeAPI.call("song/enhance/play/mv/url", [
                     "id": id, "r": rung,
                 ], session: session), (json["code"] as? NSNumber)?.intValue == 200,
@@ -113,8 +118,7 @@ extension MotionCoverFetcher {
                         hasAudio: true, isPreview: false,
                         referer: "https://music.163.com/",
                         expiresAt: Date().addingTimeInterval(3_300).timeIntervalSince1970))
-                    // Two top tiers per MV is plenty alongside vkey/CDN retries.
-                    if idCandidates.count >= 2 { break }
+                    if !idCandidates.isEmpty { break }
                 }
             }
             if idCandidates.isEmpty,

@@ -47,12 +47,6 @@ struct AggregateHomeView: View {
             // longer report that it has scrolled away.
             VStack(alignment: .leading, spacing: HomeLayout.sectionSpacing) {
                 AppTabRootTitleHeader(pageGapBelow: HomeLayout.sectionSpacing + 8)
-                if !mode.browsingProviders.isEmpty {
-                    HomeCoverWall(coverURLs: model.ambientCoverURLs)
-                        .frame(height: 230)
-                        .padding(.horizontal, 0)
-                        .pageSection(kind: "home-cover-wall", estimatedHeight: 230)
-                }
                 PageSectionStack(spacing: HomeLayout.sectionSpacing) {
                     if mode.browsingProviders.isEmpty {
                         emptyPage
@@ -77,6 +71,28 @@ struct AggregateHomeView: View {
             .appTabRootTitleLift(pageTopPadding: phoneLayout.contentInset - 8)
             .padding(.bottom, phoneLayout.contentInset - 8)
             .frame(maxWidth: .infinity, alignment: .leading)
+            // Build 227 feedback: the cover wall is NO LONGER a separate
+            // hard-edged 230pt block between the title and 「专属精选推荐」.
+            // It is a feathered backdrop fused BEHIND the top of the page
+            // (title + featured row), in normal scroll-content coordinates:
+            // - .background is laid out behind the content, never participates
+            //   in the content flow, never overlaps hit-testing of the
+            //   featured scroll view;
+            // - HomeCoverWall itself is fully non-interactive
+            //   (.allowsHitTesting(false) + ConveyorTrackView
+            //   isUserInteractionEnabled = false) so featured horizontal pans
+            //   and taps pass straight through;
+            // - no scroll-offset parallax / drawingGroup / entrance animation
+            //   on the wall, so scrolling cannot re-trigger or double-offset
+            //   the conveyor (build 224 ghosting regression stays fixed).
+            .background(alignment: .top) {
+                if !mode.browsingProviders.isEmpty {
+                    HomeCoverWall(coverURLs: model.ambientCoverURLs)
+                        .frame(maxWidth: .infinity)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
 
         }
         .environment(\.denseTrackRows, true)

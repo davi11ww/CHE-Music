@@ -27,7 +27,11 @@ final class MusicVideoModel: ObservableObject {
     /// Non-nil only when showing a short preview fallback (never a full MV).
     @Published private(set) var previewBadgeText: String?
 
-    private struct CacheEntry {
+    /// Timestamp of the most recent KTV entry (or track change while KTV is
+    /// shown). Used for the end-to-end "enter KTV → first frame visible" log.
+    private(set) var ktvEntryAt: CFTimeInterval = CACurrentMediaTime()
+
+    struct CacheEntry {
         let candidates: [MVStreamCandidate]
         let fetchedAt: Date
     }
@@ -39,8 +43,29 @@ final class MusicVideoModel: ObservableObject {
     private var secondChanceInFlightFor: String?
     private var lastExhaustedReloadAt = Date.distantPast
 
+    // Build 227 feedback #3 — streaming lookup state.
+    /// One lookup task per track key (shared by prefetch + KTV load).
+    private var lookupTasks: [String: Task<Void, Never>] = [:]
+    /// Latest progressive result per key, so a `load` arriving mid-lookup can
+    /// immediately show what prefetch already found.
+    private var progressByKey: [String: MVLookupProgress] = [:]
+    private var startedAtByKey: [String: CFTimeInterval] = [:]
+    private var firstCandidateLoggedKeys: Set<String> = []
+
     private static func key(_ track: Track) -> String {
         "\(track.provider.rawValue)|\(track.name)|\(track.artistNames)"
+    }
+
+    /// Warm the MV lookup in the background while the user is on the normal
+    /// player page (or while a track changes), so entering KTV is an instant
+    /// cache/progress hit instead of paying the multi-source search there.
+    /// Never touches the currently displayed MV / UI state.
+    func prefetch(for track: Track?) {
+        guard let track else { return }
+        let k = Self.key(track)
+        if let hit = cache[k], Date().timeIntervalSince(hit.fetchedAt) < Self.cacheTTL { return }
+        guard lookupTasks[k] == nil else { return }
+        startLookup(track: track, key: k, reason: "预取")
     }
 
     func load(for track: Track?) {
@@ -53,43 +78,127 @@ final class MusicVideoModel: ObservableObject {
             return
         }
         let k = Self.key(track)
-        if currentTrack.map(Self.key) == k, lookupFinished || videoURL != nil { return }
+        if currentTrack.map(Self.key) == k, lookupFinished || videoURL != nil {
+            // Re-entering KTV on the same track: keep the already-loaded MV
+            // (no refetch), only restart the end-to-end first-frame stopwatch.
+            ktvEntryAt = CACurrentMediaTime()
+            return
+        }
+        // KTV was just entered (or the track changed while in KTV): start the
+        // end-to-end "KTV entry → first frame" stopwatch here.
+        ktvEntryAt = CACurrentMediaTime()
         currentTrack = track
         failedCandidateURLs = []
         if let hit = cache[k], Date().timeIntervalSince(hit.fetchedAt) < Self.cacheTTL {
             candidateIndex = 0
             apply(hit.candidates, chosen: hit.candidates.first)
+            lookupFinished = true
+            let chosen = hit.candidates.first
+            RunLog.info(.playback, String(format: "KTV MV 缓存命中 取流=0.00s 候选=%d 首选=%@ %@ %@",
+                                          hit.candidates.count, chosen?.sourceName ?? "-",
+                                          chosen?.qualityLabel ?? "-",
+                                          chosen?.isPreview == true ? "[预览片段]" : "[全长]"))
             if isPreviewOnly { scheduleFullMVSecondChance(track: track, trackKey: k) }
             return
         }
         candidates = []
         apply([], chosen: nil)
         lookupFinished = false
-        runLookup(track: track, requestedKey: k, cacheResult: true, reason: "首轮多源并发")
+        if startedAtByKey[k] == nil { startedAtByKey[k] = CACurrentMediaTime() }
+        if let progress = progressByKey[k] {
+            // Prefetch already produced something (maybe still running).
+            absorb(progress, for: k, track: track)
+        }
+        if lookupTasks[k] == nil {
+            startLookup(track: track, key: k, reason: "首轮多源并发流式")
+        }
     }
 
-    private func runLookup(track: Track, requestedKey: String, cacheResult: Bool, reason: String) {
-        Task { [weak self] in
-            let list = await MusicVideoLookup.candidates(for: track)
-            guard let self, self.currentTrack.map(Self.key) == requestedKey else { return }
-            if cacheResult {
-                self.cache[requestedKey] = CacheEntry(candidates: list, fetchedAt: Date())
+    private func startLookup(track: Track, key: String, reason: String) {
+        let started = CACurrentMediaTime()
+        startedAtByKey[key] = started
+        progressByKey[key] = nil
+        RunLog.info(.playback, "KTV MV 取流开始(\(reason)) track=\(track.name)")
+        lookupTasks[key] = Task { [weak self] in
+            let final = await MusicVideoLookup.candidates(for: track) { [weak self] progress in
+                guard let self else { return }
+                self.absorb(progress, for: key, track: track)
             }
-            // When re-running for full MV, keep previously working candidates as tail fallback.
-            let merged = list + self.candidates.filter { old in !list.contains(where: { $0.url == old.url }) }
-            let chosen = merged.first(where: { !self.failedCandidateURLs.contains($0.url) })
-            self.candidateIndex = chosen.flatMap { c in merged.firstIndex(where: { $0.url == c.url }) } ?? 0
-            self.apply(merged, chosen: chosen)
-            let fullCount = merged.filter { !$0.isPreview }.count
-            let previewCount = merged.filter { $0.isPreview }.count
-            if let chosen {
-                RunLog.info(.playback, "KTV MV \(reason) 命中：\(chosen.isPreview ? "仅预览片段" : "全长MV") 共\(merged.count)候选(全长\(fullCount)/预览\(previewCount)) 首选=\(chosen.sourceName) \(chosen.qualityLabel) HLS=\(chosen.isHLS) url=\(chosen.url.host ?? "")")
-            } else {
-                RunLog.info(.playback, "KTV MV \(reason) 未匹配到可播地址 track=\(track.name)")
+            guard let self else { return }
+            self.lookupTasks[key] = nil
+            self.finishLookup(final, for: key, track: track, started: started)
+        }
+    }
+
+    /// Applies a progressive lookup snapshot. Full-length candidates always
+    /// precede previews (the lookup holds previews back until every full-MV
+    /// source has finished), so the first candidate ever applied is full MV
+    /// whenever one exists anywhere.
+    private func absorb(_ progress: MVLookupProgress, for key: String, track: Track) {
+        progressByKey[key] = progress
+        guard currentTrack.map(Self.key) == key else { return }
+        let list = progress.candidates
+        let now = CACurrentMediaTime()
+        let elapsed = now - (startedAtByKey[key] ?? now)
+
+        if videoURL == nil {
+            guard let chosen = list.first(where: { !failedCandidateURLs.contains($0.url) }) else { return }
+            candidateIndex = list.firstIndex(where: { $0.url == chosen.url }) ?? 0
+            apply(list, chosen: chosen)
+            if firstCandidateLoggedKeys.insert(key).inserted {
+                let fullCount = list.filter { !$0.isPreview }.count
+                let previewCount = list.filter { $0.isPreview }.count
+                RunLog.info(.playback, String(format: "KTV MV 流式首候选 取流耗时=%.2fs 候选=%d(全长%d/预览%d) 首选=%@ %@ %@",
+                                              elapsed, list.count, fullCount, previewCount, chosen.sourceName,
+                                              chosen.qualityLabel, chosen.isPreview ? "[预览片段]" : "[全长]"))
             }
-            if chosen?.isPreview == true {
-                self.scheduleFullMVSecondChance(track: track, trackKey: requestedKey)
+            if chosen.isPreview {
+                scheduleFullMVSecondChance(track: track, trackKey: key)
             }
+            return
+        }
+
+        // Currently showing a labelled preview: upgrade the instant a full MV
+        // streams in from a late source (e.g. YouTube fallback).
+        if isPreviewOnly, let full = list.first(where: { !$0.isPreview && !failedCandidateURLs.contains($0.url) }) {
+            candidateIndex = list.firstIndex(where: { $0.url == full.url }) ?? 0
+            apply(list, chosen: full)
+            RunLog.info(.playback, String(format: "KTV MV 流式升级为全长 MV 取流耗时=%.2fs 来源=%@ %@",
+                                          elapsed, full.sourceName, full.qualityLabel))
+            return
+        }
+
+        // Already playing a full MV: never swap the picture mid-play. Just
+        // refresh the candidate order so late sources become fallbacks.
+        guard let currentURL = videoURL else { return }
+        if list != candidates {
+            candidates = list
+            if let idx = list.firstIndex(where: { $0.url == currentURL }) {
+                candidateIndex = idx
+            }
+        }
+    }
+
+    private func finishLookup(_ final: [MVStreamCandidate], for key: String, track: Track, started: CFTimeInterval) {
+        cache[key] = CacheEntry(candidates: final, fetchedAt: Date())
+        let progress = MVLookupProgress(candidates: final, isFinal: true)
+        progressByKey[key] = progress
+        let elapsed = CACurrentMediaTime() - started
+        guard currentTrack.map(Self.key) == key else {
+            RunLog.info(.playback, String(format: "KTV MV 预取完成 耗时=%.2fs 候选=%d track=%@",
+                                          elapsed, final.count, track.name))
+            return
+        }
+        absorb(progress, for: key, track: track)
+        if videoURL == nil {
+            lookupFinished = true
+            RunLog.info(.playback, String(format: "KTV MV 取流完成 未匹配到可播地址 耗时=%.2fs track=%@",
+                                          elapsed, track.name))
+        } else if candidates.indices.contains(candidateIndex) {
+            let chosen = candidates[candidateIndex]
+            RunLog.info(.playback, String(format: "KTV MV 取流完成 耗时=%.2fs 候选=%d 当前=%@ %@ %@",
+                                          elapsed, final.count, chosen.sourceName, chosen.qualityLabel,
+                                          chosen.isPreview ? "[预览片段]" : "[全长]"))
         }
     }
 
@@ -129,13 +238,24 @@ final class MusicVideoModel: ObservableObject {
         guard let track = currentTrack else { return }
         let requestedKey = Self.key(track)
         cache[requestedKey] = nil
+        progressByKey[requestedKey] = nil
         failedCandidateURLs.removeAll()
         lookupFinished = false
-        let list = await MusicVideoLookup.candidates(for: track)
+        lookupTasks[requestedKey]?.cancel()
+        lookupTasks[requestedKey] = nil
+        firstCandidateLoggedKeys.remove(requestedKey)
+        // Drop the failed URL first so the first fresh candidate is applied
+        // (otherwise `absorb` would only refresh the candidate list).
+        apply([], chosen: nil)
+        let started = CACurrentMediaTime()
+        startedAtByKey[requestedKey] = started
+        RunLog.info(.playback, "KTV MV 重新取流 track=\(track.name)")
+        let list = await MusicVideoLookup.candidates(for: track) { [weak self] progress in
+            guard let self else { return }
+            self.absorb(progress, for: requestedKey, track: track)
+        }
         guard currentTrack.map(Self.key) == requestedKey else { return }
-        cache[requestedKey] = CacheEntry(candidates: list, fetchedAt: Date())
-        candidateIndex = 0
-        apply(list, chosen: list.first)
+        finishLookup(list, for: requestedKey, track: track, started: started)
         if isPreviewOnly { scheduleFullMVSecondChance(track: track, trackKey: requestedKey) }
     }
 
@@ -202,6 +322,9 @@ struct SyncedMusicVideoView: UIViewRepresentable {
     /// `true` = fill & crop; `false` = native aspect ratio letterbox (KTV full MV).
     var aspectFill = true
     var headers: [String: String] = [:]
+    /// CACurrentMediaTime when KTV was entered / the track changed in KTV;
+    /// used only for the end-to-end "enter KTV → first frame visible" log.
+    var since: CFTimeInterval = CACurrentMediaTime()
     var onFailure: () -> Void = {}
 
     func makeUIView(context: Context) -> PlayerLayerView {
@@ -210,7 +333,7 @@ struct SyncedMusicVideoView: UIViewRepresentable {
         view.loops = loops
         view.aspectFill = aspectFill
         view.onFailure = onFailure
-        view.load(url: url, headers: headers)
+        view.load(url: url, headers: headers, since: since)
         view.playing = playing
         return view
     }
@@ -221,7 +344,7 @@ struct SyncedMusicVideoView: UIViewRepresentable {
         view.aspectFill = aspectFill
         view.onFailure = onFailure
         if view.loadedURL != url || view.loadedHeaders != headers {
-            view.load(url: url, headers: headers)
+            view.load(url: url, headers: headers, since: since)
         }
         view.playing = playing
     }
@@ -244,10 +367,22 @@ struct SyncedMusicVideoView: UIViewRepresentable {
         var onFailure: () -> Void = {}
         private var ownsSharedPlayer = false
         private var endObserver: NSObjectProtocol?
+        private var readyObservation: NSKeyValueObservation?
+        private var firstFrameObservation: NSKeyValueObservation?
         private var healthTimer: Timer?
         private var urlStartedAt = CACurrentMediaTime()
+        private var sinceRequest: CFTimeInterval = 0
+        private var firstFrameLogged = false
+        private var initialSeekDone = false
         private var lastDriftSeekAt: CFTimeInterval = 0
         private var reportedFailureForURL = false
+
+        /// Fast first frame: only ask AVPlayer to prebuffer ~1.2 s before it is
+        /// allowed to start (the old 12 s hint delayed first frame on every
+        /// network). Once the item is ready we raise it to 12 s so long MVs
+        /// still ride through brief network dips.
+        private static let startupBufferSeconds: TimeInterval = 1.2
+        private static let steadyBufferSeconds: TimeInterval = 12.0
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -264,24 +399,30 @@ struct SyncedMusicVideoView: UIViewRepresentable {
             playerLayer.videoGravity = aspectFill ? .resizeAspectFill : .resizeAspect
         }
 
-        func load(url: URL, headers: [String: String] = [:]) {
+        func load(url: URL, headers: [String: String] = [:], since: CFTimeInterval = 0) {
             releasePlayer()
             loadedURL = url
             loadedHeaders = headers
             applyGravity()
             urlStartedAt = CACurrentMediaTime()
+            sinceRequest = since > 0 ? since : urlStartedAt
+            firstFrameLogged = false
+            initialSeekDone = false
             lastDriftSeekAt = 0
             reportedFailureForURL = false
             let entry: (player: AVPlayer, layers: Int)
             if let existing = Self.sharedPlayers[url] {
                 entry = (existing.player, existing.layers + 1)
             } else {
-                var options: [String: Any] = ["AVURLAssetPreferPreciseDurationAndTimingKey": true]
+                // Do NOT request precise duration/timing: it forces extra moov
+                // parsing and delays `readyToPlay` on progressive MP4 MVs.
+                var options: [String: Any] = [:]
                 if !headers.isEmpty { options["AVURLAssetHTTPHeaderFieldsKey"] = headers }
-                let asset = AVURLAsset(url: url, options: options)
+                let asset = AVURLAsset(url: url, options: options.isEmpty ? nil : options)
                 let item = AVPlayerItem(asset: asset)
-                // Prebuffer ~12 s ahead: long MVs do not stall on brief network dips.
-                item.preferredForwardBufferDuration = 12
+                // Small startup buffer for a fast first frame; raised to 12 s
+                // as soon as the item is ready (see readyObservation below).
+                item.preferredForwardBufferDuration = Self.startupBufferSeconds
                 entry = (AVPlayer(playerItem: item), 1)
             }
             Self.sharedPlayers[url] = entry
@@ -303,6 +444,24 @@ struct SyncedMusicVideoView: UIViewRepresentable {
                 self.playerRef?.seek(to: .zero)
                 self.applyPlayback()
             }
+            if let item = player.currentItem {
+                readyObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+                    guard item.status == .readyToPlay else { return }
+                    DispatchQueue.main.async { self?.handleItemReady(item) }
+                }
+                // If a shared (pre-warmed) player is already ready, apply the
+                // steady buffer + initial sync seek right away.
+                if item.status == .readyToPlay {
+                    handleItemReady(item)
+                }
+            }
+            // First-frame signal: AVPlayerLayer.isReadyForDisplay flips to true
+            // when the first decoded video frame is on screen.
+            firstFrameObservation = playerLayer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] layer, _ in
+                guard layer.isReadyForDisplay else { return }
+                DispatchQueue.main.async { self?.logFirstFrameIfNeeded() }
+            }
+            if playerLayer.isReadyForDisplay { logFirstFrameIfNeeded() }
             let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
                 self?.checkHealth()
             }
@@ -313,6 +472,34 @@ struct SyncedMusicVideoView: UIViewRepresentable {
 
         private var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
         private var playerRef: AVPlayer? { playerLayer.player }
+
+        private func handleItemReady(_ item: AVPlayerItem) {
+            guard item === playerRef?.currentItem else { return }
+            if item.preferredForwardBufferDuration != Self.steadyBufferSeconds {
+                item.preferredForwardBufferDuration = Self.steadyBufferSeconds
+            }
+            guard !initialSeekDone, !loops else { return }
+            initialSeekDone = true
+            let target = positionProvider()
+            guard target > 1.5, target.isFinite else { return }
+            let current = item.currentTime().seconds
+            if !current.isFinite || abs(current - target) > 1.0 {
+                let tolerance = CMTime(seconds: 0.05, preferredTimescale: 600)
+                playerRef?.seek(to: CMTime(seconds: max(0, target), preferredTimescale: 600),
+                                toleranceBefore: tolerance, toleranceAfter: tolerance)
+            }
+            if playing { playerRef?.play() }
+        }
+
+        private func logFirstFrameIfNeeded() {
+            guard !firstFrameLogged, let url = loadedURL else { return }
+            firstFrameLogged = true
+            let now = CACurrentMediaTime()
+            let boot = now - urlStartedAt
+            let total = now - sinceRequest
+            RunLog.info(.playback, String(format: "KTV MV 首帧可见 起播耗时=%.2fs 进KTV总耗时=%.2fs 画幅=%@ host=%@",
+                                          boot, total, aspectFill ? "fill" : "aspect", url.host ?? "-"))
+        }
 
         private func applyPlayback() {
             guard let player = playerRef else { return }
@@ -361,6 +548,10 @@ struct SyncedMusicVideoView: UIViewRepresentable {
         private func releasePlayer() {
             healthTimer?.invalidate()
             healthTimer = nil
+            readyObservation?.invalidate()
+            readyObservation = nil
+            firstFrameObservation?.invalidate()
+            firstFrameObservation = nil
             if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
             endObserver = nil
             playerLayer.player = nil
@@ -408,6 +599,7 @@ final class KTVAmbientFrameSampler {
     private var observedItem: AVPlayerItem?
     private var output: AVPlayerItemVideoOutput?
     private var lastSampleTime: CFTimeInterval = 0
+    private var startedAt: CFTimeInterval = 0
     private var sourceURL: URL?
     private let workQueue = DispatchQueue(label: "coda.ktv.mv.ambient.sample", qos: .utility)
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
@@ -418,6 +610,7 @@ final class KTVAmbientFrameSampler {
         stop()
         sourceURL = url
         targetImageView = imageView
+        startedAt = CACurrentMediaTime()
         let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 4, maximum: 10, preferred: 8)
         link.add(to: .main, forMode: .common)
@@ -438,6 +631,11 @@ final class KTVAmbientFrameSampler {
 
     @objc private func tick(_ link: CADisplayLink) {
         guard let url = sourceURL else { return }
+        let now = CACurrentMediaTime()
+        // Don't attach AVPlayerItemVideoOutput during the first ~0.6 s of MV
+        // startup: it forces extra pixel-buffer copies on the critical path
+        // while AVPlayer is still producing its first frames.
+        guard now - startedAt >= 0.6 else { return }
         // Reuse ONLY the foreground card's shared player (no second decoder).
         guard let player = SyncedMusicVideoView.PlayerLayerView.sharedPlayer(for: url) else { return }
         weakPlayer = player
@@ -450,7 +648,6 @@ final class KTVAmbientFrameSampler {
             Task { @MainActor in ScreenCaptureMonitor.shared.noteApplied("MV氛围底采样", detail) }
         }
         let interval: CFTimeInterval = capturedNow ? 0.35 : (1.0 / 8.0)
-        let now = CACurrentMediaTime()
         guard now - lastSampleTime >= interval, !sampling,
               let item = player.currentItem, item.status == .readyToPlay else { return }
         lastSampleTime = now
@@ -535,6 +732,13 @@ struct KTVAmbientMVBackdrop: UIViewRepresentable {
     }
 }
 
+/// One progressive snapshot of MV lookup results. `isFinal == false` means
+/// some branch (e.g. YouTube fallback) is still running.
+struct MVLookupProgress: Sendable {
+    let candidates: [MVStreamCandidate]
+    let isFinal: Bool
+}
+
 enum MusicVideoLookup {
     struct Result {
         let url: URL
@@ -551,15 +755,16 @@ enum MusicVideoLookup {
                       qualityLabel: first.qualityLabel, sourceName: first.sourceName)
     }
 
-    static func candidates(for track: Track, knownVID: String? = nil, neteaseMVID: Int = 0) async -> [MVStreamCandidate] {
+    static func candidates(for track: Track, knownVID: String? = nil, neteaseMVID: Int = 0,
+                           onProgress: (@MainActor @Sendable (MVLookupProgress) -> Void)? = nil) async -> [MVStreamCandidate] {
         let mvid = neteaseMVID > 0 ? neteaseMVID : track.mvID
         return await candidates(title: track.name, artist: track.artistNames, duration: track.duration,
-                                neteaseMVID: mvid, track: track, knownVID: knownVID)
+                                neteaseMVID: mvid, track: track, knownVID: knownVID, onProgress: onProgress)
     }
 
     static func candidates(forMVFeed item: MVFeedItem) async -> [MVStreamCandidate] {
         await candidates(title: item.title, artist: item.artist, duration: item.duration,
-                         neteaseMVID: item.neteaseID ?? 0, track: nil, knownVID: item.vid)
+                         neteaseMVID: item.neteaseID ?? 0, track: nil, knownVID: item.vid, onProgress: nil)
     }
 
     /// Bounded timeout helper using its OWN local task group (never captures an
@@ -579,32 +784,109 @@ enum MusicVideoLookup {
         }
     }
 
+    private enum LookupBranchKind: Sendable { case full, preview }
+
+    private struct LookupBranchOutcome: Sendable {
+        let kind: LookupBranchKind
+        let source: String
+        let list: [MVStreamCandidate]
+        let elapsed: TimeInterval
+    }
+
     static func candidates(title: String, artist: String, duration: TimeInterval,
-                           neteaseMVID: Int, track: Track?, knownVID: String?) async -> [MVStreamCandidate] {
+                           neteaseMVID: Int, track: Track?, knownVID: String?,
+                           onProgress: (@MainActor @Sendable (MVLookupProgress) -> Void)? = nil) async -> [MVStreamCandidate] {
         var fullList: [MVStreamCandidate] = []
         var previewList: [MVStreamCandidate] = []
+        // QQ + NetEase are full-MV sources. Apple is preview-only.
+        var fullPending = 2
+        var appleDone = false
+        var youtubeStarted = false
+        var lastEmitted: [MVStreamCandidate] = []
+        let startedAt = CACurrentMediaTime()
 
-        // Every branch carries its own timeout above.
-        async let qqList: [MVStreamCandidate] = await withTimeout(seconds: 6.5) {
-            await qqCandidates(title: title, artist: artist, duration: duration, track: track, knownVID: knownVID)
-        } ?? []
-        async let neteaseList: [MVStreamCandidate] = await withTimeout(seconds: 6.5) {
-            let fetcher = MotionCoverFetcher(session: MotionCoverFetcher.defaultSession)
-            return await fetcher.neteaseMVCandidates(title: title, artist: artist, duration: duration, mvid: neteaseMVID)
-        } ?? []
-        async let appleList: [MVStreamCandidate] = await withTimeout(seconds: 4.5) {
-            await appleMVPreviews(title: title, artist: artist)
-        } ?? []
-        let branches = await (qqList, neteaseList, appleList)
-        fullList = branches.0 + branches.1
-        previewList = branches.2
-
-        var result = Self.rank(fullList, previews: previewList)
-        if !result.contains(where: { !$0.isPreview && $0.hasAudio }) {
-            let yt = await youtubeFallback(title: title, artist: artist)
-            result.append(contentsOf: yt)
+        func emitProgress(final: Bool) async {
+            // Previews are surfaced only when:
+            //  • lookup is fully finished, OR
+            //  • Apple previews arrived, no full MV has arrived yet, and both
+            //    QQ + NetEase have finished without one (at that point only
+            //    a YouTube fallback may still be running — weak/rare tracks
+            //    still start a clearly labelled preview instead of waiting on
+            //    YouTube, and upgrade to full if YouTube returns one).
+            // This guarantees a real full MV always wins the first frame when
+            // any QQ/NetEase source has one — no preview flash while a full
+            // source is still in flight.
+            let onlyYouTubePending = fullPending == (youtubeStarted ? 1 : 0)
+            let allowPreviews = final || (appleDone && fullList.isEmpty && onlyYouTubePending)
+            let snapshot = rank(fullList, previews: allowPreviews ? previewList : [])
+            if final || snapshot != lastEmitted {
+                lastEmitted = snapshot
+                await onProgress?(MVLookupProgress(candidates: snapshot, isFinal: final))
+            }
         }
-        return result
+
+        await withTaskGroup(of: LookupBranchOutcome.self) { group in
+            group.addTask {
+                let t0 = CACurrentMediaTime()
+                let list = await withTimeout(seconds: 5.0) {
+                    await qqCandidates(title: title, artist: artist, duration: duration, track: track, knownVID: knownVID)
+                } ?? []
+                return LookupBranchOutcome(kind: .full, source: "qq", list: list, elapsed: CACurrentMediaTime() - t0)
+            }
+            group.addTask {
+                let t0 = CACurrentMediaTime()
+                let list = await withTimeout(seconds: 5.5) {
+                    let fetcher = MotionCoverFetcher(session: MotionCoverFetcher.defaultSession)
+                    return await fetcher.neteaseMVCandidates(title: title, artist: artist, duration: duration, mvid: neteaseMVID)
+                } ?? []
+                return LookupBranchOutcome(kind: .full, source: "netease", list: list, elapsed: CACurrentMediaTime() - t0)
+            }
+            group.addTask {
+                let t0 = CACurrentMediaTime()
+                let list = await withTimeout(seconds: 3.5) {
+                    await appleMVPreviews(title: title, artist: artist)
+                } ?? []
+                return LookupBranchOutcome(kind: .preview, source: "apple", list: list, elapsed: CACurrentMediaTime() - t0)
+            }
+
+            // Results are consumed in COMPLETION order: the fastest source
+            // starts playback without waiting for slower/timed-out branches.
+            for await outcome in group {
+                switch outcome.kind {
+                case .full:
+                    fullPending = max(0, fullPending - 1)
+                    fullList.append(contentsOf: outcome.list)
+                    let fullCount = outcome.list.filter { !$0.isPreview }.count
+                    RunLog.info(.playback, String(format: "KTV MV 分支返回 来源=%@ 耗时=%.2fs 候选=%d 全长=%d",
+                                                  outcome.source, outcome.elapsed, outcome.list.count, fullCount))
+                    await emitProgress(final: false)
+                    let hasValidFull = fullList.contains { !$0.isPreview && $0.hasAudio && !$0.isExpired() }
+                    if fullPending == 0, !hasValidFull, !youtubeStarted {
+                        youtubeStarted = true
+                        fullPending += 1
+                        group.addTask {
+                            let t0 = CACurrentMediaTime()
+                            let list = await youtubeFallback(title: title, artist: artist)
+                            return LookupBranchOutcome(kind: .full, source: "youtube", list: list, elapsed: CACurrentMediaTime() - t0)
+                        }
+                    }
+                case .preview:
+                    appleDone = true
+                    previewList = outcome.list
+                    RunLog.info(.playback, String(format: "KTV MV 分支返回 来源=apple 耗时=%.2fs 候选=%d(预览)",
+                                                  outcome.elapsed, outcome.list.count))
+                    await emitProgress(final: false)
+                }
+            }
+        }
+
+        let finalList = rank(fullList, previews: previewList)
+        await onProgress?(MVLookupProgress(candidates: finalList, isFinal: true))
+        RunLog.info(.playback, String(format: "KTV MV 全部分支完成 总耗时=%.2fs 全长=%d 预览=%d",
+                                      CACurrentMediaTime() - startedAt,
+                                      finalList.filter { !$0.isPreview }.count,
+                                      finalList.filter { $0.isPreview }.count))
+        return finalList
     }
 
     /// Full-length MVs ALWAYS outrank preview clips. Among full MVs, QQ CDN is
@@ -727,23 +1009,38 @@ enum MusicVideoLookup {
         }
 
         if out.isEmpty {
+            let searchStarted = CACurrentMediaTime()
             if mids.isEmpty, let searched = await qqPluginSearchMids(title: title, artist: artist, duration: duration) {
                 for mid in searched { addMid(mid) }
             }
-            for mid in mids.prefix(3) {
-                if let vid = await qqTrackMVID(songMid: mid, expectedTitle: title) {
-                    let streams = await qqStreams(vid: vid)
-                    if !streams.isEmpty { out.append(contentsOf: streams); break }
-                }
+            let searchElapsed = CACurrentMediaTime() - searchStarted
+            var uniqueMids: [String] = []
+            for mid in mids where !uniqueMids.contains(mid) {
+                uniqueMids.append(mid)
+                if uniqueMids.count >= 2 { break }
             }
-        }
-
-        if out.isEmpty, let searched = await qqPluginSearchMids(title: title, artist: artist, duration: duration) {
-            for mid in searched.prefix(2) {
-                if let vid = await qqTrackMVID(songMid: mid, expectedTitle: title) {
-                    let streams = await qqStreams(vid: vid)
-                    if !streams.isEmpty { out.append(contentsOf: streams); break }
+            RunLog.info(.playback, String(format: "KTV MV QQ 中点检索 耗时=%.2fs mid数=%d", searchElapsed, uniqueMids.count))
+            if !uniqueMids.isEmpty {
+                // Resolve up to 2 mids concurrently (get_song_detail + GetMvUrls
+                // per mid); first non-empty stream list wins and cancels the other.
+                let resolved = await withTaskGroup(of: [MVStreamCandidate].self) { group in
+                    for mid in uniqueMids {
+                        group.addTask {
+                            guard let vid = await MusicVideoLookup.qqTrackMVID(songMid: mid, expectedTitle: title) else { return [] }
+                            return await MusicVideoLookup.qqStreams(vid: vid)
+                        }
+                    }
+                    var best: [MVStreamCandidate] = []
+                    for await streams in group {
+                        if !streams.isEmpty {
+                            best = streams
+                            group.cancelAll()
+                            break
+                        }
+                    }
+                    return best
                 }
+                out.append(contentsOf: resolved)
             }
         }
         return MVStreamCatalog.deduplicated(out)

@@ -704,15 +704,28 @@ private final class CoverWallImageHub: ObservableObject {
     }
 }
 
-/// Top cover wall banner — sits in the home content flow (NOT behind featured
-/// cards in ScrollView.background, so it never overlaps featured or gets cut
-/// by parallax). `scrollOffset` is accepted for source compatibility and
-/// intentionally ignored: no scroll-driven offset/opacity on the wall, which
-/// together with the old SwiftUI spring + conveyor double-offset caused
-/// misalignment and ghosting while scrolling.
+/// Top cover wall — a **feathered backdrop fused behind the home page**, not
+/// its own hard-edged block (build 227 feedback):
+/// - `AggregateHomeView` mounts it with `.background(alignment: .top)` behind
+///   the title + 「专属精选推荐」 row at 320pt height, so the wall scrolls with
+///   the page content as part of the backdrop (no scroll-offset parallax, no
+///   drawingGroup, no double transform — the build 224 scroll ghosting fix is
+///   kept).
+/// - A two-axis soft alpha mask dissolves top/bottom/left/right edges into
+///   the page background; there is no visible rectangle boundary.
+/// - `.allowsHitTesting(false)` here plus `isUserInteractionEnabled = false`
+///   on every `ConveyorTrackView` means the wall can never steal touches from
+///   the featured `UIScrollView` / horizontal swipe gestures, and the CA
+///   conveyor stays on the render server (zero per-frame main-thread work).
+/// `scrollOffset` is accepted for source compatibility and intentionally
+/// ignored (it must never be added to the conveyor translation — that was the
+/// old double-offset ghosting bug).
 struct HomeCoverWall: View {
     let coverURLs: [URL]
     var scrollOffset: CGFloat = 0
+    /// Height of the feathered backdrop area. The 5×12 crossed rows over-scan
+    /// it: at 393pt width the rotated content bounding box is ~608×388pt.
+    var height: CGFloat = 320
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.tabVisibility) private var tabVisibility
@@ -725,15 +738,16 @@ struct HomeCoverWall: View {
     private var base: Color { Theme.LikedMusic.background(colorScheme) }
 
     var body: some View {
+        let resolvedHeight = max(height, 230)
         GeometryReader { geometry in
             let width = max(geometry.size.width, 320)
             ZStack {
                 base.opacity(0.35)
                 // Five rows × 12 slots. Each row is 1.45× container width and
-                // the stack is 312pt tall; after -8° rotation inside a 230pt
-                // clip box the content bounding box (~660×396pt) exceeds all
-                // four edges of (width×230) by >=80pt, so the tilted top row
-                // NEVER exposes a slanted bare wedge or looks sparse.
+                // the stack is 312pt tall; after -8° rotation the content
+                // bounding box exceeds the (width × resolvedHeight) box on
+                // every edge, so the tilted top row never exposes a slanted
+                // bare wedge or looks sparse — the top is fully covered.
                 VStack(spacing: 8) {
                     ForEach(0..<CoverWallImageHub.rowCount, id: \.self) { row in
                         WallConveyorRow(
@@ -748,23 +762,18 @@ struct HomeCoverWall: View {
                 }
                 .frame(width: width * 1.45, height: 312)
                 .rotationEffect(.degrees(-8))
-                .frame(width: width, height: 230, alignment: .center)
+                .frame(width: width, height: resolvedHeight, alignment: .center)
             }
-            .frame(width: width, height: 230)
+            .frame(width: width, height: resolvedHeight)
             .clipped()
-            .overlay {
-                LinearGradient(
-                    stops: [
-                        .init(color: base.opacity(0.04), location: 0),
-                        .init(color: base.opacity(0.0), location: 0.72),
-                        .init(color: base.opacity(0.68), location: 1),
-                    ],
-                    startPoint: .top, endPoint: .bottom
-                )
-                .allowsHitTesting(false)
-            }
         }
-        .frame(height: 230)
+        .frame(height: resolvedHeight)
+        // Feather every edge into the page background. Two chained static
+        // alpha masks (vertical × horizontal): no blur pass, no drawingGroup,
+        // and the masked CA conveyor keeps animating on the render server.
+        .mask(WallVerticalFeather())
+        .mask(WallHorizontalFeather())
+        .opacity(colorScheme == .dark ? 0.92 : 0.84)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .onAppear {
@@ -786,6 +795,40 @@ struct HomeCoverWall: View {
             tabVisible = visible
             hub.setVisible(visible && scenePhase == .active)
         }
+    }
+}
+
+/// Vertical feather: 0 at the top edge → fully visible by ~22pt → hold →
+/// dissolve to 0 over the bottom ~165pt so the wall melts into the sections
+/// below instead of ending on a hard horizontal cut.
+private struct WallVerticalFeather: View {
+    var body: some View {
+        Rectangle().fill(LinearGradient(
+            stops: [
+                .init(color: .white.opacity(0), location: 0.00),
+                .init(color: .white, location: 0.07),
+                .init(color: .white, location: 0.46),
+                .init(color: .white.opacity(0.72), location: 0.72),
+                .init(color: .white.opacity(0), location: 1.00),
+            ],
+            startPoint: .top, endPoint: .bottom
+        ))
+    }
+}
+
+/// Horizontal feather: soft left/right edges (~8% of width) so the tilted
+/// rows never meet the screen edge as a hard rectangle corner.
+private struct WallHorizontalFeather: View {
+    var body: some View {
+        Rectangle().fill(LinearGradient(
+            stops: [
+                .init(color: .white.opacity(0), location: 0.00),
+                .init(color: .white, location: 0.08),
+                .init(color: .white, location: 0.92),
+                .init(color: .white.opacity(0), location: 1.00),
+            ],
+            startPoint: .leading, endPoint: .trailing
+        ))
     }
 }
 
