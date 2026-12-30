@@ -324,7 +324,7 @@ private struct AboutSettingsPage: View {
 }
 
 
-/// 二分诊断开关（二级页）：默认全开，逐个关闭、杀后台冷启动定位卡死。
+/// 二分诊断开关（二级页）：默认全关，逐个打开、杀后台冷启动定位卡死。
 private struct DiagSettingsPage: View {
     var body: some View {
         SettingsPageForm { DiagSettingsSection() }
@@ -333,14 +333,14 @@ private struct DiagSettingsPage: View {
 }
 
 private struct DiagSettingsSection: View {
-    @AppStorage("diag.aurora") private var aurora = true
-    @AppStorage("diag.coverWall") private var coverWall = true
-    @AppStorage("diag.autoScroll") private var autoScroll = true
-    @AppStorage("diag.picks") private var picks = true
-    @AppStorage("diag.listeningAnim") private var listeningAnim = true
-    @AppStorage("diag.homeLoad") private var homeLoad = true
-    @AppStorage("diag.libraryLoad") private var libraryLoad = true
-    @AppStorage("diag.exploreLoad") private var exploreLoad = true
+    @AppStorage("diag.aurora") private var aurora = false
+    @AppStorage("diag.coverWall") private var coverWall = false
+    @AppStorage("diag.autoScroll") private var autoScroll = false
+    @AppStorage("diag.picks") private var picks = false
+    @AppStorage("diag.listeningAnim") private var listeningAnim = false
+    @AppStorage("diag.homeLoad") private var homeLoad = false
+    @AppStorage("diag.libraryLoad") private var libraryLoad = false
+    @AppStorage("diag.exploreLoad") private var exploreLoad = false
 
     var body: some View {
         Section {
@@ -355,7 +355,7 @@ private struct DiagSettingsSection: View {
         } header: {
             Text("诊断（二分定位卡死）")
         } footer: {
-            Text("默认全开。逐个关闭一个，杀掉后台重新打开 App；关掉哪个就不卡，记下它，再到运行日志导出发回。")
+            Text("默认全关。逐个打开一个，杀掉后台重新打开 App；打开哪个就卡死，记下它，再到运行日志导出发回。")
         }
         .onChange(of: aurora) { DiagFlags.mark("开关 极光=\($0)") }
         .onChange(of: coverWall) { DiagFlags.mark("开关 封面墙=\($0)") }

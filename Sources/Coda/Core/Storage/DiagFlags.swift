@@ -7,11 +7,26 @@ import Foundation
 /// 每次打开后杀后台冷启动，哪个打开就卡死，嫌疑就是哪个。
 /// 开关状态与启动分步都写进运行日志（设置 → 运行日志可导出）。
 enum DiagFlags {
+    private static let keys = ["aurora", "coverWall", "autoScroll", "picks",
+                               "listeningAnim", "homeLoad", "libraryLoad", "exploreLoad"]
+    /// Bump to force every switch back off on upgrade: a user who turned
+    /// them all on is frozen out of the app and cannot reach Settings to
+    /// undo it, so the reset has to happen before any switch is read.
+    private static let resetVersion = 2
+    private static var didResetCheck = false
+
+    private static func ensureReset() {
+        guard !didResetCheck else { return }
+        didResetCheck = true
+        let defaults = UserDefaults.standard
+        guard defaults.integer(forKey: "diag.resetVersion") < resetVersion else { return }
+        for key in keys { defaults.set(false, forKey: "diag.\(key)") }
+        defaults.set(resetVersion, forKey: "diag.resetVersion")
+    }
+
     private static func on(_ key: String) -> Bool {
-        // Default ON: the diagnostic build shipped these off, which also
-        // switched the features themselves off. They remain kill switches
-        // for bisecting, not feature gates.
-        UserDefaults.standard.object(forKey: "diag.\(key)") as? Bool ?? true
+        ensureReset()
+        return UserDefaults.standard.bool(forKey: "diag.\(key)")
     }
     static var aurora: Bool { on("aurora") }
     static var coverWall: Bool { on("coverWall") }
