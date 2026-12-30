@@ -20,9 +20,25 @@ extension AggregateHomeModel {
         for slot in featureSlots { add(slot.feature?.coverURL) }
         for home in homes {
             for track in home.daily.prefix(12) { add(track.album.picUrl?.resizedImageURL(256)) }
+            for track in home.suggestions.likedTracks.prefix(12) {
+                add(track.album.picUrl?.resizedImageURL(256))
+            }
             for playlist in home.featuredPlaylists { add(playlist.coverURL?.resizedImageURL(256)) }
             for radar in home.radars { add(radar.coverURL?.resizedImageURL(256)) }
             for album in home.albums { add(album.picUrl?.resizedImageURL(256)) }
+            // 发现模块与资料库歌单补齐数据源：早期只有基准平台时
+            // 墙上只有几个专辑来回重复，看着像没铺满。
+            for content in home.discovery.contents.values {
+                switch content {
+                case .playlists(let playlists):
+                    for playlist in playlists.prefix(12) { add(playlist.coverURL?.resizedImageURL(256)) }
+                case .songs(let tracks):
+                    for track in tracks.prefix(8) { add(track.album.picUrl?.resizedImageURL(256)) }
+                }
+            }
+            for playlist in AggregateMode.shared.playlists(of: home.provider).prefix(16) {
+                add(playlist.coverURL?.resizedImageURL(256))
+            }
         }
         // Fill a thin early set from last session's covers so the wall
         // shows on the first frame; once a real set of four or more
@@ -31,17 +47,19 @@ extension AggregateHomeModel {
         // colour tasks and re-tiled the whole cover wall several
         // times a second right after launch — the one-second freeze.
         let realCount = urls.count
-        if urls.count < 4 {
+        // 不足 12 张用上次缓存补齐到墙满；真实封面凑齐 12 张才冻结，
+        // 否则早期 4 张就冻结、后面平台到达也不再补，墙一直稀疏。
+        if urls.count < 12 {
             for url in (UserDefaults.standard.stringArray(forKey: Self.ambientCoverCacheKey) ?? [])
                 .compactMap(URL.init(string:)) {
                 add(url)
-                if urls.count >= 12 { break }
+                if urls.count >= 24 { break }
             }
         }
         // A set padded from last session's cache must not freeze or
         // overwrite the cache: stale signed URLs would pin the wall
         // and aurora to dead artwork for the whole session.
-        guard realCount >= 4 else {
+        guard realCount >= 12 else {
             // 填充结果也缓存（不写回 UserDefaults 缓存）；真实数据
             // 到达时 merged 发布会清掉未冻结的缓存重算。
             cachedAmbientCoverURLs = urls
