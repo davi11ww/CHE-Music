@@ -843,7 +843,7 @@ enum MusicVideoLookup {
             }
             group.addTask {
                 let t0 = CACurrentMediaTime()
-                let list = await withTimeout(seconds: 3.5) {
+                let list: [MVStreamCandidate] = await withTimeout(seconds: 3.5) {
                     await appleMVPreviews(title: title, artist: artist)
                 } ?? []
                 return LookupBranchOutcome(kind: .preview, source: "apple", list: list, elapsed: CACurrentMediaTime() - t0)
