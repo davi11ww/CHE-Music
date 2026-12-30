@@ -210,6 +210,9 @@ enum MusicVideoLookup {
                                       duration: duration, mvID: neteaseMVID) {
             return full
         }
+        if let full = await qqMV(title: title, artist: artist, duration: duration) {
+            return full
+        }
         if let full = await youtubeMV(title: title, artist: artist, duration: duration) {
             return full
         }
@@ -239,24 +242,35 @@ enum MusicVideoLookup {
                     continue
                 }
                 ids.append(id)
-                break
+                if ids.count >= 3 { break }
             }
         }
         for id in ids {
-            guard let json = try? await WeAPI.call("mv/detail", ["id": "\(id)"]),
-                  let data = json["data"] as? [String: Any],
-                  let brs = data["brs"] as? [String: Any] else { continue }
-            // Highest rendition up to 1080p; keys are heights as strings.
-            let renditions = brs.compactMap { key, value -> (Int, URL)? in
-                guard let height = Int(key), let text = value as? String,
-                      let url = URL(string: text) else { return nil }
-                return (height, url)
-            }.sorted { $0.0 > $1.0 }
-            if let best = renditions.first(where: { $0.0 <= 1080 }) ?? renditions.first {
-                let seconds = ((data["duration"] as? NSNumber)?.doubleValue ?? 0) / 1000
-                let diff = duration > 0 && seconds > 0 ? seconds - duration : 0
-                return Result(url: best.1, loopsPreview: false,
-                              syncOffset: diff > 15 ? diff * 0.7 : 0)
+            let detail = try? await WeAPI.call("mv/detail", ["id": "\(id)"])
+            let data = detail?["data"] as? [String: Any]
+            let seconds = ((data?["duration"] as? NSNumber)?.doubleValue ?? 0) / 1000
+            let diff = duration > 0 && seconds > 0 ? seconds - duration : 0
+            let offset = diff > 15 ? diff * 0.7 : 0
+            // brs URLs are hotlink-protected; mv/url mints a playable
+            // one. 1080 often needs VIP, so downgrade rung by rung.
+            let heights = ((data?["brs"] as? [String: Any])?.keys.compactMap(Int.init)
+                .filter { $0 <= 1080 }.sorted(by: >)) ?? []
+            for height in heights.isEmpty ? [1080, 720, 480, 240] : heights {
+                guard let json = try? await WeAPI.call(
+                        "song/enhance/play/mv/url", ["id": id, "r": height]),
+                      let urlText = (json["data"] as? [String: Any])?["url"] as? String,
+                      let url = URL(string: urlText), url.scheme?.hasPrefix("http") == true
+                else { continue }
+                return Result(url: url, loopsPreview: false, syncOffset: offset)
+            }
+            // Last resort: the brs URL itself.
+            if let brs = data?["brs"] as? [String: Any],
+               let best = brs.compactMap({ key, value -> (Int, URL)? in
+                   guard let height = Int(key), let text = value as? String,
+                         let url = URL(string: text) else { return nil }
+                   return (height, url)
+               }).filter({ $0.0 <= 1080 }).max(by: { $0.0 < $1.0 }) {
+                return Result(url: best.1, loopsPreview: false, syncOffset: offset)
             }
         }
         return nil
@@ -304,6 +318,120 @@ enum MusicVideoLookup {
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
         return object
+    }
+
+
+    // MARK: - QQ Music MV (full-length)
+
+    /// Search QQ's MV catalog (t=12), then mint a stream URL through
+    /// MvUrlProxy (new and legacy parameter sets). Anonymous requests
+    /// usually get SD/HD; failures fall through to YouTube.
+    private static func qqMV(title: String, artist: String,
+                             duration: TimeInterval) async -> Result? {
+        var search = URLComponents(string: "https://c.y.qq.com/soso/fcgi-bin/client_search_cp")!
+        search.queryItems = [
+            URLQueryItem(name: "ct", value: "24"),
+            URLQueryItem(name: "format", value: "json"),
+            URLQueryItem(name: "qqmusic_ver", value: "1298"),
+            URLQueryItem(name: "remoteplace", value: "txt.yqq.mv"),
+            URLQueryItem(name: "aggr", value: "0"),
+            URLQueryItem(name: "catZhida", value: "1"),
+            URLQueryItem(name: "lossless", value: "0"),
+            URLQueryItem(name: "sem", value: "1"),
+            URLQueryItem(name: "t", value: "12"),
+            URLQueryItem(name: "p", value: "1"),
+            URLQueryItem(name: "n", value: "10"),
+            URLQueryItem(name: "w", value: "\(title) \(artist)"),
+        ]
+        guard let searchURL = search.url,
+              let json = await jsonRequest(searchURL, headers: ["Referer": "https://y.qq.com/"])
+        else { return nil }
+        var vids: [String] = []
+        collectQQVids(json, title: title, artist: artist, into: &vids)
+        for vid in vids.prefix(3) {
+            if let url = await qqMVStreamURL(vid: vid) {
+                return Result(url: url, loopsPreview: false, syncOffset: 0)
+            }
+        }
+        return nil
+    }
+
+    private static func collectQQVids(_ node: Any, title: String, artist: String,
+                                      into vids: inout [String]) {
+        if let dict = node as? [String: Any] {
+            if let vid = dict["vid"] as? String, !vid.isEmpty {
+                let name = (dict["name"] as? String) ?? (dict["title"] as? String)
+                    ?? (dict["mv_name"] as? String) ?? ""
+                let singers = (dict["singer"] as? [[String: Any]] ?? [])
+                    .compactMap { $0["name"] as? String }.joined(separator: " ")
+                let singerName = singers.isEmpty
+                    ? ((dict["singer_name"] as? String) ?? (dict["singerName"] as? String) ?? "")
+                    : singers
+                if name.isEmpty || matches(candidateTitle: name, candidateArtist: singerName,
+                                           title: title, artist: artist),
+                   !vids.contains(vid) {
+                    vids.append(vid)
+                }
+            }
+            for value in dict.values { collectQQVids(value, title: title, artist: artist, into: &vids) }
+        } else if let array = node as? [Any] {
+            for value in array { collectQQVids(value, title: title, artist: artist, into: &vids) }
+        }
+    }
+
+    private static func qqMVStreamURL(vid: String) async -> URL? {
+        let guid = (0..<32).map { _ in String("0123456789abcdef".randomElement()!) }.joined()
+        let attempts: [[String: Any]] = [
+            ["module": "music.stream.MvUrlProxy", "method": "GetMvUrls",
+             "param": ["vids": [vid], "request_type": 10003, "guid": guid,
+                       "videoformat": 1, "format": 265, "dolby": 1,
+                       "use_new_domain": 1, "use_ipv6": 1]],
+            ["module": "gosrf.Stream.MvUrlProxy", "method": "GetMvUrls",
+             "param": ["vids": [vid], "request_typet": 10001, "guid": guid]],
+        ]
+        guard let endpoint = URL(string: "https://u.y.qq.com/cgi-bin/musicu.fcg") else { return nil }
+        for attempt in attempts {
+            let body: [String: Any] = [
+                "comm": ["ct": 24, "cv": 0, "format": "json", "inCharset": "utf-8",
+                         "outCharset": "utf-8", "notice": 0, "platform": "yqq.json",
+                         "needNewCode": 1, "uin": 0, "g_tk": 5381],
+                "req_0": attempt,
+            ]
+            guard let json = await jsonRequest(endpoint, method: "POST", body: body,
+                                               headers: ["Referer": "https://y.qq.com/"])
+            else { continue }
+            var found: [(priority: Int, url: URL)] = []
+            collectStreamURLs(json, key: "", into: &found)
+            if let best = found.max(by: { $0.priority < $1.priority }) { return best.url }
+        }
+        return nil
+    }
+
+    private static func collectStreamURLs(_ node: Any, key: String,
+                                          into found: inout [(priority: Int, url: URL)]) {
+        switch node {
+        case let text as String:
+            guard text.hasPrefix("http"), text.contains(".mp4") || text.contains(".m3u8"),
+                  let url = URL(string: text) else { return }
+            let priority = key.contains("freeflow") ? 3 : key.contains("comm") ? 2 : 1
+            found.append((priority, url))
+        case let dict as [String: Any]:
+            for (childKey, value) in dict {
+                collectStreamURLs(value, key: childKey, into: &found)
+            }
+        case let array as [Any]:
+            // freeflow lists: later entries are the fresher CDN links.
+            for (index, value) in array.enumerated() {
+                if let text = value as? String, key.contains("freeflow"),
+                   text.hasPrefix("http"), let url = URL(string: text) {
+                    found.append((3 + index, url))
+                } else {
+                    collectStreamURLs(value, key: key, into: &found)
+                }
+            }
+        default:
+            break
+        }
     }
 
     // MARK: - YouTube InnerTube (full MV)

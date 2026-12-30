@@ -245,10 +245,10 @@ struct NowPlayingView: View {
         let backdropArtwork: MelismaBackdropView
         if let artworkImage {
             backdropArtwork = MelismaBackdropView(artwork: artworkImage, configuration: backdropConfiguration,
-                                                  isPlaying: player.isPlaying && !immersive)
+                                                  isPlaying: player.isPlaying && !immersive && !isKTVLyrics)
         } else {
             backdropArtwork = MelismaBackdropView(artwork: nil, configuration: backdropConfiguration,
-                                                  isPlaying: player.isPlaying && !immersive)
+                                                  isPlaying: player.isPlaying && !immersive && !isKTVLyrics)
         }
         return backdropArtwork
             .ignoresSafeArea()
@@ -311,26 +311,24 @@ struct NowPlayingView: View {
                                          playing: player.isPlaying && player.showNowPlaying,
                                          position: { player.livePlaybackTime + musicVideo.syncOffset },
                                          loops: musicVideo.loopsPreview)
-                        .frame(width: 180, height: 320)
-                        .scaleEffect(max(size.width / 180, size.height / 320) * 1.35)
-                        .blur(radius: 28)
-                        .saturation(1.10)
+                        .frame(width: 144, height: 256)
+                        .blur(radius: 12)
+                        .scaleEffect(max(size.width / 144, size.height / 256) * 1.35)
                 } else if let cover = motionCover.cover {
                     LoopingVideo(url: cover.url,
                                  playing: player.isPlaying && player.showNowPlaying,
                                  onReady: {})
-                        .frame(width: size.width + 320, height: size.height + 320)
-                        .scaleEffect(1.35)
-                        .blur(radius: 85)
-                        .saturation(1.10)
+                        .frame(width: 160, height: 213)
+                        .blur(radius: 16)
+                        .scaleEffect(max(size.width / 160, size.height / 213) * 1.35)
                 } else if let artworkImage {
                     Image(platformImage: artworkImage)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
-                        .frame(width: size.width + 320, height: size.height + 320)
-                        .scaleEffect(1.35)
-                        .blur(radius: 85)
-                        .saturation(1.10)
+                        .frame(width: 160, height: 213)
+                        .blur(radius: 16)
+                        .drawingGroup()
+                        .scaleEffect(max(size.width / 160, size.height / 213) * 1.35)
                 }
                 // One readability veil over the whole blurred picture,
                 // deepening toward the lyrics and controls. It spans the
@@ -423,8 +421,11 @@ struct NowPlayingView: View {
                                    startPoint: .top, endPoint: .bottom),
                     lineWidth: 0.8)
         }
-        .shadow(color: .black.opacity(0.45), radius: 24, y: 12)
-        .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
+        .background {
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(.black.opacity(0.45))
+                .shadow(color: .black.opacity(0.45), radius: 18, y: 10)
+        }
         .offset(ktvDragOffset)
         .gesture(
             DragGesture(minimumDistance: 4)

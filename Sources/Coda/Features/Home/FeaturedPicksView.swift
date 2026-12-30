@@ -285,9 +285,9 @@ struct FeaturedPicksView: View {
                 title: track.name, artist: track.artistNames,
                 duration: track.duration, neteaseMVID: track.mvID)
             resolvingMV = nil
-            // Only a full MV goes to the system player; a 30-second
-            // preview loop is not what MV 推荐 promises.
-            if let result, !result.loopsPreview {
+            // Full MV preferred; a 30-second preview still plays
+            // rather than dead-ending on an alert.
+            if let result {
                 mvPlayback = MVPlayback(url: result.url)
             } else {
                 mvFailed = true

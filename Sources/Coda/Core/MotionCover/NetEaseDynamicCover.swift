@@ -54,8 +54,22 @@ extension MotionCoverFetcher {
     }
 
     private func neteaseDynamicCoverVideo(songID: Int) async throws -> URL? {
-        guard let json = try await weapi("songplay/dynamic-cover", ["songId": "\(songID)"])
-        else { return nil }
+        // Public implementations disagree on path/parameter names;
+        // try the matrix, first hit wins.
+        let attempts: [(String, [String: Any])] = [
+            ("songplay/dynamic-cover", ["songId": "\(songID)"]),
+            ("songplay/dynamic-cover", ["id": "\(songID)"]),
+            ("song/dynamic/cover", ["songId": "\(songID)", "id": "\(songID)"]),
+            ("songplay/dynamic-cover", ["songId": "\(songID)", "id": "\(songID)"]),
+        ]
+        for (path, payload) in attempts {
+            if let json = try? await weapi(path, payload),
+               let url = Self.dynamicCoverURL(in: json) { return url }
+        }
+        return nil
+    }
+
+    private static func dynamicCoverURL(in json: [String: Any]) -> URL? {
         // The response shape is undocumented and has moved before; take
         // the first https mp4 anywhere in it, preferring cover/video keys.
         var candidates: [(score: Int, url: URL)] = []
@@ -63,7 +77,7 @@ extension MotionCoverFetcher {
             switch value {
             case let text as String:
                 guard text.hasPrefix("https://"),
-                      text.lowercased().contains(".mp4"),
+                      text.lowercased().contains(".mp4") || text.lowercased().contains(".m3u8"),
                       let url = URL(string: text) else { return }
                 let lower = key.lowercased()
                 let score = (lower.contains("cover") ? 2 : 0)
