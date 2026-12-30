@@ -348,8 +348,16 @@ struct MelismaLyricsColumn: View {
         // line's range there so focus scrolls to it and waits, like
         // Apple Music. Gaps of 3.5s+ stay interludes with dots.
         let gap = previousFinish.map { start - $0 }
-        let waitsFromPrevious = gap.map { $0 > 0.05 && $0 <= 3.5 } ?? false
-        let rangeStart = waitsFromPrevious ? (previousFinish ?? start) : start
+        // Only bridge a real pause. MelismaKit starts its focus
+        // lead-in ~1s before the range start, so beginning the
+        // range at the previous finish scrolled to the next line
+        // while the previous was still being sung. Offset by the
+        // lead-in (plus a vocal tail) so the scroll happens after
+        // the line finishes, during the pause, then waits — AM.
+        let waitsFromPrevious = gap.map { $0 >= 0.8 && $0 <= 3.5 } ?? false
+        let rangeStart = waitsFromPrevious
+            ? min(start - 0.15, (previousFinish ?? start) + min(1.05, (gap ?? 0) - 0.15))
+            : start
         let range = LyricRange(rangeStart, max(end, start))
 
         var translations: [LyricTextLayer] = []

@@ -180,12 +180,20 @@ final class AggregateCollections: ObservableObject {
         // 首批上限：每平台收藏专辑/歌手先发布前 60，合并与渲染不被
         // 几百条拖住（完整收藏在各平台自己的收藏页按需看）。
         switch results.0 {
-        case .success(let items): library.albums = Array(items.prefix(60))
+        case .success(let items):
+            // Drop nameless placeholder entries some plugins return
+            // (e.g. an empty Apple Music album when nothing is saved).
+            library.albums = Array(items.filter {
+                !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }.prefix(60))
         case .failure(let error): failure = error
         case nil: break
         }
         switch results.1 {
-        case .success(let items): library.artists = Array(items.prefix(60))
+        case .success(let items):
+            library.artists = Array(items.filter {
+                !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }.prefix(60))
         case .failure(let error): failure = failure ?? error
         case nil: break
         }

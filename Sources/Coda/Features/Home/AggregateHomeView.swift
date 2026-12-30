@@ -223,11 +223,12 @@ private struct LoopingFeaturedScroll: View {
         }
         .task {
             // Slow auto-scroll, looping seamlessly; a touch pauses it
-            // and it resumes after 3 s without interaction. Cheap by
-            // design: no @State writes, a coarse tick, and it stops
-            // while the app is not active or the row is off screen.
+            // and it resumes after 3 s without interaction. Each tick
+            // animates the scroll position linearly over the whole
+            // interval, so the compositor moves it at display rate —
+            // the old unanimated 4pt jump every 450ms read as ~2fps.
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(450))
+                try? await Task.sleep(for: .milliseconds(1000))
                 guard centered, entered, scroll.visible, scenePhase == .active,
                       slots.count >= 3, slots.allSatisfy({ $0.feature != nil }),
                       !scroll.touching,
@@ -236,7 +237,9 @@ private struct LoopingFeaturedScroll: View {
                 // settle before adding motion on top of it.
                 if scroll.readyAt == nil { scroll.readyAt = Date() }
                 guard Date().timeIntervalSince(scroll.readyAt ?? .distantPast) > 4 else { continue }
-                position.scrollTo(x: scroll.offset + 4.08)
+                withAnimation(.linear(duration: 1.0)) {
+                    position.scrollTo(x: scroll.offset + 9)
+                }
             }
         }
         .onChange(of: slots.count) { _, _ in
@@ -251,10 +254,12 @@ private struct LoopingFeaturedScroll: View {
             // inside the geometry callback mid-fling feeds back into
             // itself, and with too few cards it ping-pongs.
             guard slots.count >= 3, !scroll.touching else { return }
+            var jump = Transaction()
+            jump.disablesAnimations = true
             if newOffset < sequenceWidth * 0.5 {
-                position.scrollTo(x: newOffset + sequenceWidth)
+                withTransaction(jump) { position.scrollTo(x: newOffset + sequenceWidth) }
             } else if newOffset > sequenceWidth * 1.5 {
-                position.scrollTo(x: newOffset - sequenceWidth)
+                withTransaction(jump) { position.scrollTo(x: newOffset - sequenceWidth) }
             }
         }
     }

@@ -235,7 +235,7 @@ struct AuroraBackdropView: View {
         let color = colors[index % colors.count]
         // Capped: four near-full-screen gradient layers per tab page,
         // all drifting forever, is fill-rate the phone feels as jank.
-        let diameter = min(max(size.width, size.height) * 0.95, 620)
+        let diameter = min(max(size.width, size.height) * 0.72, 460)
         // Resting centres spread over the page; the drift moves each blob
         // a good fraction of the screen so the flow is plainly visible.
         let centers: [(CGFloat, CGFloat)] = [(0.18, 0.14), (0.85, 0.32), (0.25, 0.72), (0.80, 0.88)]
@@ -253,6 +253,7 @@ struct AuroraBackdropView: View {
             .frame(width: diameter, height: diameter)
             .offset(x: size.width * (center.0 - 0.5 + (drifting ? drift.0 : 0)),
                     y: size.height * (center.1 - 0.5 + (drifting ? drift.1 : 0)))
+            .drawingGroup()
             .scaleEffect(drifting ? 1.18 : 0.92)
     }
 
@@ -413,7 +414,14 @@ private final class CoverWallImageHub: ObservableObject {
 
     func setCandidates(_ urls: [URL]) {
         var seen = Set<String>()
-        let unique = urls.filter { seen.insert($0.absoluteString).inserted }
+        var unique = urls.filter { seen.insert($0.absoluteString).inserted }
+        if unique.isEmpty, candidates.isEmpty {
+            // Cold start: last session's verified covers fill the wall
+            // immediately instead of waiting for platform data to land.
+            let cached = UserDefaults.standard.stringArray(forKey: Self.cacheKey) ?? []
+            unique = cached.compactMap(URL.init(string:))
+                .filter { seen.insert($0.absoluteString).inserted }
+        }
         if !unique.isEmpty {
             // 只增不撤：候选变空时绝不把已有候选或槽位清掉。
             candidates = unique
@@ -638,19 +646,20 @@ struct HomeCoverWall: View {
             let width = geometry.size.width
             let rows = hub.rows
             let images = hub.images
-            VStack(spacing: 10) {
+            VStack(spacing: 6) {
                 ForEach(0..<4, id: \.self) { row in
                     CoverWallRow(
                         urls: row < rows.count ? rows[row] : [],
                         images: images,
-                        speed: row.isMultiple(of: 2) ? 11 : -8,
+                        speed: row.isMultiple(of: 2) ? 7 : -5.5,
+                        active: wallOpacity > 0.02,
                         entranceDelay: Double(row) * 0.12
                     )
                 }
             }
-            .rotationEffect(.degrees(-7))
-            .scaleEffect(1.15)
-            .frame(width: width, height: 300, alignment: .center)
+            .rotationEffect(.degrees(-6))
+            .scaleEffect(1.08)
+            .frame(width: width, height: 205, alignment: .center)
             .clipped()
             .overlay {
                 // 轻罩只压一点点底：不再在顶部盖 35% 底色——那是"瓦片看不清、
@@ -670,15 +679,15 @@ struct HomeCoverWall: View {
                 LinearGradient(
                     stops: [
                         .init(color: .black, location: 0),
-                        .init(color: .black, location: 0.74),
-                        .init(color: .black.opacity(0.6), location: 0.9),
+                        .init(color: .black, location: 0.68),
+                        .init(color: .black.opacity(0.55), location: 0.88),
                         .init(color: .clear, location: 1),
                     ],
                     startPoint: .top, endPoint: .bottom
                 )
             }
         }
-        .frame(height: 300)
+        .frame(height: 205)
     }
 }
 
@@ -691,14 +700,15 @@ private struct CoverWallRow: View {
     /// Points per second; sign is direction.
     let speed: Double
     var entranceDelay: Double = 0
+    var active = true
     @State private var entered = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.tabVisibility) private var tabVisibility
     @State private var tabVisible = true
     @State private var running = false
 
-    static let tile: CGFloat = 52
-    static let pitch: CGFloat = tile + 8
+    static let tile: CGFloat = 42
+    static let pitch: CGFloat = tile + 6
 
     @State private var shifted = false
     @State private var entranceTask: Task<Void, Never>?
@@ -722,10 +732,11 @@ private struct CoverWallRow: View {
     private var sequenceWidth: CGFloat { CGFloat(max(displayURLs.count, 1)) * Self.pitch }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             sequence
             sequence
         }
+        .drawingGroup()
         .offset(x: shifted ? -sequenceWidth : 0)
         .frame(width: sequenceWidth, alignment: .leading)
         // Entrance displacement on its own layer: sharing one offset
@@ -751,6 +762,7 @@ private struct CoverWallRow: View {
         }
         .onDisappear { stopLoop() }
         .onChange(of: scenePhase) { startLoop() }
+        .onChange(of: active) { startLoop() }
         .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { visible in
             guard tabVisible != visible else { startLoop(); return }
             tabVisible = visible
@@ -770,7 +782,7 @@ private struct CoverWallRow: View {
     }
 
     private func startLoop() {
-        guard tabVisible, scenePhase == .active else { stopLoop(); return }
+        guard tabVisible, active, scenePhase == .active else { stopLoop(); return }
         guard entered, !running, !Platform.isReduceMotionEnabled, speed != 0 else { return }
         running = true
         let duration = Double(sequenceWidth) / abs(speed)
@@ -783,7 +795,7 @@ private struct CoverWallRow: View {
             loopTask?.cancel()
             loopTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(60))
-                guard !Task.isCancelled, running, tabVisible, scenePhase == .active else { return }
+                guard !Task.isCancelled, running, tabVisible, active, scenePhase == .active else { return }
                 withAnimation(.linear(duration: duration).repeatForever(autoreverses: false)) {
                     shifted = false
                 }
@@ -797,7 +809,7 @@ private struct CoverWallRow: View {
     }
 
     private var sequence: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             ForEach(Array(displayURLs.enumerated()), id: \.offset) { _, url in
                 CoverWallTile(image: url.flatMap { images[$0.absoluteString] })
             }
