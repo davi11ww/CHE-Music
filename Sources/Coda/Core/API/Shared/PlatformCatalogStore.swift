@@ -92,15 +92,30 @@ final class PlatformCatalogStore {
             return merged
         }.value
         if let latest = loadedCatalog {
+            DiagFlags.note("catalog:merge-replay")
             for id in mergeDirtyIDs {
                 if let value = latest.songs[id] { merged.songs[id] = value }
                 if let value = latest.playlists[id] { merged.playlists[id] = value }
             }
             // registerReferences() writes artist/album maps directly without
-            // going through put(); replaying those two smaller maps by plain
-            // assignment covers them too without deep-comparing ProviderSong.
-            for (id, value) in latest.artists { merged.artists[id] = value }
-            for (id, value) in latest.albums { merged.albums[id] = value }
+            // going through put(). Replay in batches of 300 and yield MainActor
+            // between batches so a huge local catalog never blocks touch in one go.
+            let artistIDs = Array(latest.artists.keys)
+            for start in stride(from: 0, to: artistIDs.count, by: 300) {
+                let end = min(start + 300, artistIDs.count)
+                for id in artistIDs[start..<end] {
+                    if let value = loadedCatalog?.artists[id] { merged.artists[id] = value }
+                }
+                if end < artistIDs.count { await Task.yield() }
+            }
+            let albumIDs = Array(latest.albums.keys)
+            for start in stride(from: 0, to: albumIDs.count, by: 300) {
+                let end = min(start + 300, albumIDs.count)
+                for id in albumIDs[start..<end] {
+                    if let value = loadedCatalog?.albums[id] { merged.albums[id] = value }
+                }
+                if end < albumIDs.count { await Task.yield() }
+            }
             merged.charts.formUnion(latest.charts)
             if let pending = latest.pendingCreated { merged.pendingCreated = pending }
             if let pending = latest.pendingDeleted { merged.pendingDeleted = pending }
@@ -108,6 +123,7 @@ final class PlatformCatalogStore {
                 merged.likedCovers = (merged.likedCovers ?? [:]).merging(covers) { _, new in new }
             }
         }
+        DiagFlags.note("catalog:merged", trail: false)
         isMergingCatalog = false
         mergeDirtyIDs.removeAll(keepingCapacity: false)
         loadedCatalog = merged

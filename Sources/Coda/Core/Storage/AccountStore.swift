@@ -290,7 +290,9 @@ final class AccountStore: ObservableObject {
                 guard !Task.isCancelled, self?.offlineScope == scope else { return }
                 let network = DownloadManager.shared.network
                 guard !network.isKnown || network.connected else { return }
-                await PlatformLoadGate.shared.withSlot {
+                // 后台歌单内容可能较大：不吃前台短超时（timeout: nil），但保留
+                // @TaskLocal 防重入，避免槽内间接再进闸门死锁。
+                await PlatformLoadGate.shared.withSlot(timeout: nil, label: "歌单离线同步") {
                     guard !Task.isCancelled else { return }
                     let model = PlaylistContent(playlistID: playlist.id)
                     await model.load(summary: playlist, background: true)

@@ -592,10 +592,22 @@ protocol PlatformSongDetails: MusicPlatform {
 }
 
 extension PlatformSongCatalog {
-    /// Songs already in the catalog, as tracks.
+    /// Songs already in the catalog, as tracks. Register through the global
+    /// arrival budget (10 per slice) instead of one synchronous `ids.map` on
+    /// MainActor (500-song `tracksLoader` batches used to run all 500 back to back).
     func songDetails(ids: [Int]) async throws -> SongDetailPage {
         let store = PlatformCatalogStore.shared
-        return .init(songs: try ids.map { try store.register(store.song($0)) }, privileges: nil)
+        var result: [Track] = []
+        result.reserveCapacity(ids.count)
+        var index = 0
+        while index < ids.count, !Task.isCancelled {
+            let slice = Array(ids[index..<min(index + 10, ids.count)])
+            try await ArrivalBudget.shared.chunk {
+                for id in slice { result.append(try store.register(store.song(id))) }
+            }
+            index += slice.count
+        }
+        return .init(songs: result, privileges: nil)
     }
 }
 

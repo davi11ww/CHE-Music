@@ -811,19 +811,29 @@ extension ScriptPlatform: PlatformCloudChanges {
         let value = try await checked("coda.cloud@1", "getCloudTracks")
         var items: [CloudSongItem] = []
         var entries: [Int: JSONValue] = [:]
-        for item in PluginModels.items(value) {
-            if let songValue = item["song"], !songValue.isNull, let song = PluginModels.song(songValue, provider: provider) {
-                let track = try store.register(song)
-                entries[track.id] = item["cloudId"] ?? .null
-                items.append(CloudSongItem(track: track, fileSize: item["fileSize"]?.int ?? 0))
-            } else if item["song"] == nil, let song = PluginModels.song(item, provider: provider) {
-                let track = try store.register(song)
-                entries[track.id] = item["cloudId"] ?? .null
-                items.append(CloudSongItem(track: track, fileSize: item["fileSize"]?.int ?? 0))
-            } else if let fileID = item["fileId"]?.string, !fileID.isEmpty, let fileName = item["fileName"]?.string {
-                let id = PlatformCatalogStore.identifier(provider: provider, kind: "cloudFile", value: fileID)
-                items.append(try PlatformCatalogStore.decode(CloudSongItem.self, ["songId": id, "songName": fileName]))
+        // Parse JSON + register songs in global-budget slices instead of one
+        // main-thread loop over potentially thousands of cloud songs.
+        let rows = PluginModels.items(value)
+        var index = 0
+        while index < rows.count, !Task.isCancelled {
+            let slice = Array(rows[index..<min(index + 15, rows.count)])
+            try await ArrivalBudget.shared.chunk {
+                for item in slice {
+                    if let songValue = item["song"], !songValue.isNull, let song = PluginModels.song(songValue, provider: provider) {
+                        let track = try store.register(song)
+                        entries[track.id] = item["cloudId"] ?? .null
+                        items.append(CloudSongItem(track: track, fileSize: item["fileSize"]?.int ?? 0))
+                    } else if item["song"] == nil, let song = PluginModels.song(item, provider: provider) {
+                        let track = try store.register(song)
+                        entries[track.id] = item["cloudId"] ?? .null
+                        items.append(CloudSongItem(track: track, fileSize: item["fileSize"]?.int ?? 0))
+                    } else if let fileID = item["fileId"]?.string, !fileID.isEmpty, let fileName = item["fileName"]?.string {
+                        let id = PlatformCatalogStore.identifier(provider: provider, kind: "cloudFile", value: fileID)
+                        items.append(try PlatformCatalogStore.decode(CloudSongItem.self, ["songId": id, "songName": fileName]))
+                    }
+                }
             }
+            index += slice.count
         }
         cloudEntries = entries
         return CloudPage(data: items, hasMore: value["hasMore"]?.bool ?? false,

@@ -554,7 +554,9 @@ private extension AggregateSection {
            AggregateSectionCache.homeIDs == ids {
             return AggregateSectionCache.sections
         }
-        let built = all(in: homes, featured: featured)
+        DiagFlags.note("home:sections-build")
+        let built = DiagFlags.measure("home sections rebuild") { all(in: homes, featured: featured) }
+        DiagFlags.note("home:sections-done", trail: false)
         AggregateSectionCache.version = version
         AggregateSectionCache.featured = featured
         AggregateSectionCache.homeIDs = ids

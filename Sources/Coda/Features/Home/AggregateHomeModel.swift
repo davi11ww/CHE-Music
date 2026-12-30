@@ -66,7 +66,9 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         DiagFlags.mark("home.load 开始 \(provider.rawValue) force=\(force) picksOnly=\(forPicks)")
         // 全局加载预算（1 平台 + 冷却，与音乐库/收藏共用），单平台
         // 内部模块顺序加载。精选触发只跑精选需要的模块。
-        await PlatformLoadGate.shared.withSlot {
+        // 22s 闸门内硬超时：即使某模块插件调用忽略取消，也不能永久占住
+        // 全局唯一加载名额让所有平台一直转菊花。
+        await PlatformLoadGate.shared.withSlot(timeout: 22, label: "首页:\(provider.rawValue)") {
             guard !Task.isCancelled else { return }
             await loadUngated(force: force, picksOnly: forPicks)
         }

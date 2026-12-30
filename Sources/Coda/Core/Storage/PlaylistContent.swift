@@ -146,6 +146,9 @@ final class PlaylistContent: ObservableObject {
                 .filter { !reducedRecommendationIDs.contains($0.id) && !removedTrackIDs.contains($0.id) }
             merge(privileges: response.privileges)
             await save(scope: scope, token: token)
+            // 后台离线同步在 500 首大批次之间多让主线程一口气；前台打开歌单也留
+            // 12ms 给触摸与列表滚动，避免连续批次无缝占满主线程。
+            try? await Task.sleep(for: .milliseconds(background ? 45 : 12))
         }
     }
 

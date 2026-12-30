@@ -107,6 +107,21 @@ private struct PanelRefreshModifier: ViewModifier {
         var task: Task<Void, Never>?
         var isForce = false
         var generation = 0
+        var lastRevisionRun = Date.distantPast
+    }
+
+    /// `.panelDataChanged`（喜欢、历史、播放上报等）只发节流后的普通
+    /// 刷新请求，不再通过改 `revision` 触发 `.task(id:)` 取消重启。
+    /// 之前每次通知都会改变 `context` 字符串：在飞任务被 cancel，新
+    /// `.task` 立刻又 `run()`，多个面板在十几秒数据集中到达时反复
+    /// 取消-重启-排队，放大主线程发布与加载风暴。
+    @MainActor
+    private func runForRevision() async {
+        guard phase == .active, tabVisible else { return }
+        let now = Date()
+        guard now.timeIntervalSince(inflight.lastRevisionRun) >= 8 else { return }
+        inflight.lastRevisionRun = now
+        await run()
     }
 
     /// Plain passes join the work in flight; a force pass (pull to
@@ -131,13 +146,14 @@ private struct PanelRefreshModifier: ViewModifier {
     let action: (Bool) async -> Void
 
     private var context: String {
-        "\(key):\(account.offlineScope ?? "pending"):\(phase):\(networkObserver.network.connected):\(revision)"
+        "\(key):\(account.offlineScope ?? "pending"):\(phase):\(networkObserver.network.connected)"
     }
 
     func body(content: Content) -> some View {
         content
             .refreshable { await run(force: true) }
             .onReceive(NotificationCenter.default.publisher(for: .panelDataChanged)) { _ in revision += 1 }
+            .onChange(of: revision) { Task { await runForRevision() } }
             .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { tabVisible = $0 }
             // All four tab roots stay mounted in the custom pager. Only the
             // tab actually on screen may run automatic refresh work; a hidden

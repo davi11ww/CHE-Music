@@ -140,7 +140,7 @@ final class AggregateCollections: ObservableObject {
 
     /// 全局限并发 1（与首页/音乐库共用全局加载名额），内部有冷却与取消。
     func load(_ provider: MusicProvider, force: Bool = false) async {
-        await PlatformLoadGate.shared.withSlot {
+        await PlatformLoadGate.shared.withSlot(timeout: 22, label: "收藏:\(provider.rawValue)") {
             guard !Task.isCancelled else { return }
             await loadUngated(provider, force: force)
         }

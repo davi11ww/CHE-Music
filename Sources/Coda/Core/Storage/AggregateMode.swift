@@ -318,7 +318,7 @@ final class AggregateMode: ObservableObject {
     /// 失败且仍无歌单时隔 2 秒重试一次（force 绕过失败 TTL），
     /// 慢/挂平台不至于整页缺席到下次手动刷新。
     private func load(_ provider: MusicProvider, force: Bool) async {
-        await PlatformLoadGate.shared.withSlot {
+        await PlatformLoadGate.shared.withSlot(timeout: 22, label: "音乐库:\(provider.rawValue)") {
             guard !Task.isCancelled else { return }
             await loadUngated(provider, force: force)
         }
@@ -327,7 +327,7 @@ final class AggregateMode: ObservableObject {
         try? await Task.sleep(for: .seconds(2))
         guard !Task.isCancelled else { return }
         DiagFlags.mark("\(provider.rawValue) 音乐库失败重试")
-        await PlatformLoadGate.shared.withSlot {
+        await PlatformLoadGate.shared.withSlot(timeout: 22, label: "音乐库重试:\(provider.rawValue)") {
             guard !Task.isCancelled else { return }
             await loadUngated(provider, force: true)
         }

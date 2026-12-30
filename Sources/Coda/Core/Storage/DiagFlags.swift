@@ -98,6 +98,29 @@ enum DiagFlags {
     /// 卡死时日志永远写不出来；现在超过 2s 无心跳由后台线程直接写
     /// RunLog（其写入队列与主线程无关），卡死持续时每 5s 再记一次，
     /// 主线程恢复时补记总间隔。
+    // 主线程轻量面包屑：只在关键阶段切换时写入（NSLock 仅持微秒），
+    // 卡死时由后台看门狗线程直接读出，主线程不动也能定位卡在哪一段。
+    private static let breadcrumbLock = NSLock()
+    nonisolated(unsafe) private static var currentBreadcrumb = "launch"
+    nonisolated(unsafe) private static var breadcrumbTrail: [String] = []
+
+    static func note(_ step: String, trail: Bool = true) {
+        breadcrumbLock.withLock {
+            currentBreadcrumb = step
+            if trail {
+                breadcrumbTrail.append(step)
+                if breadcrumbTrail.count > 8 { breadcrumbTrail.removeFirst(breadcrumbTrail.count - 8) }
+            }
+        }
+    }
+
+    private static func breadcrumbSummary() -> String {
+        breadcrumbLock.withLock {
+            let trail = breadcrumbTrail.suffix(5).joined(separator: " > ")
+            return trail.isEmpty ? currentBreadcrumb : "\(currentBreadcrumb) [\(trail)]"
+        }
+    }
+
     private static var heartbeatStarted = false
     private static let beatLock = NSLock()
     nonisolated(unsafe) private static var lastBeat = Date()
@@ -129,166 +152,224 @@ enum DiagFlags {
                     return (gap, shouldReport)
                 }
                 if shouldReport {
-                    mark("看门狗：主线程已 \(String(format: "%.1f", gap))s 无心跳（疑似卡死，后台线程记录）")
+                    mark("看门狗：主线程已 \(String(format: "%.1f", gap))s 无心跳（疑似卡死，现场=\(breadcrumbSummary())）")
                 }
             }
         }
     }
 }
 
+private enum GateSlotContext {
+    @TaskLocal static var inPlatformLoadGate = false
+}
+
 /// 全局加载预算：任一时刻只许 1 个平台在加载（首页/音乐库/收藏/
 /// 精选/到达补齐共用），且相邻两个平台之间留冷却，让主线程在
-/// 两波回复转换/发布之间有喘息处理触摸与滚动。用户实测 4 个平台
-/// 齐发即触摸死、加载多了就卡——总量与到达密度都要压。
-/// 等待者用带 ticket 的 continuation 队列；任务取消时按 ticket
-/// 移除并唤醒，绝不残留悬挂等待者或误发额外名额。
-@MainActor
-final class PlatformLoadGate {
+/// 两波回复转换/发布之间有喘息处理触摸与滚动。
+///
+/// 所有内部计数/队列状态由独立 NSLock 保护：不依赖
+/// withTaskCancellationHandler / withCheckedContinuation 闭包的
+/// 隐式 actor 隔离（部分 Swift 6.x 工具链 #isolation 解析为 nil 时，
+/// 闭包会跑到并发线程池上，裸改 @MainActor 字典会造成数据竞争损坏）。
+/// 取消在 onCancel 里同步摘除票据并恢复 continuation；槽内硬超时 +
+/// @TaskLocal 防重入防名额泄漏与自死锁。
+final class PlatformLoadGate: @unchecked Sendable {
     static let shared = PlatformLoadGate(limit: 1, cooldown: 0.4)
     private let limit: Int
     private let cooldown: TimeInterval
+    private let lock = NSLock()
     private var running = 0
     private var lastFinished = Date.distantPast
-    /// Ticketed FIFO queue with cancellation removal. The old queue
-    /// stored bare continuations: a cancelled waiter stayed queued,
-    /// then on resume called `release()` and handed out an extra slot
-    /// while the current holder was still running — several platforms
-    /// ended up inside a limit-1 gate together.
     private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var order: [UUID] = []
     private var granted = Set<UUID>()
-    private var cooldownTask: Task<Void, Never>?
+    private var cooldownTimerActive = false
 
     init(limit: Int, cooldown: TimeInterval = 0) {
         self.limit = limit
         self.cooldown = cooldown
     }
 
-    func withSlot(_ body: @MainActor () async -> Void) async {
+    func withSlot(timeout: TimeInterval? = 25, label: String = "gate",
+                  _ body: @escaping @MainActor () async -> Void) async {
         if Task.isCancelled { return }
+        // 非重入 limit-1 闸门的槽内再次调 withSlot：直接内联执行，不重复拿票。
+        if GateSlotContext.inPlatformLoadGate {
+            if !Task.isCancelled { await body() }
+            return
+        }
         let ticket = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                if Task.isCancelled {
-                    continuation.resume()
-                    return
-                }
-                if running < limit, Date().timeIntervalSince(lastFinished) >= cooldown, waiters.isEmpty {
-                    running += 1
-                    granted.insert(ticket)
-                    continuation.resume()
-                } else {
-                    order.append(ticket)
-                    waiters[ticket] = continuation
-                }
+                enqueueOrGrant(ticket, continuation)
             }
         } onCancel: {
-            Task { @MainActor [weak self] in self?.cancelWaiter(ticket) }
+            // 同步锁保护摘除，无需切回 MainActor，取消即时生效。
+            cancelWaiter(ticket)
         }
-        guard granted.remove(ticket) != nil else { return }
-        if !Task.isCancelled { await body() }
+        let claimed = lock.withLock { granted.remove(ticket) != nil }
+        guard claimed else { return }
+        if Task.isCancelled {
+            release()
+            return
+        }
+        DiagFlags.note("gate-body:\(label)")
+        await GateSlotContext.$inPlatformLoadGate.withValue(true) {
+            if let timeout {
+                await PlatformTimeout.run(seconds: timeout, label: "闸门:\(label)") {
+                    await body()
+                }
+            } else {
+                await body()
+            }
+        }
+        DiagFlags.note("gate-free", trail: false)
         release()
     }
 
+    private func enqueueOrGrant(_ ticket: UUID, _ continuation: CheckedContinuation<Void, Never>) {
+        lock.lock()
+        if Task.isCancelled {
+            lock.unlock()
+            continuation.resume()
+            return
+        }
+        if running < limit, Date().timeIntervalSince(lastFinished) >= cooldown, order.isEmpty {
+            running += 1
+            granted.insert(ticket)
+            lock.unlock()
+            continuation.resume()
+            return
+        }
+        order.append(ticket)
+        waiters[ticket] = continuation
+        // 入队即尝试排冷却唤醒：修复 release() 时队列为空未启动冷却计时、
+        // 随后冷却窗内到达的请求永远挂在队列里无人 pump 的死锁。
+        scheduleCooldownLocked()
+        lock.unlock()
+    }
+
     private func cancelWaiter(_ ticket: UUID) {
-        guard let continuation = waiters.removeValue(forKey: ticket) else { return }
+        lock.lock()
+        guard let continuation = waiters.removeValue(forKey: ticket) else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
         continuation.resume()
     }
 
     private func release() {
+        lock.lock()
         lastFinished = Date()
         if running > 0 { running -= 1 }
-        pump()
+        pumpLocked()
+        lock.unlock()
     }
 
-    private func pump() {
-        guard running < limit, waiters.isEmpty == false else { return }
-        if cooldownTask != nil { return }
-        let delay = max(0, cooldown - Date().timeIntervalSince(lastFinished))
-        if delay > 0 {
-            cooldownTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(delay))
-                guard let self else { return }
-                self.cooldownTask = nil
-                self.pump()
+    private func pumpLocked() {
+        while running < limit, !order.isEmpty {
+            if cooldown > 0, Date().timeIntervalSince(lastFinished) < cooldown {
+                scheduleCooldownLocked()
+                return
             }
-            return
-        }
-        while !order.isEmpty {
             let ticket = order.removeFirst()
             guard let continuation = waiters.removeValue(forKey: ticket) else { continue }
-            if running >= limit { waiters[ticket] = continuation; order.append(ticket); return }
             running += 1
             granted.insert(ticket)
             continuation.resume()
-            return
+        }
+        if running == 0, waiters.isEmpty {
+            cooldownTimerActive = false
+        }
+    }
+
+    /// Caller holds `lock`.
+    private func scheduleCooldownLocked() {
+        guard !cooldownTimerActive, cooldown > 0, running < limit, !order.isEmpty else { return }
+        let remaining = max(0, cooldown - Date().timeIntervalSince(lastFinished))
+        guard remaining > 0 else { return }
+        cooldownTimerActive = true
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + remaining) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            self.cooldownTimerActive = false
+            self.pumpLocked()
+            self.lock.unlock()
         }
     }
 }
 
 /// 全局数据到达预算：所有页面的回复转换/注册分片共用一道闸，
-/// 任一时刻只跑一片（≤10 条），片间留 8ms 给触摸与滚动。
-/// 用户实测只要有数据加载的页面都有几率卡死——单页限流不够，
-/// 多页同挂时各页分片叠加仍能饱和主线程，必须全局串行分片。
-@MainActor
-final class ArrivalBudget {
+/// 任一时刻只跑一片，片间留 12ms（连续 8 片后让 45ms）给触摸与滚动。
+/// 队列状态同样由 NSLock 保护，避免跨闭包并发读写损坏。
+final class ArrivalBudget: @unchecked Sendable {
     static let shared = ArrivalBudget()
+    private let lock = NSLock()
     private var busy = false
     private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     private var order: [UUID] = []
     private var granted = Set<UUID>()
+    private var chunksSinceBreath = 0
 
     func chunk(_ body: @MainActor () throws -> Void) async rethrows {
         if Task.isCancelled { return }
         let ticket = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                if Task.isCancelled || busy == false {
-                    if Task.isCancelled {
-                        continuation.resume()
-                    } else {
-                        busy = true
-                        granted.insert(ticket)
-                        continuation.resume()
-                    }
-                    return
+                lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume()
+                } else if !busy, order.isEmpty {
+                    busy = true
+                    granted.insert(ticket)
+                    lock.unlock()
+                    continuation.resume()
+                } else {
+                    order.append(ticket)
+                    waiters[ticket] = continuation
+                    lock.unlock()
                 }
-                order.append(ticket)
-                waiters[ticket] = continuation
             }
         } onCancel: {
-            Task { @MainActor [weak self] in self?.cancelWaiter(ticket) }
+            lock.lock()
+            let continuation = waiters.removeValue(forKey: ticket)
+            lock.unlock()
+            continuation?.resume()
         }
-        guard granted.remove(ticket) != nil else { return }
-        if !Task.isCancelled {
-            do {
-                try body()
-            } catch {
-                finishChunk()
-                throw error
-            }
+        let claimed = lock.withLock { granted.remove(ticket) != nil }
+        guard claimed else { return }
+        do {
+            if !Task.isCancelled { try await body() }
+        } catch {
+            finishChunk()
+            throw error
         }
-        // 片间让出：触摸/滚动先行，下一片随后。
-        try? await Task.sleep(for: .milliseconds(8))
+        // 片间让出：触摸/滚动先行；连续第 8 片额外多让一口气，避免
+        // 多路数据持续到达时 8ms 间隔仍然把主线程排在满载状态。
+        let breath = lock.withLock { () -> Bool in
+            chunksSinceBreath += 1
+            if chunksSinceBreath >= 8 { chunksSinceBreath = 0; return true }
+            return false
+        }
+        try? await Task.sleep(for: .milliseconds(breath ? 45 : 12))
         finishChunk()
     }
 
-    private func cancelWaiter(_ ticket: UUID) {
-        guard let continuation = waiters.removeValue(forKey: ticket) else { return }
-        continuation.resume()
-    }
-
     private func finishChunk() {
-        if !order.isEmpty {
-            while !order.isEmpty {
-                let next = order.removeFirst()
-                guard let continuation = waiters.removeValue(forKey: next) else { continue }
-                granted.insert(next)
-                continuation.resume()
-                return
-            }
+        lock.lock()
+        var nextContinuation: CheckedContinuation<Void, Never>?
+        while !order.isEmpty {
+            let next = order.removeFirst()
+            guard let continuation = waiters.removeValue(forKey: next) else { continue }
+            granted.insert(next)
+            nextContinuation = continuation
+            break
         }
-        busy = false
+        if nextContinuation == nil { busy = false }
+        lock.unlock()
+        nextContinuation?.resume()
     }
 }
 

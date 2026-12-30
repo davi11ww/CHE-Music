@@ -30,6 +30,10 @@ actor ImageCache {
         let generation: UInt64
         let task: Task<PlatformImage?, Never>
         var preview: PlatformImage?
+        /// Number of live `image(for:)` callers awaiting `task`. When the last
+        /// caller cancels we cancel the shared task so it stops holding one of
+        /// the 4 network permits while coalesced callers keep it alive.
+        var waiterCount = 1
     }
     private var inflight: [String: Request] = [:]
     /// 图片加载预算：快速滚动时几百个 cell 同时请求封面，磁盘探测/
@@ -75,15 +79,21 @@ actor ImageCache {
         let sourceURL = url.imageSourceURL
         let requestGeneration = generation
         if let existing = inflight[key], existing.generation == requestGeneration {
+            inflight[key]?.waiterCount += 1
             if let onCachedImage, let preview = existing.preview { await onCachedImage(preview) }
-            return await existing.task.value
+            return await withTaskCancellationHandler {
+                await existing.task.value
+            } onCancel: {
+                Task { await self.releaseCaller(key: key, generation: requestGeneration) }
+            }
         }
         // Register the complete load before its first actor hop. Recycled rows
         // requesting the same cover share disk I/O and decoding as well as HTTP.
         let task = Task<PlatformImage?, Never> { [self] in
+            let queuedAt = Date()
             while activeLoads >= maxConcurrentLoads {
-                if Task.isCancelled { return nil }
-                try? await Task.sleep(for: .milliseconds(50))
+                if Task.isCancelled || Date().timeIntervalSince(queuedAt) > 20 { return nil }
+                try? await Task.sleep(for: .milliseconds(40))
             }
             if Task.isCancelled { return nil }
             activeLoads += 1
@@ -118,9 +128,12 @@ actor ImageCache {
                 // fallback while fetching the actual requested CDN resource.
             }
             let stale = resident?.image ?? exact ?? offline ?? preview
-            var request = URLRequest(url: sourceURL)
+            // 12s 空闲超时：默认 60s 超时的挂起 CDN 请求会把 4 个全局图片
+            // 名额占满一分钟，首页和封面墙新图全部排不出来。
+            var request = URLRequest(url: sourceURL, timeoutInterval: 12)
             if stale != nil { request.cachePolicy = .reloadIgnoringLocalCacheData }
-            guard let (data, response) = try? await session.data(for: request),
+            guard !Task.isCancelled,
+                  let (data, response) = try? await session.data(for: request),
                   (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? true,
                   let image = await Self.decoded(data, for: url) else { return stale }
             if generation == requestGeneration {
@@ -130,10 +143,26 @@ actor ImageCache {
             return image
         }
         inflight[key] = Request(generation: requestGeneration, task: task, preview: nil)
-        let result = await task.value
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { await self.releaseCaller(key: key, generation: requestGeneration) }
+        }
         if inflight[key]?.generation == requestGeneration { inflight[key] = nil }
         // Smaller fallbacks must not prevent a later resolution upgrade.
         return result
+    }
+
+    private func releaseCaller(key: String, generation: UInt64) {
+        guard let request = inflight[key], request.generation == generation else { return }
+        var updated = request
+        updated.waiterCount -= 1
+        if updated.waiterCount <= 0 {
+            updated.task.cancel()
+            inflight[key] = nil
+        } else {
+            inflight[key] = updated
+        }
     }
 
     /// The source cover is cached as usual; only the composed heart variant

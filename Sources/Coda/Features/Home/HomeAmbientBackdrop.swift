@@ -1,80 +1,120 @@
 import Combine
 import SwiftUI
 
+/// Only CDNs whose image size pipeline we know accept these size rewrites.
+/// NetEase's `param=` appended to arbitrary hosts (signed URLs, special CDNs)
+/// causes 400/403 and leaves wall slots with nothing to draw.
+private func isSizeSafeCoverHost(_ url: URL) -> Bool {
+    guard let host = url.host?.lowercased() else { return false }
+    return host.contains("music.126.net") || host.contains("netease")
+        || host.contains("qpic.cn") || host.contains("gtimg.cn")
+        || host.contains("kugou.com")
+        || host.contains("douyinpic.com") || host.contains("byteimg.com")
+}
+
+private func normalizedWallPoolURL(_ raw: String) -> URL? {
+    guard let original = URL(string: raw) else { return nil }
+    if isSizeSafeCoverHost(original) { return original.resizedImageURL(256) ?? original }
+    return original
+}
+
+/// Ordered candidate URLs for a pool entry: size-safe hosts try the 160 tier
+/// first then the pool URL; other hosts go straight to their original URL.
+private func wallTileLoadURLs(for poolURL: URL) -> [URL] {
+    var result: [URL] = []
+    var seen = Set<String>()
+    func push(_ candidate: URL?) {
+        guard let candidate, seen.insert(candidate.absoluteString).inserted else { return }
+        result.append(candidate)
+    }
+    if isSizeSafeCoverHost(poolURL) {
+        push(poolURL.absoluteString.resizedImageURL(160))
+        push(poolURL)
+    } else {
+        push(poolURL)
+    }
+    return result
+}
+
 extension AggregateHomeModel {
     /// Covers lending their colours/artwork to the ambient backdrop: featured
     /// cards first, then daily songs, playlists, radars and new albums.
+    ///
+    /// Append-only pool: existing entries keep their positions, newly
+    /// arriving covers only join the tail. The previous getter re-sorted
+    /// from unordered `Dictionary.values` and prepending modules on every
+    /// invalidation, permuting URLs at existing wall tile indices; and it
+    /// froze forever once 12 URLs (including failed ones) arrived.
     var ambientCoverURLs: [URL] {
-        // Memoized with the feature slots: this getter runs inside view
-        // bodies, and recomputing it (plus its UserDefaults cache
-        // check) on every pass was part of the launch freeze.
         // 极光与封面墙是正式功能，不受诊断开关影响。
         if let cachedAmbientCoverURLs { return cachedAmbientCoverURLs }
+        let hub = CoverWallImageHub.shared
         var seen = Set<String>()
-        var urls: [URL] = []
-        func add(_ url: URL?) {
-            guard let url, seen.insert(url.absoluteString).inserted, urls.count < 36 else { return }
-            urls.append(url)
+        var fresh: [URL] = []
+        func addString(_ raw: String?) {
+            guard let raw, !raw.isEmpty, fresh.count < 96 else { return }
+            // Resize known size-safe CDNs BEFORE deduplicating so one cover
+            // does not enter twice under unscaled and ?param=256y256 URLs;
+            // unknown/signed hosts keep their byte-exact URL.
+            let normalized = normalizedWallPoolURL(raw)
+            guard let normalized, hub.allows(normalized),
+                  seen.insert(normalized.absoluteString).inserted else { return }
+            fresh.append(normalized)
         }
-        for slot in featureSlots { add(slot.feature?.coverURL) }
+        func addURL(_ url: URL?) {
+            if let url { addString(url.absoluteString) }
+        }
+
+        for slot in featureSlots { addURL(slot.feature?.coverURL) }
         for home in homes {
-            for track in home.daily.prefix(12) { add(track.album.picUrl?.resizedImageURL(256)) }
-            for track in home.suggestions.likedTracks.prefix(12) {
-                add(track.album.picUrl?.resizedImageURL(256))
+            for track in home.daily.prefix(16) { addString(track.album.picUrl) }
+            for track in home.suggestions.likedTracks.prefix(16) { addString(track.album.picUrl) }
+            for playlist in home.featuredPlaylists.prefix(24) { addString(playlist.coverURL) }
+            for radar in home.radars.prefix(16) { addString(radar.coverURL) }
+            for album in home.albums.prefix(24) { addString(album.picUrl) }
+            // Sort slot keys: Dictionary.values order changes as slots arrive.
+            let keys = home.discovery.contents.keys.sorted {
+                "\($0.rawValue)" < "\($1.rawValue)"
             }
-            for playlist in home.featuredPlaylists { add(playlist.coverURL?.resizedImageURL(256)) }
-            for radar in home.radars { add(radar.coverURL?.resizedImageURL(256)) }
-            for album in home.albums { add(album.picUrl?.resizedImageURL(256)) }
-            // 发现模块与资料库歌单补齐数据源：早期只有基准平台时
-            // 墙上只有几个专辑来回重复，看着像没铺满。
-            for content in home.discovery.contents.values {
+            for key in keys {
+                guard let content = home.discovery.contents[key] else { continue }
                 switch content {
                 case .playlists(let playlists):
-                    for playlist in playlists.prefix(12) { add(playlist.coverURL?.resizedImageURL(256)) }
+                    for playlist in playlists.prefix(12) { addString(playlist.coverURL) }
                 case .songs(let tracks):
-                    for track in tracks.prefix(8) { add(track.album.picUrl?.resizedImageURL(256)) }
+                    for track in tracks.prefix(10) { addString(track.album.picUrl) }
                 }
             }
-            for playlist in AggregateMode.shared.playlists(of: home.provider).prefix(16) {
-                add(playlist.coverURL?.resizedImageURL(256))
+            for playlist in AggregateMode.shared.playlists(of: home.provider).prefix(24) {
+                addString(playlist.coverURL)
             }
         }
-        // Fill a thin early set from last session's covers so the wall
-        // shows on the first frame; once a real set of four or more
-        // lands it is frozen for the session. Recomputing (and
-        // clearing) this on every data wave restarted the aurora
-        // colour tasks and re-tiled the whole cover wall several
-        // times a second right after launch — the one-second freeze.
-        let realCount = urls.count
-        // 不足 12 张用上次缓存补齐到墙满；真实封面凑齐 12 张才冻结，
-        // 否则早期 4 张就冻结、后面平台到达也不再补，墙一直稀疏。
-        if urls.count < 12 {
-            for url in (UserDefaults.standard.stringArray(forKey: Self.ambientCoverCacheKey) ?? [])
-                .compactMap(URL.init(string:)) {
-                add(url)
-                if urls.count >= 24 { break }
+
+        var pool: [URL] = []
+        var inPool = Set<String>()
+        for url in lastAmbientCoverURLs where hub.allows(url) && inPool.insert(url.absoluteString).inserted {
+            pool.append(url)
+        }
+        for url in fresh where !inPool.contains(url.absoluteString) {
+            if pool.count >= 36 { break }
+            inPool.insert(url.absoluteString)
+            pool.append(url)
+        }
+        // Cold-start bridge while live sources are thin: last session's
+        // VERIFIED covers sit at the tail only (never ahead of real covers),
+        // and the hub evicts any of them that fail to load.
+        if pool.count < 12 {
+            for raw in UserDefaults.standard.stringArray(forKey: Self.ambientCoverCacheKey) ?? [] {
+                guard let url = URL(string: raw), hub.allows(url),
+                      !inPool.contains(url.absoluteString) else { continue }
+                inPool.insert(url.absoluteString)
+                pool.append(url)
+                if pool.count >= 24 { break }
             }
         }
-        // A set padded from last session's cache must not freeze or
-        // overwrite the cache: stale signed URLs would pin the wall
-        // and aurora to dead artwork for the whole session.
-        guard realCount >= 12 else {
-            // 填充结果也缓存（不写回 UserDefaults 缓存）；真实数据
-            // 到达时 merged 发布会清掉未冻结的缓存重算。重算结果
-            // 比上一份还少时保留上一份，封面墙加载后不消失。
-            if urls.count >= 4 { lastAmbientCoverURLs = urls }
-            let kept = urls.count >= lastAmbientCoverURLs.count ? urls : lastAmbientCoverURLs
-            cachedAmbientCoverURLs = kept
-            return kept
-        }
-        let strings = urls.map(\.absoluteString)
-        if UserDefaults.standard.stringArray(forKey: Self.ambientCoverCacheKey) != strings {
-            UserDefaults.standard.set(strings, forKey: Self.ambientCoverCacheKey)
-        }
-        cachedAmbientCoverURLs = urls
-        lastAmbientCoverURLs = urls
-        ambientCoverFrozen = true
-        return urls
+        lastAmbientCoverURLs = pool
+        cachedAmbientCoverURLs = pool
+        return pool
     }
 
     private static let ambientCoverCacheKey = "ambientCoverURLsCache"
@@ -249,12 +289,247 @@ struct AuroraBackdropView: View {
 /// or replays. The motion is a layer transform only — no TimelineView
 /// rebuilding rows every frame, and no backdrop material re-blurring the
 /// moving wall (that pair was the jank).
+/// Fixed 28-slot grid and decoded-image store for the cover wall.
+///
+/// Why the wall flashed once and looked sparse even after scroll-offset fixes:
+/// `HomeCoverWall` mapped `coverURLs` straight onto tile indices while
+/// `coverURLs` was recomputed every ~600ms from growing home modules and
+/// unordered dictionary order. Any reorder gave an existing tile a new URL,
+/// so `CachedAsyncImage` dropped its shown image and went back to its faint
+/// 25%-opacity placeholder while re-queuing behind 4 global image permits.
+/// Unverified URLs also counted toward the "12 covers" freeze and dead ones
+/// never got replaced.
+///
+/// This hub keeps 28 slot positions stable (existing URLs never move; new
+/// covers only fill empty slots or slots holding duplicate URLs), keeps
+/// decoded images resident for the session, evicts failed/22s-timeout URLs
+/// and swaps another candidate into that exact slot, and only persists URLs
+/// that actually produced pixels. Loads at most 3 concurrently so home cards
+/// always keep at least one of the app's 4 image-cache permits.
+@MainActor
+private final class CoverWallImageHub: ObservableObject {
+    static let shared = CoverWallImageHub()
+    static let slotCount = 28
+    static let slotsPerRow = 7
+    private static let cacheKey = "ambientCoverURLsCache"
+    /// Slot visitation order that spreads early covers evenly across all 4
+    /// rows (col 0 of rows 0..3, then col 1 of rows 0..3, ...). Sequential
+    /// slot order put the first 3–6 loaded covers all into the top row —
+    /// combined with the bottom mask that looked like "only sparse tilted
+    /// tiles at the top, the rest disappeared".
+    static let fillOrder: [Int] = (0..<slotsPerRow).flatMap { col in
+        (0..<4).map { row in row * slotsPerRow + col }
+    }
+
+    @Published private(set) var slots: [URL] = []
+    @Published private(set) var images: [String: PlatformImage] = [:]
+
+    private var candidates: [URL] = []
+    private var failedUntil: [String: Date] = [:]
+    private var inflight: [String: Task<Void, Never>] = [:]
+    private var timers: [String: Task<Void, Never>] = [:]
+    private var queue: [URL] = []
+    private var running = 0
+    private var lastLogAt = Date.distantPast
+
+    var showsWall: Bool {
+        Set(slots.map(\.absoluteString)).count >= 4
+    }
+
+    var rows: [[URL]] {
+        (0..<4).map { row in
+            let start = row * Self.slotsPerRow
+            guard start < slots.count else { return [] }
+            return Array(slots[start..<min(start + Self.slotsPerRow, slots.count)])
+        }
+    }
+
+    func allows(_ url: URL) -> Bool {
+        guard let until = failedUntil[url.absoluteString] else { return true }
+        return Date() >= until
+    }
+
+    func setCandidates(_ urls: [URL]) {
+        candidates = urls
+        refillSlots()
+        enqueueMissing()
+        logSummary()
+    }
+
+    private func refillSlots() {
+        let now = Date()
+        failedUntil = failedUntil.filter { $0.value > now }
+        let usable = candidates.filter { allows($0) }
+        guard !usable.isEmpty else {
+            if !slots.isEmpty { slots = [] }
+            return
+        }
+
+        var next: [URL?] = Array(repeating: nil, count: Self.slotCount)
+        var used = Set<String>()
+        // Pass 1: pin existing unique URLs to their current slots.
+        for i in 0..<Self.slotCount where i < slots.count {
+            let url = slots[i]
+            if allows(url), used.insert(url.absoluteString).inserted {
+                next[i] = url
+            }
+        }
+        var cursor = 0
+        func takeUnused() -> URL? {
+            while cursor < usable.count {
+                let candidate = usable[cursor]
+                cursor += 1
+                if used.insert(candidate.absoluteString).inserted { return candidate }
+            }
+            return nil
+        }
+        // Pass 2: fill open slots with new unique candidates first, visiting
+        // in row-interleaved order so partial candidate pools cover all 4 rows.
+        for slotIndex in Self.fillOrder where next[slotIndex] == nil {
+            if let url = takeUnused() { next[slotIndex] = url }
+        }
+        // Pass 3: fewer than 28 unique covers so far — fill the rest by
+        // cycling candidates in the same interleaved order so every row is
+        // full and repeated slots upgrade to unique covers as they arrive.
+        if !usable.isEmpty {
+            var cycle = 0
+            for slotIndex in Self.fillOrder where next[slotIndex] == nil {
+                next[slotIndex] = usable[cycle % usable.count]
+                cycle += 1
+            }
+        }
+        let resolved = next.compactMap { $0 }
+        if resolved != slots { slots = resolved }
+    }
+
+    private func enqueueMissing() {
+        for index in Self.fillOrder where index < slots.count {
+            let url = slots[index]
+            let key = url.absoluteString
+            guard images[key] == nil, inflight[key] == nil, allows(url),
+                  !queue.contains(where: { $0.absoluteString == key }) else { continue }
+            queue.append(url)
+        }
+        pump()
+    }
+
+    private func pump() {
+        while running < 3, !queue.isEmpty {
+            let url = queue.removeFirst()
+            let key = url.absoluteString
+            if images[key] != nil || inflight[key] != nil || !allows(url) { continue }
+            running += 1
+            startLoad(url)
+        }
+    }
+
+    private func startLoad(_ url: URL) {
+        let key = url.absoluteString
+        let targets = wallTileLoadURLs(for: url)
+        let gate = OneShotGate()
+        let work = Task { @MainActor [weak self] in
+            var loaded: PlatformImage? = nil
+            for target in targets {
+                if Task.isCancelled { break }
+                loaded = await ImageCache.shared.image(for: target)
+                if loaded != nil { break }
+            }
+            guard gate.testAndSet() else { return }
+            self?.complete(key: key, image: loaded)
+        }
+        // 15s 单次总预算；ImageCache 内部 HTTP 空闲超时 12s，work.cancel()
+        // 也会沿新加的取消传导取消内层请求，立即释放 4 个全局图片名额之一。
+        let timer = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(15))
+            guard !Task.isCancelled, gate.testAndSet() else { return }
+            work.cancel()
+            self?.complete(key: key, image: nil)
+        }
+        inflight[key] = work
+        timers[key] = timer
+    }
+
+    private func complete(key: String, image: PlatformImage?) {
+        inflight.removeValue(forKey: key)
+        timers.removeValue(forKey: key)?.cancel()
+        running = max(0, running - 1)
+        if let image {
+            images[key] = image
+            if images.count > 72 {
+                let onScreen = Set(slots.map(\.absoluteString))
+                for old in Array(images.keys) where !onScreen.contains(old) {
+                    images.removeValue(forKey: old)
+                    if images.count <= 72 { break }
+                }
+            }
+            persistVerified()
+        } else {
+            failedUntil[key] = Date().addingTimeInterval(180)
+            refillSlots()
+        }
+        enqueueMissing()
+        logSummary()
+    }
+
+    private func persistVerified() {
+        var ordered: [String] = []
+        var seen = Set<String>()
+        for url in candidates + slots {
+            let key = url.absoluteString
+            if images[key] != nil, seen.insert(key).inserted {
+                ordered.append(key)
+                if ordered.count >= 36 { break }
+            }
+        }
+        guard !ordered.isEmpty else { return }
+        if UserDefaults.standard.stringArray(forKey: Self.cacheKey) != ordered {
+            UserDefaults.standard.set(ordered, forKey: Self.cacheKey)
+        }
+    }
+
+    private func logSummary() {
+        let now = Date()
+        guard now.timeIntervalSince(lastLogAt) >= 4 else { return }
+        lastLogAt = now
+        let distinct = Set(slots.map(\.absoluteString)).count
+        let hosts = Set(failedUntil.keys.compactMap { URL(string: $0)?.host }).sorted()
+            .prefix(3).joined(separator: ",")
+        let extra = hosts.isEmpty ? "" : " 失败域=\(hosts)"
+        DiagFlags.mark("封面墙 槽位=\(slots.count) 去重=\(distinct) 已出图=\(images.count) 冷却中=\(failedUntil.count)\(extra)")
+    }
+}
+
+private final class OneShotGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+    func testAndSet() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if fired { return false }
+        fired = true
+        return true
+    }
+}
+
+/// Scheme 2, home only: tilted rows of cover tiles drifting like a conveyor
+/// across the top third, under a soft veil dissolving into the aurora
+/// below. Parallax-lags and fades out as the page scrolls. With too few
+/// covers it stays away and the aurora carries the page alone.
+///
+/// Seamless loop: each row is one sequence of tiles duplicated back to
+/// back, translated by exactly one sequence width with a linear
+/// repeat-forever transform animation. At the wrap the second copy sits
+/// where the first started, so the wall never jumps back to the beginning
+/// or replays. The motion is a layer transform only — no TimelineView
+/// rebuilding rows every frame, and no backdrop material re-blurring the
+/// moving wall (that pair was the jank).
 struct HomeCoverWall: View {
     let coverURLs: [URL]
     /// Vertical scroll offset of the home list (0 at rest, negative scrolled up).
     let scrollOffset: CGFloat
 
     @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject private var hub = CoverWallImageHub.shared
     private var base: Color { Theme.LikedMusic.background(colorScheme) }
     private var isDark: Bool { colorScheme == .dark }
 
@@ -265,7 +540,7 @@ struct HomeCoverWall: View {
     var body: some View {
         ZStack(alignment: .top) {
             Color.clear
-            if coverURLs.count >= 4 {
+            if hub.showsWall {
                 wall
                     .opacity(wallOpacity)
                     .offset(y: min(max(-scrollOffset * 0.35, 0), 120))
@@ -274,16 +549,20 @@ struct HomeCoverWall: View {
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .animation(.easeInOut(duration: 0.6), value: coverURLs.count >= 4)
+        .animation(.easeInOut(duration: 0.6), value: hub.showsWall)
+        .onAppear { hub.setCandidates(coverURLs) }
+        .onChange(of: coverURLs) { _, new in hub.setCandidates(new) }
     }
 
     private var wall: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
+            let rows = hub.rows
             VStack(spacing: 8) {
                 ForEach(0..<4, id: \.self) { row in
                     CoverWallRow(
-                        urls: rowURLs(row: row, width: width),
+                        urls: row < rows.count ? rows[row] : [],
+                        images: hub.images,
                         speed: row.isMultiple(of: 2) ? 11 : -8,
                         entranceDelay: Double(row) * 0.12
                     )
@@ -326,17 +605,6 @@ struct HomeCoverWall: View {
         }
         .frame(height: 300)
     }
-
-    /// One row's tile sequence: enough tiles to cover the (tilted, scaled)
-    /// width, covers repeating with a row offset so a short library still
-    /// fills the wall. The sequence is what gets duplicated for the loop.
-    private func rowURLs(row: Int, width: CGFloat) -> [URL] {
-        let count = min(7, Int(width / (CoverWallRow.pitch * 1.15)) + 3) // 全墙瓦片 ≤60
-        return (0..<count).map { index in
-            let url = coverURLs[(row * 5 + index) % coverURLs.count]
-            return url.absoluteString.resizedImageURL(160) ?? url
-        }
-    }
 }
 
 /// One conveyor row: the tile sequence twice, sliding by one sequence
@@ -344,6 +612,7 @@ struct HomeCoverWall: View {
 /// regardless of what the page above it is doing.
 private struct CoverWallRow: View {
     let urls: [URL]
+    let images: [String: PlatformImage]
     /// Points per second; sign is direction.
     let speed: Double
     var entranceDelay: Double = 0
@@ -360,7 +629,18 @@ private struct CoverWallRow: View {
     @State private var entranceTask: Task<Void, Never>?
     @State private var loopTask: Task<Void, Never>?
 
-    private var sequenceWidth: CGFloat { CGFloat(urls.count) * Self.pitch }
+    /// Repeat the 7-slot row enough times that one sequence covers the full
+    /// tilted+scaled screen width (~540pt > 430pt screen after -7° rotation),
+    /// so shifting by one sequence width never exposes an empty right edge.
+    private var displayURLs: [URL] {
+        guard !urls.isEmpty else { return [] }
+        var result: [URL] = []
+        var index = 0
+        while result.count < 9 { result.append(urls[index % urls.count]); index += 1 }
+        return result
+    }
+
+    private var sequenceWidth: CGFloat { CGFloat(max(displayURLs.count, 1)) * Self.pitch }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -399,8 +679,6 @@ private struct CoverWallRow: View {
         }
     }
 
-    /// Actually end the repeat-forever animation; merely flipping
-    /// `running` left it compositing off-screen forever.
     private func stopLoop() {
         running = false
         loopTask?.cancel()
@@ -419,9 +697,7 @@ private struct CoverWallRow: View {
         let duration = Double(sequenceWidth) / abs(speed)
         if speed < 0 {
             // Commit the left-shifted start without animation on its own
-            // render pass first. Mutating shifted = true and then toggling
-            // it back inside one synchronous block coalesces to false -> false
-            // in SwiftUI, so negative rows never looped and jumped on wake.
+            // render pass first, then animate on a later pass.
             var reset = Transaction()
             reset.disablesAnimations = true
             withTransaction(reset) { shifted = true }
@@ -443,13 +719,28 @@ private struct CoverWallRow: View {
 
     private var sequence: some View {
         HStack(spacing: 8) {
-            ForEach(Array(urls.enumerated()), id: \.offset) { _, url in
-                // Tile size is decided by layout alone, never by the
-                // image's pixel size: fixed frame both axes + clipped.
-                CachedAsyncImage(url: url, animated: false) { Color.secondary.opacity(0.25) }
-                    .frame(width: Self.tile, height: Self.tile)
-                    .clipped()
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            ForEach(Array(displayURLs.enumerated()), id: \.offset) { _, url in
+                // Render straight from the hub's resident decoded images:
+                // once a tile has artwork it never reverts to a placeholder
+                // during pool refills. Until the first cover arrives, show a
+                // legible dim tile so the wall grid itself never looks missing.
+                Group {
+                    if let image = images[url.absoluteString] {
+                        Image(platformImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    } else {
+                        ZStack {
+                            Color.secondary.opacity(0.26)
+                            Image(systemName: "music.note")
+                                .font(.system(size: 14))
+                                .foregroundStyle(.secondary.opacity(0.5))
+                        }
+                    }
+                }
+                .frame(width: Self.tile, height: Self.tile)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }
     }
