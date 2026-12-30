@@ -57,7 +57,7 @@ struct AggregateHomeView: View {
     }
 
     var body: some View {
-        let slots = model.featureSlots
+        let slots = DiagFlags.measure("home featureSlots") { model.featureSlots }
         let featured = Set(slots.compactMap { $0.feature?.playlistID })
         ScenePreservingScrollView {
             // The title stays outside the lazy stack: once unloaded it could no
@@ -82,7 +82,9 @@ struct AggregateHomeView: View {
                             .pageHeaderTopPadding(8)
                         // One flat list, one view per section: platforms that expand into a
                         // changing number of rows make the lazy stack lose track of its rows.
-                        ForEach(AggregateSection.all(in: model.homes, featured: featured)) { section in
+                        ForEach(DiagFlags.measure("home sections") {
+                            AggregateSection.all(in: model.homes, featured: featured)
+                        }) { section in
                             AggregateSectionView(section: section)
                                 .equatable()
                                 .pageSection(kind: section.kind, estimatedHeight: 260)

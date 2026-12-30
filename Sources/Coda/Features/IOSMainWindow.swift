@@ -893,7 +893,7 @@ public struct IOSMainWindow: View {
             .preferredColorScheme(settings.appearance.colorScheme)
             // `.preferredColorScheme(nil)` does not reliably hand a fixed theme
             // back to the system; set the windows' own style too.
-            .onAppear { DiagFlags.mark("root appear \(DiagFlags.summary)"); DiagFlags.startHeartbeat(); Self.applyWindowStyle(settings.appearance) }
+            .onAppear { DiagFlags.mark("root appear \(DiagFlags.summary)"); DiagFlags.startHeartbeat(); LibraryPlaylistCache.preload(); Self.applyWindowStyle(settings.appearance) }
             // 进入精选/探索/音乐库是明确需要其他平台：把错峰激活
             // 提前（仍逐个、间隔数秒），聚合页渐进补齐。四页在
             // 自定义 pager 里同挂，onAppear 分不清真进入，用 tab 切换。

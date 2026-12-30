@@ -70,6 +70,20 @@ enum DiagFlags {
         RunLog.info(.performance, "[diag +\(ms)ms] \(step)")
     }
 
+    /// 主线程同步块耗时归因：超过 40ms 才记一行。卡死时看日志里
+    /// 心跳间隔前最后一条，就能指认是哪块同步工作占住主线程，
+    /// 不再靠猜。
+    @discardableResult
+    static func measure<T>(_ label: String, _ body: () throws -> T) rethrows -> T {
+        let began = ContinuousClock.now
+        let result = try body()
+        let elapsed = began.duration(to: .now)
+        if elapsed > .milliseconds(40) {
+            mark("主线程同步块 \(label) 耗时 \(elapsed.components.seconds)s\(elapsed.components.attoseconds / 1_000_000_000_000_000)ms")
+        }
+        return result
+    }
+
     /// 每个平台本进程的第一次插件请求时刻：与插件激活/注册打点一起，
     /// 能从日志证明启动时只有基准平台在发请求、其他平台何时才开始。
     private static let requestLock = NSLock()
@@ -134,6 +148,13 @@ final class PlatformLoadGate {
     private let cooldown: TimeInterval
     private var running = 0
     private var lastFinished = Date.distantPast
+    /// FIFO waiters resumed by the finishing load (after cooldown).
+    /// The old 100ms poll woke every queued load on the main actor
+    /// ten times a second — with home/library/favorites/picks queued
+    /// for eight platforms that was dozens of main-thread wakeups a
+    /// second competing with touch for the whole load.
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var cooldownTask: Task<Void, Never>?
 
     init(limit: Int, cooldown: TimeInterval = 0) {
         self.limit = limit
@@ -141,15 +162,38 @@ final class PlatformLoadGate {
     }
 
     func withSlot(_ body: @MainActor () async -> Void) async {
-        while running >= limit || Date().timeIntervalSince(lastFinished) < cooldown {
-            if Task.isCancelled { return }
-            try? await Task.sleep(for: .milliseconds(100))
-        }
         if Task.isCancelled { return }
-        running += 1
+        if running >= limit || Date().timeIntervalSince(lastFinished) < cooldown {
+            await withCheckedContinuation { waiters.append($0) }
+            if Task.isCancelled {
+                // Hand the slot straight to the next waiter.
+                release()
+                return
+            }
+        } else {
+            running += 1
+        }
         await body()
-        running -= 1
+        release()
+    }
+
+    private func release() {
         lastFinished = Date()
+        guard !waiters.isEmpty else {
+            running = max(0, running - 1)
+            return
+        }
+        // Slot transfers to the next waiter after the cooldown;
+        // `running` stays counted so nobody jumps the queue.
+        let next = waiters.removeFirst()
+        if cooldown > 0 {
+            cooldownTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(cooldown))
+                next.resume()
+            }
+        } else {
+            next.resume()
+        }
     }
 }
 

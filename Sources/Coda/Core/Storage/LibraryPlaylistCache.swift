@@ -21,6 +21,14 @@ enum LibraryPlaylistCache {
         "\(provider.rawValue):\(userID)"
     }
 
+    /// Kick the one-time disk read+decode off the main actor at
+    /// launch. `playlists()` is called from main-actor library code;
+    /// decoding the whole multi-platform cache synchronously there
+    /// was a cold-start main-thread stall.
+    static func preload() {
+        saveQueue.async { _ = loaded() }
+    }
+
     private static func loaded() -> [String: [PlaylistSummary]] {
         lock.lock()
         defer { lock.unlock() }
@@ -33,7 +41,15 @@ enum LibraryPlaylistCache {
     }
 
     static func playlists(provider: MusicProvider, userID: String) -> [PlaylistSummary] {
-        loaded()[key(provider: provider, userID: userID)] ?? []
+        // Memory only: never decode (or wait on the decode lock) on
+        // the caller's thread. Before preload lands this returns
+        // empty and the live refresh fills in as before.
+        let cached = lock.withLock { memory }
+        guard let cached else {
+            preload()
+            return []
+        }
+        return cached[key(provider: provider, userID: userID)] ?? []
     }
 
     static func save(_ playlists: [PlaylistSummary], provider: MusicProvider, userID: String) {

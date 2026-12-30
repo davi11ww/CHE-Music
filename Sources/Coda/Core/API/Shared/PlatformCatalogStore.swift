@@ -47,20 +47,38 @@ final class PlatformCatalogStore {
         guard !catalogMerged else { return }
         catalogMerged = true
         // Anything registered/restored before the merge wins over the file.
-        var merged = saved
-        if let current = loadedCatalog {
-            for (id, song) in current.songs { merged.songs[id] = song }
-            for (id, playlist) in current.playlists { merged.playlists[id] = playlist }
-            for (id, artist) in current.artists { merged.artists[id] = artist }
-            for (id, album) in current.albums { merged.albums[id] = album }
-            merged.charts.formUnion(current.charts)
-            if let pending = current.pendingCreated { merged.pendingCreated = pending }
-            if let pending = current.pendingDeleted { merged.pendingDeleted = pending }
-            if let covers = current.likedCovers {
-                merged.likedCovers = (merged.likedCovers ?? [:]).merging(covers) { _, new in new }
+        // Merge off the main actor: the saved catalog is tens of MB /
+        // tens of thousands of entries, and the merge loop on the main
+        // actor was a single synchronous stall. Registrations landing
+        // during the detached merge are replayed after (small diff).
+        let current = loadedCatalog
+        var merged = await Task.detached(priority: .userInitiated) {
+            var merged = saved
+            if let current {
+                for (id, song) in current.songs { merged.songs[id] = song }
+                for (id, playlist) in current.playlists { merged.playlists[id] = playlist }
+                for (id, artist) in current.artists { merged.artists[id] = artist }
+                for (id, album) in current.albums { merged.albums[id] = album }
+                merged.charts.formUnion(current.charts)
+                if let pending = current.pendingCreated { merged.pendingCreated = pending }
+                if let pending = current.pendingDeleted { merged.pendingDeleted = pending }
+                if let covers = current.likedCovers {
+                    merged.likedCovers = (merged.likedCovers ?? [:]).merging(covers) { _, new in new }
+                }
             }
+            return merged
+        }.value
+        if let latest = loadedCatalog, latest.songs.count != current?.songs.count
+            || latest.playlists.count != current?.playlists.count {
+            for (id, song) in latest.songs where merged.songs[id] != song { merged.songs[id] = song }
+            for (id, playlist) in latest.playlists where merged.playlists[id] != playlist {
+                merged.playlists[id] = playlist
+            }
+            for (id, artist) in latest.artists where merged.artists[id] != artist { merged.artists[id] = artist }
+            for (id, album) in latest.albums where merged.albums[id] != album { merged.albums[id] = album }
         }
         loadedCatalog = merged
+        DiagFlags.mark("catalog 合并完成 songs=\(merged.songs.count) playlists=\(merged.playlists.count)")
         if persistDeferred { persistDeferred = false; persist() }
     }
 

@@ -224,27 +224,37 @@ final class AggregateMode: ObservableObject {
     /// joins an in-flight force and cancels a plain one.
     /// 进音乐库时把首批截断的歌单从缓存展开为全量（无网络请求）。
     func expandLibraries() {
+        // One assignment, one publish: per-provider assignments
+        // invalidated every observing tab once per platform.
+        var next = libraries
+        var changed = false
         for (provider, library) in libraries {
             let full = LibraryPlaylistCache.playlists(provider: provider, userID: library.userID)
             guard full.count > library.playlists.count else { continue }
-            var next = library
-            next.playlists = provider == .netease ? full
+            var expanded = library
+            expanded.playlists = provider == .netease ? full
                 : full.map(PlatformCatalogStore.shared.applyingLikedCover)
-            libraries[provider] = next
+            next[provider] = expanded
+            changed = true
         }
+        if changed { libraries = next }
     }
 
     /// 缓存先行：进音乐库立刻把各平台上次的歌单摆出来（无请求），
     /// 网络随后逐个刷新替换，不等激活/加载才有内容。
     func seedCachedLibraries() {
+        var next = libraries
+        var changed = false
         for provider in providers where provider != account.provider {
             guard let userID = userID(of: provider) else { continue }
-            if libraries[provider]?.userID != userID || libraries[provider]?.playlists.isEmpty == true {
-                var library = libraries[provider] ?? Library(userID: userID)
+            if next[provider]?.userID != userID || next[provider]?.playlists.isEmpty == true {
+                var library = next[provider] ?? Library(userID: userID)
                 library.playlists = LibraryPlaylistCache.playlists(provider: provider, userID: userID)
-                libraries[provider] = library
+                next[provider] = library
+                changed = true
             }
         }
+        if changed { libraries = next }
     }
 
     /// 只加载一个平台的歌单/喜欢：平台错峰到达时渐进补齐用。
