@@ -234,7 +234,7 @@ final class PluginCookieJar: @unchecked Sendable {
     /// Plain view for `coda.net.cookies.list(domain?)`.
     func list(domain: String?) -> [[String: Any]] {
         ensureLoaded()
-        lock.withLock {
+        return lock.withLock {
             cookies.filter { cookie in
                 guard let domain = domain?.lowercased() else { return true }
                 let own = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
