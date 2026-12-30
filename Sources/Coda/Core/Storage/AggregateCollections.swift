@@ -108,8 +108,20 @@ final class AggregateCollections: ObservableObject {
             for provider in stale.keys { libraries[provider] = nil; gates[provider]?.invalidate() }
             await rebuild()
         }
+        // Sliding window of two, like home/library: all eight
+        // platforms at once flooded the main actor with publishes
+        // as their results landed together at launch.
         await withTaskGroup(of: Void.self) { group in
-            for provider in active { group.addTask { await self.load(provider, force: force) } }
+            var index = 0
+            while index < min(2, active.count) {
+                let provider = active[index]; index += 1
+                group.addTask { await self.load(provider, force: force) }
+            }
+            while await group.next() != nil {
+                guard index < active.count, !Task.isCancelled else { continue }
+                let provider = active[index]; index += 1
+                group.addTask { await self.load(provider, force: force) }
+            }
         }
     }
 

@@ -282,9 +282,7 @@ final class AggregateMode: ObservableObject {
                 let uid = Int(userID) ?? 0
                 let playlists = try await MusicLibrary.userPlaylists(uid: uid)
                 guard accepts(ticket, gate, provider, userID) else { return }
-                libraries[provider]?.playlists = playlists
                 LibraryPlaylistCache.save(playlists, provider: provider, userID: userID)
-                account.objectWillChange.send()
                 let liked: [Int]
                 if provider == .netease || provider == .qq {
                     liked = try await MusicLibrary.likedTrackIDs(uid: uid)
@@ -292,20 +290,25 @@ final class AggregateMode: ObservableObject {
                     liked = try await MusicLibrary.playlistDetail(id: list.id).playlist.tracks.map(\.id)
                 } else { liked = [] }
                 guard accepts(ticket, gate, provider, userID) else { return }
-                if pendingLikes.isEmpty { libraries[provider]?.likedIDs = Set(liked) }
-                if provider != .netease, let current = libraries[provider]?.playlists {
-                    let covered = current.map(PlatformCatalogStore.shared.applyingLikedCover)
-                    if covered != current { libraries[provider]?.playlists = covered }
-                }
-                libraries[provider]?.error = nil
+                // One assignment, one publish: mutating playlists,
+                // likedIDs, covers and error separately (plus manual
+                // sends) invalidated every observing tab ~9 times per
+                // platform as data arrived — the launch freeze.
+                var library = libraries[provider] ?? Library(userID: userID)
+                library.playlists = provider == .netease ? playlists
+                    : playlists.map(PlatformCatalogStore.shared.applyingLikedCover)
+                if pendingLikes.isEmpty { library.likedIDs = Set(liked) }
+                library.error = nil
+                libraries[provider] = library
                 success = true
             }
         } catch is CancellationError { return }
         catch {
             guard accepts(ticket, gate, provider, userID) else { return }
-            libraries[provider]?.error = error.localizedDescription
+            if libraries[provider]?.error != error.localizedDescription {
+                libraries[provider]?.error = error.localizedDescription
+            }
         }
-        account.objectWillChange.send()
     }
 
     private func accepts(_ ticket: PanelRefreshGate.Ticket, _ gate: PanelRefreshGate,
@@ -317,9 +320,19 @@ final class AggregateMode: ObservableObject {
     func playlists(of provider: MusicProvider) -> [PlaylistSummary] {
         let all = provider == account.provider ? account.userPlaylists : libraries[provider]?.playlists ?? []
         let liked = provider == account.provider ? account.likedSongsPlaylist?.id : all.first(where: \.isLikedSongsList)?.id
+        // Created IDs once: isCreated per playlist rebuilt the
+        // created list and linear-scanned it — O(n²) per body pass.
+        let createdIDs: Set<Int>? = provider == account.provider
+            ? Set(account.createdPlaylists.map(\.id)) : nil
+        func created(_ playlist: PlaylistSummary) -> Bool {
+            if let createdIDs {
+                return playlist.id == liked || createdIDs.contains(playlist.id)
+            }
+            return isCreated(playlist, on: provider)
+        }
         return all.filter { $0.id == liked }
-            + all.filter { $0.id != liked && isCreated($0, on: provider) }
-            + all.filter { $0.id != liked && !isCreated($0, on: provider) }
+            + all.filter { $0.id != liked && created($0) }
+            + all.filter { $0.id != liked && !created($0) }
     }
 
     func isCreated(_ playlist: PlaylistSummary, on provider: MusicProvider) -> Bool {
