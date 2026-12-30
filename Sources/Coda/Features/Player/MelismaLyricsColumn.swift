@@ -290,10 +290,21 @@ struct MelismaLyricsColumn: View {
             }
             let display = lyrics.lines.indices.contains(index) ? lyrics.lines[index] : nil
             let nextTime = timeline.indices.contains(index + 1) ? timeline[index + 1].time : nil
+            // Apple Music scrolls to the next line as soon as the sung
+            // line finishes and waits there for the words. MelismaKit
+            // instead holds focus on the finished line through short
+            // gaps (its lead-in only advances ~1s before the next cue),
+            // so hand it the previous line's finish time: melismaLine
+            // bridges short gaps with an invisible lead word, moving
+            // focus at the finish while the word sweep still starts
+            // on the authored first syllable. Long gaps keep the
+            // interlude dots.
+            let previousFinish = index > 0 ? Self.finishTime(of: timeline[index - 1]) : nil
             let main = melismaLine(
                 from: line,
                 display: display,
-                nextLineTime: nextTime
+                nextLineTime: nextTime,
+                previousFinish: previousFinish
             )
             let background = line.backgroundVocal.map { vocal in
                 melismaBackgroundLine(from: vocal, agent: line.agent)
@@ -308,16 +319,38 @@ struct MelismaLyricsColumn: View {
         )
     }
 
+    /// When a line is actually done being sung: the last syllable's
+    /// end when word timing exists (authored line durations often
+    /// stretch across the pause to the next cue), else the authored
+    /// duration.
+    private static func finishTime(of line: TimedLyricLine) -> TimeInterval {
+        let start = max(0, line.time)
+        if let syllableEnd = line.syllables.map(\.endTime).max() {
+            return max(start, syllableEnd)
+        }
+        return start + max(0, line.duration ?? 0)
+    }
+
     private static func melismaLine(
         from line: TimedLyricLine,
         display: LyricLine?,
-        nextLineTime: TimeInterval?
+        nextLineTime: TimeInterval?,
+        previousFinish: TimeInterval? = nil
     ) -> MelismaModel.LyricLine {
         let start = max(0, line.time)
         let syllableEnd = line.syllables.map(\.endTime).max()
         let authoredEnd = line.duration.map { start + max(0, $0) } ?? syllableEnd
-        let end = authoredEnd ?? nextLineTime ?? (start + 5)
-        let range = LyricRange(start, max(end, start))
+        // With word timing the line finishes at its last syllable;
+        // keeping a stretched authored end would hold focus (and the
+        // highlight) through the pause instead of advancing.
+        let end = syllableEnd ?? authoredEnd ?? nextLineTime ?? (start + 5)
+        // Short pause since the previous line finished: begin this
+        // line's range there so focus scrolls to it and waits, like
+        // Apple Music. Gaps of 3.5s+ stay interludes with dots.
+        let gap = previousFinish.map { start - $0 }
+        let waitsFromPrevious = gap.map { $0 > 0.05 && $0 <= 3.5 } ?? false
+        let rangeStart = waitsFromPrevious ? (previousFinish ?? start) : start
+        let range = LyricRange(rangeStart, max(end, start))
 
         var translations: [LyricTextLayer] = []
         if let translation = line.translation ?? display?.translation,
@@ -343,9 +376,21 @@ struct MelismaLyricsColumn: View {
         let isDuet = line.agent?.alignment == .flipped
         let agent = line.agent?.identifier ?? ""
 
-        let mainWords = line.syllables.isEmpty
-            ? [MelismaModel.LyricWord(text: sanitized(line.text), range: range)]
+        var mainWords = line.syllables.isEmpty
+            ? [MelismaModel.LyricWord(text: sanitized(line.text),
+                                      range: LyricRange(start, max(end, start)))]
             : words(from: line.syllables, furigana: display?.furigana)
+        if waitsFromPrevious {
+            // Invisible lead word spanning the pause: MelismaKit
+            // derives the line bounds from its words, so this is what
+            // moves focus here at the previous finish; the authored
+            // words keep their own timing and sweep on cue.
+            mainWords.insert(
+                MelismaModel.LyricWord(text: " ",
+                                       range: LyricRange(rangeStart, start)),
+                at: 0
+            )
+        }
         return MelismaModel.LyricLine(
             range: range,
             words: mainWords,

@@ -314,7 +314,7 @@ struct NowPlayingView: View {
                         .frame(width: 180, height: 320)
                         .scaleEffect(max(size.width / 180, size.height / 320) * 1.35)
                         .blur(radius: 28)
-                        .saturation(1.25)
+                        .saturation(1.10)
                 } else if let cover = motionCover.cover {
                     LoopingVideo(url: cover.url,
                                  playing: player.isPlaying && player.showNowPlaying,
@@ -322,7 +322,7 @@ struct NowPlayingView: View {
                         .frame(width: size.width + 320, height: size.height + 320)
                         .scaleEffect(1.35)
                         .blur(radius: 85)
-                        .saturation(1.25)
+                        .saturation(1.10)
                 } else if let artworkImage {
                     Image(platformImage: artworkImage)
                         .resizable()
@@ -330,15 +330,22 @@ struct NowPlayingView: View {
                         .frame(width: size.width + 320, height: size.height + 320)
                         .scaleEffect(1.35)
                         .blur(radius: 85)
-                        .saturation(1.25)
+                        .saturation(1.10)
                 }
                 // One readability veil over the whole blurred picture,
                 // deepening toward the lyrics and controls. It spans the
                 // full height so there is no seam where it starts or ends.
-                LinearGradient(stops: [.init(color: .black.opacity(0.22), location: 0),
-                                       .init(color: .black.opacity(0.36), location: 0.45),
-                                       .init(color: .black.opacity(0.60), location: 1)],
+                // Deeper, calmer grade than a plain blurred cover:
+                // Apple Music's backdrop sits noticeably darker and
+                // less saturated, with the corners falling off, so
+                // white lyrics rest on it instead of competing.
+                LinearGradient(stops: [.init(color: .black.opacity(0.38), location: 0),
+                                       .init(color: .black.opacity(0.44), location: 0.45),
+                                       .init(color: .black.opacity(0.70), location: 1)],
                                startPoint: .top, endPoint: .bottom)
+                RadialGradient(colors: [.clear, .black.opacity(0.28)],
+                               center: .center, startRadius: size.height * 0.32,
+                               endRadius: size.height * 0.78)
             }
             .frame(width: size.width, height: size.height)
             .clipped()
@@ -699,7 +706,17 @@ struct NowPlayingView: View {
                         onVisibilityChange: { setPortraitControlsVisible($0) },
                         onInteraction: togglePortraitControlsFromTap
                     ) : nil)
-                    .padding(.bottom, usesPortraitLyricsInterface ? 0 : portraitControlsHeight)
+                    // Apple Music keeps lyrics out from under the
+                    // playback controls: while they show, the lyric
+                    // viewport ends above them (rows fade out at its
+                    // bottom edge) instead of running sharp underneath
+                    // the progress bar and transport. Hiding the
+                    // controls hands the full height back. KTV keeps
+                    // its own geometry, where lyrics extend under the
+                    // rail by design.
+                    .padding(.bottom, lyricsControlsReserve)
+                    .animation(portraitInterfaceAnimation(duration: 0.24),
+                               value: portraitControlsCollapsed)
                     // As on Mac, lyrics, comments, queue and playlist panels
                     // start at the header's leading edge with no own gutter.
                     .environment(\.nowPlayingFlushPanelEdges, true)
@@ -749,9 +766,25 @@ struct NowPlayingView: View {
                 // it (they used to linger over the artwork), and they
                 // spring back on return to the lyrics.
                 let floatersHidden = portraitControlsCollapsed || showsArtwork
+                // Translation circle, bottom-left above the progress
+                // bar, mirroring the mic stack on the right.
+                lyricsTranslationCircleButton
+                    .padding(.leading, max(0, (width - contentWidth) / 2))
+                    .padding(.bottom, portraitControlsHeight + 18)
+                    .offset(x: showsArtwork && !reducePlayerMotion ? -56 : 0,
+                            y: portraitControlsCollapsed ? 64 : 0)
+                    .scaleEffect(floatersHidden ? 0.82 : 1)
+                    .opacity(floatersHidden ? 0 : 1)
+                    .allowsHitTesting(!floatersHidden)
+                    .accessibilityHidden(floatersHidden)
+                    .animation(portraitInterfaceAnimation(duration: 0.24,
+                        delay: portraitControlsCollapsed ? 0.10 : 0), value: portraitControlsCollapsed)
+                    .animation(reducePlayerMotion ? nil
+                        : .spring(response: 0.45, dampingFraction: 0.85), value: showsArtwork)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
                 iPadLyricsAnnotationButtons
                     .padding(.trailing, max(0, (width - contentWidth) / 2))
-                    .padding(.bottom, portraitControlsHeight + 72)
+                    .padding(.bottom, portraitControlsHeight + 18)
                     .offset(x: showsArtwork && !reducePlayerMotion ? 56 : 0,
                             y: portraitControlsCollapsed ? 64 : 0)
                     .scaleEffect(floatersHidden ? 0.82 : 1)
@@ -941,6 +974,17 @@ struct NowPlayingView: View {
 
     private var usesPortraitLyricsInterface: Bool {
         iPadPanel == .lyrics && playlistTrack == nil && player.lyrics?.isEmpty == false
+    }
+
+    /// Height the content panel yields to the floating playback
+    /// controls. Lyrics stop above the controls while they show
+    /// (Apple Music behaviour); once they collapse the lyrics take
+    /// the full height again.
+    private var lyricsControlsReserve: CGFloat {
+        if usesPortraitLyricsInterface {
+            return portraitControlsCollapsed || isKTVLyrics ? 0 : portraitControlsHeight
+        }
+        return portraitControlsHeight
     }
 
     private func portraitControlsWidth(availableWidth: CGFloat) -> CGFloat {
@@ -1280,12 +1324,26 @@ struct NowPlayingView: View {
                     onVisibilityChange: { setPortraitControlsVisible($0) },
                     onInteraction: togglePortraitControlsFromTap
                 ) : nil)
-                .padding(.bottom, usesPortraitLyricsInterface ? 0 : portraitControlsHeight)
+                .padding(.bottom, lyricsControlsReserve)
+                .animation(portraitInterfaceAnimation(duration: 0.24),
+                           value: portraitControlsCollapsed)
                 .environment(\.nowPlayingFlushPanelEdges, true)
+                .overlay(alignment: .bottomLeading) {
+                    if iPadPanel == .lyrics && playlistTrack == nil && !isKTVLyrics {
+                        lyricsTranslationCircleButton
+                            .offset(y: portraitControlsCollapsed ? 64 : -portraitControlsHeight - 18)
+                            .scaleEffect(portraitControlsCollapsed ? 0.82 : 1)
+                            .opacity(portraitControlsCollapsed ? 0 : 1)
+                            .allowsHitTesting(!portraitControlsCollapsed)
+                            .accessibilityHidden(portraitControlsCollapsed)
+                            .animation(portraitInterfaceAnimation(duration: 0.24,
+                                delay: portraitControlsCollapsed ? 0.10 : 0), value: portraitControlsCollapsed)
+                    }
+                }
                 .overlay(alignment: .bottomTrailing) {
                     if iPadPanel == .lyrics && playlistTrack == nil && !isKTVLyrics {
                         iPadLyricsAnnotationButtons
-                            .offset(y: portraitControlsCollapsed ? 64 : -portraitControlsHeight)
+                            .offset(y: portraitControlsCollapsed ? 64 : -portraitControlsHeight - 18)
                             .scaleEffect(portraitControlsCollapsed ? 0.82 : 1)
                             .opacity(portraitControlsCollapsed ? 0 : 1)
                             .allowsHitTesting(!portraitControlsCollapsed)
@@ -1393,7 +1451,18 @@ struct NowPlayingView: View {
                 .accessibilityIdentifier("lyricsVocalButton")
             }
             #endif
-            lyricsAnnotationButtonContents
+            // Translation lives in its own bottom-left circle, as in
+            // Apple Music; the right stack keeps mic and romaji.
+            if hasLyricsRomaji {
+                iPadPanelButton("", label: "罗马音",
+                                selected: settings.lyricsAnnotation == .romaji,
+                                customIcon: Image("LyricsRomaji").renderingMode(.template)) {
+                    settings.lyricsAnnotation = settings.lyricsAnnotation == .romaji ? .off : .romaji
+                }
+                .accessibilityValue(settings.lyricsAnnotation == .romaji ? "已显示" : "已隐藏")
+                .accessibilityHint("切换罗马音的显示")
+                .accessibilityIdentifier("iPadLyricsRomajiButton")
+            }
         }
         .animation(reducePlayerMotion ? nil : .spring(response: 0.42, dampingFraction: 0.78),
                    value: showVocalCapsule)
@@ -1514,17 +1583,60 @@ struct NowPlayingView: View {
         }
     }
 
+    /// Apple Music's translation toggle: a frosted circle at the
+    /// bottom-left, level with the mic button on the right, just
+    /// above the progress bar.
+    @ViewBuilder
+    private var lyricsTranslationCircleButton: some View {
+        if hasLyricsTranslation {
+            Button {
+                settings.showLyricsTranslation.toggle()
+                registerPortraitControlsActivity()
+            } label: {
+                Image("LyricsLanguages")
+                    .renderingMode(.template)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 26, height: 19)
+                    .foregroundStyle(.white.opacity(settings.showLyricsTranslation ? 1 : 0.6))
+                    .frame(width: 44, height: 44)
+                    .background {
+                        Circle().fill(.white.opacity(settings.showLyricsTranslation ? 0.28 : 0.14))
+                    }
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.pressable)
+            .animation(reducePlayerMotion ? nil : .easeInOut(duration: 0.2),
+                       value: settings.showLyricsTranslation)
+            .accessibilityLabel("歌词翻译")
+            .accessibilityValue(settings.showLyricsTranslation ? "已显示" : "已隐藏")
+            .accessibilityHint("切换歌词翻译的显示")
+            .accessibilityIdentifier("iPadLyricsTranslationButton")
+        }
+    }
+
     private var hasLyricsRomaji: Bool {
-        player.lyrics?.lines.contains { line in
-            guard let romaji = line.romaji else { return false }
-            return !romaji.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // Annotations may exist only on the synchronized timeline
+        // (TTML/AMLL feeds), not on the display lines; checking the
+        // display lines alone hid the toggles while the annotations
+        // themselves rendered.
+        if player.lyrics?.lines.contains(where: {
+            !($0.romaji ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) == true { return true }
+        return player.lyrics?.synchronizedLines.contains {
+            !($0.romanization ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !$0.romanizationSyllables.isEmpty
         } == true
     }
 
     private var hasLyricsTranslation: Bool {
-        player.lyrics?.lines.contains { line in
-            guard let translation = line.translation else { return false }
-            return !translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if player.lyrics?.lines.contains(where: {
+            !($0.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) == true { return true }
+        return player.lyrics?.synchronizedLines.contains {
+            !($0.translation ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !($0.backgroundVocal?.translation ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         } == true
     }
 
