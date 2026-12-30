@@ -309,10 +309,12 @@ final class PlatformCatalogStore {
         result.reserveCapacity(songs.count)
         var index = 0
         while index < songs.count {
-            let end = min(index + 100, songs.count)
+            let end = min(index + 25, songs.count)
             for song in songs[index..<end] { result.append(try register(song)) }
             index = end
-            if index < songs.count { await Task.yield() }
+            // Task.yield alone can spin on the main actor; a short
+            // sleep lets touch/runloop work interleave.
+            if index < songs.count { try? await Task.sleep(for: .milliseconds(2)) }
         }
         return result
     }

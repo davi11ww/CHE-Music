@@ -73,13 +73,14 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
                 // module of every platform at once floods the main actor
                 // with plugin replies and image work until taps stop
                 // landing and the featured cards sit blank.
-            async let songs: Void = loadDaily(force: force)
-            async let shelves: Void = discovery.load(loggedIn: isSignedIn, force: force)
-            async let radar: Void = loadRadars(force: force)
-            _ = await (songs, shelves, radar)
-            async let catalog: Void = loadCatalog(force: force)
-            async let modes: Void = loadScenes(force: force)
-            _ = await (catalog, modes)
+            // Sequential per platform: replies convert/register on the
+            // main actor, so parallel modules pile their arrivals into
+            // one unresponsive burst (touch dead, animations alive).
+            await loadDaily(force: force)
+            await discovery.load(loggedIn: isSignedIn, force: force)
+            await loadRadars(force: force)
+            await loadCatalog(force: force)
+            await loadScenes(force: force)
             await loadSuggestions(force: force)
         }
     }
@@ -319,6 +320,7 @@ final class AggregateHomeModel: ObservableObject {
         }
         guard next.map(\.id) != homes.map(\.id) else { return }
         cachedFeatureSlots = nil
+        cachedAmbientCoverURLs = nil
         homes = next
         // One merged, globally throttled invalidation for all platforms:
         // per-platform throttles still allowed ~66 page rebuilds a

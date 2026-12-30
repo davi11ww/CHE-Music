@@ -98,9 +98,11 @@ struct AggregateHomeView: View {
         }
         .onChange(of: mode.browsingProviders) { _ in model.sync() }
         .panelRefresh(key: "aggregate-home:\(providerKey)") { force in
-            async let library: Void = mode.refresh(force: force)
+            // Not concurrent with the home load: library + liked for
+            // every platform arriving in the same burst as the home
+            // modules saturated the main actor.
             await model.load(force: force)
-            await library
+            await mode.refresh(force: force)
         }
     }
 

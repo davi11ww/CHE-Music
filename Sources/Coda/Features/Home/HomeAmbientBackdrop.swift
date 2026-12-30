@@ -28,6 +28,7 @@ extension AggregateHomeModel {
         // clearing) this on every data wave restarted the aurora
         // colour tasks and re-tiled the whole cover wall several
         // times a second right after launch — the one-second freeze.
+        let realCount = urls.count
         if urls.count < 4 {
             for url in (UserDefaults.standard.stringArray(forKey: Self.ambientCoverCacheKey) ?? [])
                 .compactMap(URL.init(string:)) {
@@ -35,7 +36,10 @@ extension AggregateHomeModel {
                 if urls.count >= 12 { break }
             }
         }
-        guard urls.count >= 4 else { return urls }
+        // A set padded from last session's cache must not freeze or
+        // overwrite the cache: stale signed URLs would pin the wall
+        // and aurora to dead artwork for the whole session.
+        guard realCount >= 4 else { return urls }
         let strings = urls.map(\.absoluteString)
         if UserDefaults.standard.stringArray(forKey: Self.ambientCoverCacheKey) != strings {
             UserDefaults.standard.set(strings, forKey: Self.ambientCoverCacheKey)
@@ -251,7 +255,7 @@ struct HomeCoverWall: View {
     private var wall: some View {
         GeometryReader { geometry in
             let width = geometry.size.width
-            VStack(spacing: 10) {
+            VStack(spacing: 8) {
                 ForEach(0..<4, id: \.self) { row in
                     CoverWallRow(
                         urls: rowURLs(row: row, width: width),
@@ -261,9 +265,8 @@ struct HomeCoverWall: View {
                 }
             }
             .rotationEffect(.degrees(-7))
-            .scaleEffect(1.25)
-            .frame(width: width, height: 380, alignment: .center)
-            .frame(width: width, height: 380)
+            .scaleEffect(1.15)
+            .frame(width: width, height: 300, alignment: .center)
             .clipped()
             .overlay {
                 // The wash itself thins out toward the bottom; it must
@@ -272,9 +275,9 @@ struct HomeCoverWall: View {
                 // aurora underneath.
                 LinearGradient(
                     stops: [
-                        .init(color: base.opacity(0.18), location: 0),
-                        .init(color: base.opacity(0.02), location: 0.35),
-                        .init(color: base.opacity(0.20), location: 0.70),
+                        .init(color: base.opacity(0.35), location: 0),
+                        .init(color: base.opacity(0.12), location: 0.35),
+                        .init(color: base.opacity(0.28), location: 0.70),
                         .init(color: base.opacity(0), location: 1),
                     ],
                     startPoint: .top, endPoint: .bottom
@@ -288,22 +291,22 @@ struct HomeCoverWall: View {
                 LinearGradient(
                     stops: [
                         .init(color: .black, location: 0),
-                        .init(color: .black, location: 0.30),
-                        .init(color: .black.opacity(0.55), location: 0.62),
-                        .init(color: .clear, location: 0.92),
+                        .init(color: .black, location: 0.25),
+                        .init(color: .black.opacity(0.45), location: 0.55),
+                        .init(color: .clear, location: 0.85),
                     ],
                     startPoint: .top, endPoint: .bottom
                 )
             }
         }
-        .frame(height: 380)
+        .frame(height: 300)
     }
 
     /// One row's tile sequence: enough tiles to cover the (tilted, scaled)
     /// width, covers repeating with a row offset so a short library still
     /// fills the wall. The sequence is what gets duplicated for the loop.
     private func rowURLs(row: Int, width: CGFloat) -> [URL] {
-        let count = Int(width * 1.25 / CoverWallRow.pitch) + 2
+        let count = Int(width / (CoverWallRow.pitch * 1.15)) + 3
         return (0..<count).map { index in
             let url = coverURLs[(row * 5 + index) % coverURLs.count]
             return url.absoluteString.resizedImageURL(160) ?? url
@@ -325,20 +328,23 @@ private struct CoverWallRow: View {
     @State private var tabVisible = true
     @State private var running = false
 
-    static let tile: CGFloat = 74
-    static let pitch: CGFloat = tile + 10
+    static let tile: CGFloat = 52
+    static let pitch: CGFloat = tile + 8
 
     @State private var shifted = false
 
     private var sequenceWidth: CGFloat { CGFloat(urls.count) * Self.pitch }
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             sequence
             sequence
         }
-        .offset(x: (shifted ? -sequenceWidth : 0) + (entered ? 0 : 520))
+        .offset(x: shifted ? -sequenceWidth : 0)
         .frame(width: sequenceWidth, alignment: .leading)
+        // Entrance displacement on its own layer: sharing one offset
+        // let the repeat-forever loop hijack the spring mid-flight.
+        .offset(x: entered ? 0 : 520)
         .onAppear {
             // Entrance and loop displacement are independent and
             // additive: rows spring in from the right, staggered,
@@ -387,11 +393,14 @@ private struct CoverWallRow: View {
     }
 
     private var sequence: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             ForEach(Array(urls.enumerated()), id: \.offset) { _, url in
-                CachedAsyncImage(url: url, animated: false)
+                // Tile size is decided by layout alone, never by the
+                // image's pixel size: fixed frame both axes + clipped.
+                CachedAsyncImage(url: url, animated: false) { Color.clear }
                     .frame(width: Self.tile, height: Self.tile)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }
     }

@@ -160,8 +160,14 @@ final class ExploreCategoryModel: ObservableObject {
         isLoading = true
         for key in targets { states[key]?.error = nil }
         await Task {
+            // Window of two platforms, mix once per arrival batch:
+            // all platforms at once + a full re-mix per arrival was
+            // the same main-actor burst as the home freeze.
             await withTaskGroup(of: (Key, Result<ExplorePage, Error>).self) { group in
-                for key in targets {
+                var index = 0
+                func addNext() {
+                    guard index < targets.count else { return }
+                    let key = targets[index]; index += 1
                     let cursor = states[key]?.next ?? .init()
                     let fetch = fetch
                     group.addTask { @MainActor in
@@ -169,16 +175,19 @@ final class ExploreCategoryModel: ObservableObject {
                         catch { return (key, .failure(error)) }
                     }
                 }
+                addNext(); addNext()
                 for await (key, result) in group {
-                    guard generation == request else { continue }
-                    switch result {
-                    case .success(let page):
-                        rounds[round][key] = page.playlists
-                        states[key]?.next = page.next
-                        mix()
-                    case .failure(let error):
-                        states[key]?.error = error.localizedDescription
+                    if generation == request {
+                        switch result {
+                        case .success(let page):
+                            rounds[round][key] = page.playlists
+                            states[key]?.next = page.next
+                            mix()
+                        case .failure(let error):
+                            states[key]?.error = error.localizedDescription
+                        }
                     }
+                    addNext()
                 }
             }
         }.value

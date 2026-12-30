@@ -243,7 +243,7 @@ final class AggregateMode: ObservableObject {
         // the ones behind it.
         await withTaskGroup(of: Void.self) { group in
             var index = 0
-            while index < min(3, active.count) {
+            while index < min(2, active.count) {
                 let provider = active[index]; index += 1
                 group.addTask { await self.load(provider, force: force) }
             }

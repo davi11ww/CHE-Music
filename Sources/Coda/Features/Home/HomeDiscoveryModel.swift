@@ -59,12 +59,16 @@ final class HomeDiscoveryModel: ObservableObject {
         let server = (try? await fetchHome(force)) ?? [:]
         guard !Task.isCancelled, request == token, binding == MusicProviderContext.shared.authenticationKey else { return }
         // Make server modules visible before any slower fallback completes.
+        var merged = contents
+        var stillLoading = loadingSlots
         for slot in slots {
             if let fresh = server[slot] {
-                contents[slot] = fresh
-                loadingSlots.remove(slot)
+                merged[slot] = fresh
+                stillLoading.remove(slot)
             }
         }
+        contents = merged
+        loadingSlots = stillLoading
         let provider = MusicProviderContext.shared.current
         await withTaskGroup(of: (Slot, Content?).self) { group in
             for slot in slots where server[slot] == nil {
@@ -90,7 +94,7 @@ final class HomeDiscoveryModel: ObservableObject {
                 guard !Task.isCancelled, request == token,
                       binding == MusicProviderContext.shared.authenticationKey else { continue }
                 if let fresh { contents[slot] = fresh }
-                else { failures.insert(slot); failedSlots.insert(slot) }
+                else { failures.insert(slot) }
                 loadingSlots.remove(slot)
             }
             guard !Task.isCancelled, request == token,
