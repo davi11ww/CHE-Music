@@ -31,6 +31,12 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
     @Published private(set) var isLoadingScenes: Bool
     private let scenesGate = PanelRefreshGate()
 
+    /// 仅供首页模型观察：精选卡片依赖的数据（daily / radars / 发现页歌单）
+    /// 一变化就尝试立即刷新卡片，不等 600ms 合并节流（仅占位阶段）。
+    var onFeatureDataChanged: (() -> Void)?
+    /// 冷启动磁盘快照是否已经尝试播种过（预加载晚到时再补一次）。
+    private var didAttemptCacheSeed = false
+
     init(provider: MusicProvider, userID: String) {
         self.provider = provider
         self.userID = userID
@@ -38,6 +44,64 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         let saved = provider.homeModules.contains(.scenes) ? QishuiSceneCache.load(userID: userID) : []
         scenes = saved
         isLoadingScenes = saved.isEmpty
+        seedCachedFeatureDataIfNeeded()
+    }
+
+    /// 实时首页集合（已登录/游客）才发起网络请求；仅靠磁盘快照摆出来的
+    /// 缓存 home 在插件激活/账号恢复前不占全局加载名额、不记失败 TTL。
+    var isLiveBrowsingHome: Bool {
+        let mode = AggregateMode.shared
+        guard provider.isAvailable else { return false }
+        if let live = mode.userID(of: provider) { return live == userID }
+        return mode.guestProviders.contains(provider) && userID == Self.guestID
+    }
+
+    /// 把上次成功的每日推荐/雷达/发现页歌单播种进空字段。只补空，不覆盖
+    /// 已经到达的实时数据；不写 settledParts / gate 成功态，网络刷新照常执行。
+    @discardableResult
+    func seedCachedFeatureDataIfNeeded() -> Bool {
+        guard !didAttemptCacheSeed else { return false }
+        guard let snapshot = HomeFeatureCache.snapshot(provider: provider, userID: userID) else { return false }
+        didAttemptCacheSeed = true
+        var parts: [String] = []
+        if daily.isEmpty, !snapshot.daily.isEmpty {
+            daily = Array(snapshot.daily.prefix(15))
+            parts.append("daily=\(daily.count)")
+        }
+        if radars.isEmpty, !snapshot.radars.isEmpty {
+            radars = snapshot.radars.prefix(12).map {
+                RadarPlaylist(id: $0.id, title: $0.title, subtitle: $0.subtitle, coverURL: $0.coverURL)
+            }
+            parts.append("radars=\(radars.count)")
+        }
+        var cachedPlaylists: [HomeDiscoverySlot: [PlaylistSummary]] = [:]
+        for (slotRaw, items) in snapshot.playlists where !items.isEmpty {
+            cachedPlaylists[HomeDiscoverySlot(rawValue: slotRaw)] = items
+        }
+        if discovery.seedCachedPlaylists(cachedPlaylists) {
+            parts.append("playlists=\(cachedPlaylists.values.reduce(0) { $0 + $1.count })")
+        }
+        guard !parts.isEmpty else { return false }
+        let age = max(0, Int(Date().timeIntervalSince(snapshot.savedAt)))
+        DiagFlags.mark("home.cache.seed \(provider.rawValue) user=\(userID) \(parts.joined(separator: " ")) age=\(age)s")
+        return true
+    }
+
+    /// 成功数据到达后合并写盘（异步节流，不阻塞主线程）。
+    private func saveFeatureCache() {
+        guard !Task.isCancelled else { return }
+        var playlistMap: [String: [PlaylistSummary]] = [:]
+        for (slot, content) in discovery.contents {
+            if case .playlists(let items) = content, !items.isEmpty {
+                playlistMap[slot.rawValue] = Array(items.prefix(15))
+            }
+        }
+        let radarValues = radars.map {
+            CachedHomeFeatureSnapshot.Radar(id: $0.id, title: $0.title, subtitle: $0.subtitle, coverURL: $0.coverURL)
+        }
+        guard !daily.isEmpty || !radarValues.isEmpty || !playlistMap.isEmpty else { return }
+        HomeFeatureCache.save(provider: provider, userID: userID, daily: daily,
+                              radars: radarValues, playlists: playlistMap)
     }
 
     var dailyTitle: String { Self.dailyTitle(of: provider) }
@@ -63,6 +127,8 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
 
     /// 首页与精选数据加载是正式功能，不受诊断开关影响。
     func load(force: Bool, forPicks: Bool = false) async {
+        // 缓存 home：实时账号/插件就绪前只展示快照，不发请求、不占全局名额。
+        guard isLiveBrowsingHome else { return }
         DiagFlags.mark("home.load 开始 \(provider.rawValue) force=\(force) picksOnly=\(forPicks)")
         // 全局加载预算（1 平台 + 冷却，与音乐库/收藏共用），单平台
         // 内部模块顺序加载。精选触发只跑精选需要的模块。
@@ -82,21 +148,48 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         // stages matters: without these checks a timed-out or superseded
         // wave kept firing every remaining module while holding the
         // single global load slot for minutes.
+        let totalBegan = ContinuousClock.now
         await MusicProviderContext.scope(provider) {
-            await loadDaily(force: force)
-            guard !Task.isCancelled else { return }
-            await discovery.load(loggedIn: isSignedIn, force: force)
-            guard !Task.isCancelled else { return }
-            // 精选页只要歌曲/专辑/歌单：雷达与听歌模式是首页模块，
-            // 打开精选不顺带全量加载（首页加载时再补，闸门独立）。
-            if !picksOnly { await loadRadars(force: force) }
-            guard !Task.isCancelled else { return }
+            if picksOnly {
+                await loadDaily(force: force)
+                guard !Task.isCancelled else { return }
+                await discovery.load(loggedIn: isSignedIn, force: force)
+                guard !Task.isCancelled else { return }
+                saveFeatureCache()
+            } else {
+                // 冷启动首屏关键路径：专属精选卡片只依赖 daily / discovery
+                // (playlists) / radars 三块。build 230 前它们严格串行，卡片
+                // 要等前一块（含 discovery 里 150ms 让位 + 多轮 fallback）
+                // 全部结束才开始下一块；现在 3 个独立模块并行，谁先回来谁
+                // 先通过 @Published + onContentsChanged 上屏。仍是单平台内最多
+                // 3 个请求（不是回到 8 平台齐发），取消时子任务一起取消，
+                // 后续 catalog / scenes / suggestions 继续等这三块收尾后再串行。
+                let signedIn = isSignedIn
+                let discoveryModel = discovery
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask { await self.loadDaily(force: force) }
+                    group.addTask { await discoveryModel.load(loggedIn: signedIn, force: force) }
+                    group.addTask { await self.loadRadars(force: force) }
+                    await group.waitForAll()
+                }
+                guard !Task.isCancelled else { return }
+                saveFeatureCache()
+                let featuredMs = Self.milliseconds(since: totalBegan)
+                let playlistCount = featuredPlaylists.count
+                DiagFlags.mark("home.featured.loaded \(provider.rawValue) elapsed=\(featuredMs)ms daily=\(daily.count) radars=\(radars.count) playlists=\(playlistCount)")
+            }
             await loadCatalog(force: force)
             guard !Task.isCancelled else { return }
             if !picksOnly { await loadScenes(force: force) }
             guard !Task.isCancelled else { return }
             await loadSuggestions(force: force)
+            DiagFlags.mark("home.load.finished \(provider.rawValue) total=\(Self.milliseconds(since: totalBegan))ms picksOnly=\(picksOnly)")
         }
+    }
+
+    nonisolated private static func milliseconds(since began: ContinuousClock.Instant) -> Int {
+        let elapsed = began.duration(to: .now)
+        return elapsed.components.seconds * 1000 + elapsed.components.attoseconds / 1_000_000_000_000_000
     }
 
     var awaitsDaily: Bool {
@@ -138,11 +231,15 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
             dailyGate.finish(ticket, success: success)
         }
         do {
+            let began = ContinuousClock.now
             let tracks = try await MusicLibrary.dailyRecommendSongs()
             guard !Task.isCancelled, dailyGate.accepts(ticket) else { return }
             daily = Array(tracks.prefix(15)) // 首批上限
             dailyError = nil
             success = true
+            DiagFlags.mark("home.module.daily \(provider.rawValue) \(Self.milliseconds(since: began))ms count=\(daily.count)")
+            onFeatureDataChanged?()
+            saveFeatureCache()
         } catch {
             guard !Task.isCancelled, dailyGate.accepts(ticket) else { return }
             dailyError = error.localizedDescription
@@ -189,6 +286,8 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
 
     func replaceDaily(_ rejected: Track, with replacement: Track) {
         daily.replaceRecommendation(rejected, with: replacement)
+        onFeatureDataChanged?()
+        saveFeatureCache()
     }
 
     /// Song modules the featured row does not already cover.
@@ -234,13 +333,17 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
             if radarGate.isCurrent(ticket) { settledParts.insert(.radars) }
             radarGate.finish(ticket, success: success)
         }
+        let began = ContinuousClock.now
         guard let fresh = try? await MusicLibrary.radarPlaylists(), !Task.isCancelled, radarGate.accepts(ticket) else { return }
         radars = Array(fresh.prefix(12))
         success = true
+        DiagFlags.mark("home.module.radars \(provider.rawValue) \(Self.milliseconds(since: began))ms count=\(radars.count)")
+        onFeatureDataChanged?()
+        saveFeatureCache()
     }
 
     func loadSuggestions(force: Bool) async {
-        guard isSignedIn, provider.supports(.personalizedSuggestions) else { return }
+        guard isLiveBrowsingHome, isSignedIn, provider.supports(.personalizedSuggestions) else { return }
         let liked = AggregateMode.shared.likedIDs(of: provider)
         guard !liked.isEmpty else { return }
         let context = HomeSongSuggestionsModel.Context(accountKey: id, uid: Int(userID), likedIDs: liked.sorted())
@@ -329,8 +432,13 @@ final class AggregateHomeModel: ObservableObject {
     private var loadTask: Task<Void, Never>?
     private var loadTaskIsForce = false
     private var loadGeneration = 0
+    /// 已完整跑过一轮加载的 home id（用于平台集合变化/加载合并后补载新 home）。
+    private var loadedHomeIDs = Set<String>()
+    private var didLogFirstFeatureCard = false
+    private var didLogAllFeatureCards = false
 
     private init() {
+        HomeFeatureCache.preload()
         // A card may borrow its cover from the account's playlists, which arrive after the page.
         libraryObservation = AggregateMode.shared.$libraries.dropFirst()
             .map { $0.mapValues { $0.playlists.lazy.compactMap(\.coverURL).first } }
@@ -348,14 +456,28 @@ final class AggregateHomeModel: ObservableObject {
     }
 
     /// Keeps each platform's loaded page; a changed account starts over.
+    /// build 230 冷启动：实时 browsingProviders 还没就绪时，先把有磁盘快照的
+    /// 已保存/基准账号 home 摆出来（缓存卡片先上屏，网络随后原位替换）。
     func sync() {
         let mode = AggregateMode.shared
-        let next = mode.browsingProviders.map { provider -> AggregateProviderHome in
+        var next = mode.browsingProviders.map { provider -> AggregateProviderHome in
             let userID = mode.userID(of: provider) ?? AggregateProviderHome.guestID
             return homes.first { $0.provider == provider && $0.userID == userID }
                 ?? AggregateProviderHome(provider: provider, userID: userID)
         }
+        for account in mode.homeCacheAccounts() {
+            guard !next.contains(where: { $0.provider == account.provider }) else { continue }
+            guard HomeFeatureCache.snapshot(provider: account.provider, userID: account.userID) != nil else { continue }
+            let cached = homes.first { $0.provider == account.provider && $0.userID == account.userID }
+                ?? AggregateProviderHome(provider: account.provider, userID: account.userID)
+            next.append(cached)
+        }
+        if next.count > 1 {
+            let rank = Dictionary(uniqueKeysWithValues: mode.order.enumerated().map { ($0.element, $0.offset) })
+            next.sort { (rank[$0.provider] ?? Int.max) < (rank[$1.provider] ?? Int.max) }
+        }
         guard next.map(\.id) != homes.map(\.id) else { return }
+        loadedHomeIDs.formIntersection(Set(next.map(\.id)))
         cachedFeatureSlots = nil
         sectionRevision &+= 1
         // A frozen cover set is never cleared by a provider/account
@@ -379,6 +501,10 @@ final class AggregateHomeModel: ObservableObject {
             }
         }
         homes = next
+        for home in next {
+            home.onFeatureDataChanged = { [weak self] in self?.publishFeatureSlotsIfIncomplete() }
+            home.discovery.onContentsChanged = { [weak self] in self?.publishFeatureSlotsIfIncomplete() }
+        }
         // One merged, globally throttled invalidation for all platforms:
         // per-platform throttles still allowed ~66 page rebuilds a
         // second with eight platforms, each clearing the slot/section
@@ -404,21 +530,44 @@ final class AggregateHomeModel: ObservableObject {
     /// this, pull-to-refresh during the launch load doubled every
     /// platform request.
     func load(force: Bool, forPicks: Bool = false, platformLimit: Int? = nil) async {
+        sync()
         if let loadTask {
-            if !force || loadTaskIsForce { await loadTask.value; return }
+            if !force || loadTaskIsForce {
+                await loadTask.value
+                // build 230：平台集合在加载途中变化（插件错峰到达/账号刚恢复）
+                // 或上一轮被面板上下文取消时，旧 loadTask 里没有新 home 的加载；
+                // 旧逻辑 await 后直接 return，新平台/基准卡片要等 60s 自动刷新
+                // 才出现。这里补一轮只加载尚未跑过且已实时的 home。
+                if !force, !forPicks, !Task.isCancelled {
+                    sync()
+                    let missing = homes.filter { !loadedHomeIDs.contains($0.id) && $0.isLiveBrowsingHome }
+                    if !missing.isEmpty {
+                        DiagFlags.mark("首页聚合补载 平台=\(missing.map(\.provider.rawValue))")
+                        await startLoad(force: false, forPicks: false, platformLimit: nil, homes: missing)
+                    }
+                }
+                return
+            }
             loadTask.cancel()
             await loadTask.value
         }
+        await startLoad(force: force, forPicks: forPicks, platformLimit: platformLimit, homes: nil)
+    }
+
+    private func startLoad(force: Bool, forPicks: Bool, platformLimit: Int?,
+                           homes: [AggregateProviderHome]?) async {
         loadGeneration += 1
         let generation = loadGeneration
-        let task = Task { await performLoad(force: force, forPicks: forPicks, platformLimit: platformLimit) }
+        let task = Task { await performLoad(force: force, forPicks: forPicks, platformLimit: platformLimit,
+                                            homesOverride: homes) }
         loadTask = task
         loadTaskIsForce = force
         await task.value
         if loadGeneration == generation { loadTask = nil; loadTaskIsForce = false }
     }
 
-    private func performLoad(force: Bool, forPicks: Bool = false, platformLimit: Int? = nil) async {
+    private func performLoad(force: Bool, forPicks: Bool = false, platformLimit: Int? = nil,
+                             homesOverride: [AggregateProviderHome]? = nil) async {
         let signpost = OSSignposter(subsystem: "wow.caicai.coda", category: "home-load")
         let interval = signpost.beginInterval("aggregate-home-load")
         defer { signpost.endInterval("aggregate-home-load", interval) }
@@ -427,13 +576,21 @@ final class AggregateHomeModel: ObservableObject {
             PluginManager.shared.kickStaggeredActivation(reason: "首页手动刷新", initialDelay: 1, interval: 4)
         }
         // One platform at a time (global budget in PlatformLoadGate
-        // enforces it across paths too); arrivals never stack.
-        let homes = platformLimit.map { Array(self.homes.prefix($0)) } ?? self.homes
-        DiagFlags.mark("首页聚合加载 平台=\(homes.map(\.provider.rawValue)) force=\(force)")
+        // enforces it across paths too); arrivals never stack. Cached-only
+        // homes (no live session yet) are skipped, they never hold the slot.
+        let liveHomes: [AggregateProviderHome]
+        if let homesOverride {
+            liveHomes = homesOverride.filter { $0.isLiveBrowsingHome }
+        } else {
+            let candidates = self.homes.filter { $0.isLiveBrowsingHome }
+            liveHomes = platformLimit.map { Array(candidates.prefix($0)) } ?? candidates
+        }
+        guard !liveHomes.isEmpty else { return }
+        DiagFlags.mark("首页聚合加载 平台=\(liveHomes.map(\.provider.rawValue)) force=\(force) selected=\(liveHomes.count) total=\(self.homes.count)")
         await withTaskGroup(of: Void.self) { group in
             var index = 0
-            while index < min(1, homes.count) {
-                let home = homes[index]; index += 1
+            while index < min(1, liveHomes.count) {
+                let home = liveHomes[index]; index += 1
                 group.addTask {
                     await PlatformTimeout.run(seconds: 40, label: "\(home.provider.rawValue) 首页") {
                         await home.load(force: force, forPicks: forPicks)
@@ -441,8 +598,8 @@ final class AggregateHomeModel: ObservableObject {
                 }
             }
             while await group.next() != nil {
-                guard index < homes.count, !Task.isCancelled else { continue }
-                let home = homes[index]; index += 1
+                guard index < liveHomes.count, !Task.isCancelled else { continue }
+                let home = liveHomes[index]; index += 1
                 group.addTask {
                     await PlatformTimeout.run(seconds: 40, label: "\(home.provider.rawValue) 首页") {
                         await home.load(force: force, forPicks: forPicks)
@@ -450,6 +607,33 @@ final class AggregateHomeModel: ObservableObject {
                 }
             }
         }
+        if !Task.isCancelled {
+            loadedHomeIDs.formUnion(liveHomes.map(\.id))
+        }
+    }
+
+    /// 占位还在时，精选卡片依赖的数据一到就立即发布一次，不等 600ms
+    /// 合并节流（build 230 冷启动首卡出现时间）；全部真卡片后交回节流。
+    private func publishFeatureSlotsIfIncomplete() {
+        if let cached = cachedFeatureSlots, cached.allSatisfy({ $0.feature != nil }) { return }
+        cachedFeatureSlots = nil
+        sectionRevision &+= 1
+        scheduleAmbientCoverRebuild()
+        objectWillChange.send()
+    }
+
+    /// HomeFeatureCache 异步预加载完成后调用：补建缓存 home / 把快照补种进空字段。
+    func refreshCachedFeatureSeeds() {
+        sync()
+        var changed = false
+        for home in homes where home.seedCachedFeatureDataIfNeeded() {
+            changed = true
+        }
+        guard changed else { return }
+        cachedFeatureSlots = nil
+        sectionRevision &+= 1
+        scheduleAmbientCoverRebuild()
+        objectWillChange.send()
     }
 
     /// Cards take turns by platform, so every platform appears near the start of the row.
@@ -461,7 +645,21 @@ final class AggregateHomeModel: ObservableObject {
             groups.compactMap { $0.indices.contains(index) ? $0[index] : nil }
         }
         cachedFeatureSlots = slots
+        logFeatureCardReadiness(slots)
         return slots
+    }
+
+    private func logFeatureCardReadiness(_ slots: [AggregateFeatureSlot]) {
+        guard !slots.isEmpty else { return }
+        let real = slots.filter { $0.feature != nil }.count
+        if !didLogFirstFeatureCard, real > 0 {
+            didLogFirstFeatureCard = true
+            DiagFlags.mark("home.firstCard real=\(real) total=\(slots.count)")
+        }
+        if !didLogAllFeatureCards, real == slots.count {
+            didLogAllFeatureCards = true
+            DiagFlags.mark("home.cards.ready real=\(real)")
+        }
     }
 
     private func featureSlots(of home: AggregateProviderHome) -> [AggregateFeatureSlot] {

@@ -132,6 +132,31 @@ final class AggregateMode: ObservableObject {
         seedCachedLibraries()
     }
 
+    /// 首页专属精选缓存可用的账号（按平台顺序）：实时登录优先，插件/账号
+    /// 尚未恢复时退回已保存账号，用于冷启动先摆上一轮缓存卡片。游客平台
+    /// 不借用同平台另一个已保存账号的缓存。
+    func homeCacheAccounts() -> [(provider: MusicProvider, userID: String)] {
+        var result: [(provider: MusicProvider, userID: String)] = []
+        var seen = Set<String>()
+        for provider in order where isEnabled(provider) {
+            let userID: String?
+            if let live = self.userID(of: provider), !live.isEmpty {
+                userID = live
+            } else if provider == account.provider, account.isLoggedIn {
+                userID = account.displayUserID
+            } else if !guestProviders.contains(provider) {
+                userID = manager.accounts.last(where: { $0.provider == provider && !$0.userID.isEmpty })?.userID
+            } else {
+                userID = nil
+            }
+            guard let userID, !userID.isEmpty else { continue }
+            let cacheKey = "\(provider.rawValue):\(userID)"
+            guard seen.insert(cacheKey).inserted else { continue }
+            result.append((provider, userID))
+        }
+        return result
+    }
+
     /// Enabled platforms whose recommendations and charts are aggregated:
     /// the signed-in ones plus those switched on as a guest.
     var browsingProviders: [MusicProvider] {

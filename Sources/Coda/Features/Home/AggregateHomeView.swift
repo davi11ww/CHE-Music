@@ -48,7 +48,9 @@ struct AggregateHomeView: View {
             VStack(alignment: .leading, spacing: HomeLayout.sectionSpacing) {
                 AppTabRootTitleHeader(pageGapBelow: HomeLayout.sectionSpacing + 8)
                 PageSectionStack(spacing: HomeLayout.sectionSpacing) {
-                    if mode.browsingProviders.isEmpty {
+                    // build 230：不再只看 browsingProviders——缓存 home 会在
+                    // 插件/账号恢复前先摆出上一轮卡片，model.homes 为空才是真无内容。
+                    if model.homes.isEmpty {
                         emptyPage
                     } else {
                         AggregateFeaturedRow(slots: slots, resetKey: providerKey)
@@ -86,7 +88,7 @@ struct AggregateHomeView: View {
             //   on the wall, so scrolling cannot re-trigger or double-offset
             //   the conveyor (build 224 ghosting regression stays fixed).
             .background(alignment: .top) {
-                if !mode.browsingProviders.isEmpty {
+                if !model.homes.isEmpty {
                     HomeCoverWall(coverURLs: model.ambientCoverURLs)
                         .frame(maxWidth: .infinity)
                         .allowsHitTesting(false)
@@ -112,7 +114,10 @@ struct AggregateHomeView: View {
             }
             #endif
         }
-        .onAppear { DiagFlags.mark("推荐页 appear") }
+        .onAppear {
+            DiagFlags.mark("推荐页 appear")
+            model.sync()
+        }
         .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { tabVisible = $0 }
         .appTabRootNavigationTitle(String(localized: "推荐"))
         .task(id: "\(likedKey)|visible:\(tabVisible)") {
@@ -123,6 +128,9 @@ struct AggregateHomeView: View {
             }
         }
         .onChange(of: mode.browsingProviders) { _ in model.sync() }
+        // 插件注册后 order 先于账号/浏览集合就绪：此时也要 sync 一次，
+        // 让磁盘缓存 home 在登录资料刷新完成前就能上屏。
+        .onChange(of: mode.order) { _ in model.sync() }
         .panelRefresh(key: "aggregate-home:\(providerKey)") { force in
             if force { model.unfreezeAmbientCoversForRefresh() }
             await model.load(force: force)

@@ -126,12 +126,15 @@ struct MelismaLyricsColumn: View {
         if !overlayStyle {
             config.layout.focusPosition = 0.30
         }
-        // AM-matched advance (LyricsGapTiming, build 227 feedback):
+        // AM-matched advance (LyricsGapTiming, build 227 + build 230 retune):
         // - After the previous line's last syllable ends and a real pause
         //   begins (gap >= 0.45s, short pause or long interlude), an invisible
-        //   space lead word starting at min(prevFinish + 0.25, firstCue - 0.35)
+        //   space lead word starting at
+        //   max(prevFinish + 0.05, min(prevFinish + 0.15, firstCue - 0.45))
         //   moves focus to the next line so it waits on screen; real syllable
         //   words keep their exact timestamps and sweep only from firstCue.
+        //   (build 227 was min(prevFinish + 0.25, firstCue - 0.35):
+        //    post-finish delay 0.25→0.15s, pre-cue buffer 0.35→0.45s, +0.05s floor.)
         // - Contiguous singing (gap < 0.45s) gets no lead word and switches at
         //   the next line's own first cue. Never switches before prevFinish.
         config.behavior.timing.isLeadInEnabled = false
@@ -444,15 +447,18 @@ struct MelismaLyricsColumn: View {
                                       range: LyricRange(start, max(end, start)))]
             : words(from: line.syllables, furigana: display?.furigana)
         let firstCue = realWords.first?.range.start ?? start
-        // AM-matched advance rule (LyricsGapTiming, build 227 feedback):
+        // AM-matched advance rule (LyricsGapTiming, build 227 + build 230 retune):
         // - ANY real pause after the previous line's last syllable
         //   (gap >= 0.45s, short pause or long interlude alike) -> insert the
         //   invisible space lead word so focus/scroll jumps to this line and
-        //   WAITS there. leadStart = min(prevFinish + 0.25, firstCue - 0.35),
-        //   never before prevFinish. Real words keep their exact authored
-        //   timestamps, so the visible sweep still starts only at firstCue.
-        // - Long interlude (>= 3.0s) therefore waits through the whole pause.
-        // - Contiguous singing (gap < 0.45s) -> nil: switch exactly at firstCue.
+        //   WAITS there. build 230 leadStart =
+        //   max(prevFinish + 0.05, min(prevFinish + 0.15, firstCue - 0.45))
+        //   (build 227: min(prevFinish + 0.25, firstCue - 0.35)); never before
+        //   prevFinish + 0.05. Real words keep their exact authored timestamps,
+        //   so the visible sweep still starts only at firstCue.
+        //   gap 0.45–0.50 → prev+0.05 floor; 0.50–0.60 → firstCue-0.45;
+        //   gap >= 0.60 → prev+0.15. Long interlude (>= 3.0s) waits through
+        //   the whole pause. Gap < 0.45s → nil: switch exactly at firstCue.
         let leadStart = LyricsGapTiming.leadStart(firstCue: firstCue, previousFinish: previousFinish)
         let rangeStart = leadStart ?? firstCue
         let range = LyricRange(rangeStart, max(end, firstCue))
