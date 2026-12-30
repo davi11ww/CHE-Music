@@ -612,17 +612,23 @@ private struct AggregateSectionView: View, Equatable {
             AggregateSectionHeader(provider: provider, title: provider.homeTitle(for: slot)) {
                 openDestination(.aggregate(.discovery(provider, slot)))
             }
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: Theme.Spacing.control),
-                                GridItem(.flexible(), spacing: Theme.Spacing.control)],
-                      spacing: Theme.Spacing.control) {
-                ForEach(Array(playlists.prefix(6))) { playlist in
+            // Plain rows, not LazyVGrid: a lazy grid inside the page's
+            // LazyVStack mis-measures its height and the next section
+            // overlaps the cards （录屏错位重叠）.
+            VStack(spacing: Theme.Spacing.control) {
+                ForEach(Array(stride(from: 0, to: min(4, playlists.count), by: 2)), id: \.self) { row in
+                    HStack(alignment: .top, spacing: Theme.Spacing.control) {
+                        ForEach(Array(playlists[row..<min(row + 2, playlists.count)])) { playlist in
                     NavigationLink(value: Destination.playlist(playlist.id)) {
-                        HomeLongCard(coverURL: playlist.coverURL?.resizedImageURL(512),
+                        HomeLongCard(coverURL: playlist.coverURL?.resizedImageURL(384),
                                      title: playlist.name,
                                      subtitle: playlist.copywriter ?? playlist.creator?.nickname
                                          ?? (playlist.trackCount > 0 ? "\(playlist.trackCount) 首" : nil))
                     }
-                    .buttonStyle(.interactiveCard)
+                        .buttonStyle(.interactiveCard)
+                        }
+                        if row + 1 >= playlists.count { Color.clear.frame(maxWidth: .infinity) }
+                    }
                 }
             }
             .padding(.horizontal, Theme.Layout.contentInset)
@@ -634,15 +640,18 @@ private struct AggregateSectionView: View, Equatable {
             AggregateSectionHeader(provider: provider, title: String(localized: "新碟上架")) {
                 openDestination(.aggregate(.albums(provider)))
             }
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: Theme.Spacing.control),
-                                GridItem(.flexible(), spacing: Theme.Spacing.control)],
-                      spacing: Theme.Spacing.control) {
-                ForEach(Array(albums.prefix(6))) { album in
+            VStack(spacing: Theme.Spacing.control) {
+                ForEach(Array(stride(from: 0, to: min(4, albums.count), by: 2)), id: \.self) { row in
+                    HStack(alignment: .top, spacing: Theme.Spacing.control) {
+                        ForEach(Array(albums[row..<min(row + 2, albums.count)])) { album in
                     NavigationLink(value: Destination.album(album.id)) {
-                        HomeLongCard(coverURL: album.picUrl?.resizedImageURL(512),
+                        HomeLongCard(coverURL: album.picUrl?.resizedImageURL(384),
                                      title: album.name, subtitle: album.artistName)
                     }
-                    .buttonStyle(.interactiveCard)
+                        .buttonStyle(.interactiveCard)
+                        }
+                        if row + 1 >= albums.count { Color.clear.frame(maxWidth: .infinity) }
+                    }
                 }
             }
             .padding(.horizontal, Theme.Layout.contentInset)

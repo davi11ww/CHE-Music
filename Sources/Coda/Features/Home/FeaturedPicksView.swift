@@ -223,10 +223,10 @@ struct FeaturedPicksView: View {
                 SectionHeader(title: "MV 推荐")
             }
             .padding(.horizontal, Theme.Layout.contentInset)
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: Theme.Spacing.control),
-                                GridItem(.flexible(), spacing: Theme.Spacing.control)],
-                      spacing: Theme.Spacing.control) {
-                ForEach(mvTracks, id: \.id) { track in
+            VStack(spacing: Theme.Spacing.control) {
+                ForEach(Array(stride(from: 0, to: mvTracks.count, by: 2)), id: \.self) { row in
+                    HStack(alignment: .top, spacing: Theme.Spacing.control) {
+                        ForEach(Array(mvTracks[row..<min(row + 2, mvTracks.count)]), id: \.id) { track in
                     Button { playMV(track) } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             ZStack {
@@ -255,7 +255,10 @@ struct FeaturedPicksView: View {
                         }
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.interactiveCard)
+                        .buttonStyle(.interactiveCard)
+                        }
+                        if row + 1 >= mvTracks.count { Color.clear.frame(maxWidth: .infinity) }
+                    }
                 }
             }
             .padding(.horizontal, Theme.Layout.contentInset)

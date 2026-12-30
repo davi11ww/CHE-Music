@@ -61,15 +61,19 @@ extension AggregateHomeModel {
         // and aurora to dead artwork for the whole session.
         guard realCount >= 12 else {
             // 填充结果也缓存（不写回 UserDefaults 缓存）；真实数据
-            // 到达时 merged 发布会清掉未冻结的缓存重算。
-            cachedAmbientCoverURLs = urls
-            return urls
+            // 到达时 merged 发布会清掉未冻结的缓存重算。重算结果
+            // 比上一份还少时保留上一份，封面墙加载后不消失。
+            if urls.count >= 4 { lastAmbientCoverURLs = urls }
+            let kept = urls.count >= lastAmbientCoverURLs.count ? urls : lastAmbientCoverURLs
+            cachedAmbientCoverURLs = kept
+            return kept
         }
         let strings = urls.map(\.absoluteString)
         if UserDefaults.standard.stringArray(forKey: Self.ambientCoverCacheKey) != strings {
             UserDefaults.standard.set(strings, forKey: Self.ambientCoverCacheKey)
         }
         cachedAmbientCoverURLs = urls
+        lastAmbientCoverURLs = urls
         ambientCoverFrozen = true
         return urls
     }
@@ -423,7 +427,7 @@ private struct CoverWallRow: View {
             ForEach(Array(urls.enumerated()), id: \.offset) { _, url in
                 // Tile size is decided by layout alone, never by the
                 // image's pixel size: fixed frame both axes + clipped.
-                CachedAsyncImage(url: url, animated: false) { Color.clear }
+                CachedAsyncImage(url: url, animated: false) { Color.secondary.opacity(0.25) }
                     .frame(width: Self.tile, height: Self.tile)
                     .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))

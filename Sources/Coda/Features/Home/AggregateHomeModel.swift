@@ -305,7 +305,9 @@ final class AggregateHomeModel: ObservableObject {
     private var observations: [String: AnyCancellable] = [:]
     private var cachedFeatureSlots: [AggregateFeatureSlot]?
     var cachedAmbientCoverURLs: [URL]?
-    /// 真实封面集已冻结（≥4 张）：填充缓存未冻结，数据到达时重算。
+    /// 上一份可用封面集：数据波重算变少/为空时保留，墙不消失。
+    var lastAmbientCoverURLs: [URL] = []
+    /// 真实封面集已冻结（≥12 张）：填充缓存未冻结，数据到达时重算。
     var ambientCoverFrozen = false
     private var libraryObservation: AnyCancellable?
     private var loadTask: Task<Void, Never>?
