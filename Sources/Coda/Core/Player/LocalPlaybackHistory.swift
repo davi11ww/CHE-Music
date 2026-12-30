@@ -52,6 +52,8 @@ final class LocalPlaybackHistory: ObservableObject {
                 case .clear: result = []
                 }
             }
+            // Normalize legacy archives too (merge duplicate songs, sort newest first).
+            result = Self.mergeRecords([], into: result, limit: limit)
             let changed = !pending.isEmpty
             pending = []
             records = result
@@ -86,9 +88,57 @@ final class LocalPlaybackHistory: ObservableObject {
 
     func waitForPendingWrites() async { await writing?.value }
 
-    /// A song keeps only its latest play. IDs never repeat across platforms.
+    /// Stable same-song identity across platforms and repeated plays.
+    /// Never trusts bare `Track.id` alone without its platform namespace, and
+    /// never uses album id (which collapsed 14 songs from one album into 1).
+    nonisolated static func songKey(providerRaw: String, handle: String, numericID: Int,
+                                    name: String, artist: String, duration: TimeInterval) -> String {
+        let cleanHandle = handle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanHandle.isEmpty, cleanHandle != "0" {
+            return "h:\(providerRaw):\(cleanHandle)"
+        }
+        if numericID != 0 {
+            return "i:\(providerRaw):\(numericID)"
+        }
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanArtist = artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "f:\(cleanName)|\(cleanArtist)|\(Int(duration.rounded()))"
+    }
+
+    nonisolated static func songKey(_ track: Track) -> String {
+        songKey(providerRaw: track.provider.rawValue, handle: track.platformSong?.platformHandle ?? "",
+                numericID: track.id, name: track.name, artist: track.artistNames, duration: track.duration)
+    }
+
+    /// Pure merge rule shared by live plays, pending operations and disk load:
+    /// keep the latest `playedAt` per `songKey`, sort strictly newest-first
+    /// (deterministic tie-break for identical timestamps), cap at `limit`.
+    nonisolated static func mergeRecords(_ incoming: [RecentSongPlayRecord], into existing: [RecentSongPlayRecord],
+                                         limit: Int) -> [RecentSongPlayRecord] {
+        let combined = incoming + existing
+        var best: [String: (record: RecentSongPlayRecord, order: Int)] = [:]
+        for (offset, record) in combined.enumerated() {
+            let key = songKey(record.song)
+            let ts = record.playedAt.timeIntervalSince1970
+            if let current = best[key] {
+                let currentTS = current.record.playedAt.timeIntervalSince1970
+                if ts > currentTS || (ts == currentTS && offset < current.order) {
+                    best[key] = (record, offset)
+                }
+            } else {
+                best[key] = (record, offset)
+            }
+        }
+        let sorted = best.values.sorted { a, b in
+            let ta = a.record.playedAt.timeIntervalSince1970
+            let tb = b.record.playedAt.timeIntervalSince1970
+            return ta == tb ? a.order < b.order : ta > tb
+        }
+        return Array(sorted.prefix(limit).map(\.record))
+    }
+
     nonisolated static func inserting(_ record: RecentSongPlayRecord, into records: [RecentSongPlayRecord]) -> [RecentSongPlayRecord] {
-        Array(([record] + records.filter { $0.song.id != record.song.id }).prefix(limit))
+        mergeRecords([record], into: records, limit: limit)
     }
 
     private nonisolated static func read(_ file: URL) -> [RecentSongPlayRecord]? {
@@ -147,7 +197,7 @@ final class LocalHistoryRecorder {
     }
 
     func begin(_ track: Track) {
-        guard self.track?.id != track.id else { return }
+        guard self.track.map({ LocalPlaybackHistory.songKey($0) }) != LocalPlaybackHistory.songKey(track) else { return }
         finish()
         self.track = track
         listening = PlaybackListeningAccumulator()

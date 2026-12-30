@@ -328,7 +328,12 @@ final class AccountStore: ObservableObject {
             let reason = errors.compactMap { $0.map(RunLog.describe) }.joined(separator: "；")
             RunLog.warning(.library, "收藏的专辑/歌手刷新失败：\(reason)")
         }
-        likedAlbums = fetchedAlbums ?? likedAlbums
+        let nextAlbums = fetchedAlbums ?? likedAlbums
+        let cleanAlbums = nextAlbums.filter { !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if cleanAlbums.count != nextAlbums.count {
+            RunLog.info(.library, "收藏专辑列表剔除空标题占位 \(nextAlbums.count - cleanAlbums.count) 条（不影响真实收藏）")
+        }
+        likedAlbums = cleanAlbums
         likedArtists = fetchedArtists ?? likedArtists
     }
 

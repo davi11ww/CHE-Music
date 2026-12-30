@@ -1,9 +1,13 @@
 import Combine
+import QuartzCore
 import SwiftUI
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 
 /// Only CDNs whose image size pipeline we know accept these size rewrites.
-/// NetEase's `param=` appended to arbitrary hosts (signed URLs, special CDNs)
-/// causes 400/403 and leaves wall slots with nothing to draw.
 private func isSizeSafeCoverHost(_ url: URL) -> Bool {
     guard let host = url.host?.lowercased() else { return false }
     return host.contains("music.126.net") || host.contains("netease")
@@ -18,8 +22,9 @@ private func normalizedWallPoolURL(_ raw: String) -> URL? {
     return original
 }
 
-/// Ordered candidate URLs for a pool entry: size-safe hosts try the 160 tier
-/// first then the pool URL; other hosts go straight to their original URL.
+/// Ordered candidate URLs for a pool entry: try the crisp 256 tier FIRST
+/// (a single request succeeds instead of serially queueing 160 then 256),
+/// falling back to 160 only if 256 genuinely fails. Unknown hosts go direct.
 private func wallTileLoadURLs(for poolURL: URL) -> [URL] {
     var result: [URL] = []
     var seen = Set<String>()
@@ -27,47 +32,38 @@ private func wallTileLoadURLs(for poolURL: URL) -> [URL] {
         guard let candidate, seen.insert(candidate.absoluteString).inserted else { return }
         result.append(candidate)
     }
-    if isSizeSafeCoverHost(poolURL) {
-        push(poolURL.absoluteString.resizedImageURL(160))
-        push(poolURL)
-    } else {
-        push(poolURL)
+    push(poolURL)
+    if isSizeSafeCoverHost(poolURL), let small = poolURL.absoluteString.resizedImageURL(160) {
+        push(URL(string: small))
     }
     return result
 }
 
 extension AggregateHomeModel {
-    /// 极光与封面墙用的封面集：视图只读模型存好的快照（O(1)），
-    /// 扫描/去重只在模型里由 `scheduleAmbientCoverRebuild()` 防抖后做，凑满一池后冻结。
+    /// 极光与封面墙用的封面集：视图只读模型存好的快照（O(1)），主线程不逐次扫描。
     var ambientCoverURLs: [URL] { ambientCoverSnapshot }
 
-    /// 数据到达后防抖 200ms 重算封面池。冻结后直接返回，主线程零成本。
+    /// 数据到达后防抖 200ms 重算封面池。凑满足够唯一封面后冻结，不再每 600ms 重算。
     func scheduleAmbientCoverRebuild() {
         guard !ambientCoverFrozen else { return }
         ambientCoverRebuild?.cancel()
         ambientCoverRebuild = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(200))
+            try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled, let self else { return }
             self.rebuildAmbientCoverPool()
         }
     }
 
-    /// Covers lending their colours/artwork to the ambient backdrop: featured
-    /// cards first, then daily songs, playlists, radars and new albums.
-    ///
-    /// Append-only pool: existing entries keep their positions, newly
-    /// arriving covers only join the tail. 不发 `hub.allows` 过滤：失败只是
-    /// 封面墙该格冷却重试，不该让整池/整份快照来回变。
+    /// Append-only pool: existing entries keep their positions, newly arriving
+    /// covers only join the tail. Pool target raised to 96 so a 5×12 wall gets
+    /// unique covers per slot; never permanently freezes a thin 28-cover pool.
     func rebuildAmbientCoverPool() {
-        if ambientCoverFrozen, !ambientCoverSnapshot.isEmpty { return }
+        if ambientCoverFrozen, ambientCoverSnapshot.count >= 72 { return }
         ambientCoverRebuilds += 1
         var seen = Set<String>()
         var fresh: [URL] = []
         func addString(_ raw: String?) {
-            guard let raw, !raw.isEmpty, fresh.count < 96 else { return }
-            // Resize known size-safe CDNs BEFORE deduplicating so one cover
-            // does not enter twice under unscaled and ?param=256y256 URLs;
-            // unknown/signed hosts keep their byte-exact URL.
+            guard let raw, !raw.isEmpty, fresh.count < 140 else { return }
             let normalized = normalizedWallPoolURL(raw)
             guard let normalized, seen.insert(normalized.absoluteString).inserted else { return }
             fresh.append(normalized)
@@ -83,10 +79,7 @@ extension AggregateHomeModel {
             for playlist in home.featuredPlaylists.prefix(24) { addString(playlist.coverURL) }
             for radar in home.radars.prefix(16) { addString(radar.coverURL) }
             for album in home.albums.prefix(24) { addString(album.picUrl) }
-            // Sort slot keys: Dictionary.values order changes as slots arrive.
-            let keys = home.discovery.contents.keys.sorted {
-                "\($0.rawValue)" < "\($1.rawValue)"
-            }
+            let keys = home.discovery.contents.keys.sorted { "\($0.rawValue)" < "\($1.rawValue)" }
             for key in keys {
                 guard let content = home.discovery.contents[key] else { continue }
                 switch content {
@@ -107,254 +100,408 @@ extension AggregateHomeModel {
             pool.append(url)
         }
         for url in fresh {
-            if pool.count >= 36 { break }
+            if pool.count >= 96 { break }
             if inPool.insert(url.absoluteString).inserted { pool.append(url) }
         }
-        // Cold-start bridge while live sources are thin: last session's
-        // VERIFIED covers sit at the tail only (never ahead of real covers).
-        if pool.count < 12 {
+        if pool.count < 24 {
             for raw in UserDefaults.standard.stringArray(forKey: Self.ambientCoverCacheKey) ?? [] {
                 guard let url = URL(string: raw), !inPool.contains(url.absoluteString) else { continue }
                 inPool.insert(url.absoluteString)
                 pool.append(url)
-                if pool.count >= 24 { break }
+                if pool.count >= 72 { break }
             }
         }
         lastAmbientCoverURLs = pool
         if pool != ambientCoverSnapshot { ambientCoverSnapshot = pool }
-        // 冻结：池满 28 张（4×7 墙全唯一），或小曲库重算 6 轮后数据已稳定。
-        if !ambientCoverFrozen, pool.count >= 28 || (pool.count >= 8 && ambientCoverRebuilds >= 6) {
+        // Freeze only once enough covers exist to fill 5×12 slots without repetition
+        // (72 unique >= 60 slots), or after a stable small-library rebuild streak.
+        if !ambientCoverFrozen, pool.count >= 72 || (pool.count >= 12 && ambientCoverRebuilds >= 6) {
             ambientCoverFrozen = true
-            DiagFlags.mark("环境封面集冻结 数量=\(pool.count) 轮次=\(ambientCoverRebuilds)")
+            RunLog.info(.performance, "环境封面集就绪 数量=\(pool.count) 轮次=\(ambientCoverRebuilds)")
         }
     }
 
     private static let ambientCoverCacheKey = "ambientCoverURLsCache"
 }
 
-/// Scheme 1: a slowly flowing fluid aurora tinted by the user's own covers,
-/// behind each of the three tab roots （推荐 / 探索 / 音乐库）.
-///
-/// It lives inside each page's own background, not behind the TabView:
-/// on iOS 26 the native tab controller's pages are opaque, so an aurora
-/// placed behind the whole TabView is covered everywhere and never seen.
-/// Each page carries the same aurora (same cover colours, same drift), so
-/// switching tabs still reads as one continuous backdrop.
-///
-/// The blobs are radial gradients moved by a Core Animation transform —
-/// no per-frame SwiftUI rebuild and no full-screen blur pass, which is
-/// what made the previous TimelineView + blur(70) version both faint
-/// (heavy dimming veil) and expensive.
+// MARK: - Core Animation timing helper (exact phase-preserving speed changes)
+
+private enum CALayerSpeedControl {
+    /// Changes a layer's speed without jumping its local time:
+    /// localTime = (parentTime - beginTime) * speed + timeOffset is invariant
+    /// across the change. Works for pause (0), slow-motion and full-speed (1).
+    static func setSpeed(_ newSpeed: Float, on layer: CALayer) {
+        guard abs(Double(layer.speed) - Double(newSpeed)) > 0.0001 else { return }
+        let now = CACurrentMediaTime()
+        let localTime = layer.convertTime(now, from: nil)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if newSpeed == 0 {
+            layer.speed = 0
+            layer.timeOffset = localTime
+            layer.beginTime = 0
+        } else {
+            layer.timeOffset = 0
+            layer.speed = newSpeed
+            layer.beginTime = now - localTime / Double(newSpeed)
+        }
+        CATransaction.commit()
+    }
+}
+
+// MARK: - #10 Aurora (soft, overlapping CA layers; instant hide off-tab; no residual)
+
 struct AuroraBackdropView: View {
     let coverURLs: [URL]
-    /// 精选页专属：切进来时极光快速渐变成更鲜活的配色，切走即恢复
-    /// （每页各有自己的极光实例，离开精选页看到的还是原来的颜色）。
     var vivid = false
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.tabVisibility) private var tabVisibility
-    @State private var colors: [Color] = AuroraBackdropView.fallbackPalette
-    @State private var drifting = false
+    @State private var colors: [PlatformColor] = AuroraBackdropView.platformFallbackColors
     @State private var tabVisible = true
+    @State private var appeared = false
+    @ObservedObject private var capture = ScreenCaptureMonitor.shared
 
     private var base: Color { Theme.LikedMusic.background(colorScheme) }
     private var isDark: Bool { colorScheme == .dark }
 
-    /// Visible even before any cover colours arrive (or with an empty
-    /// library): deep violet / blue / teal / magenta, Apple-Music-ish.
-    private static let vividPalette: [Color] = [
-        Color(red: 0.92, green: 0.25, blue: 0.55),
-        Color(red: 0.98, green: 0.55, blue: 0.15),
-        Color(red: 0.10, green: 0.75, blue: 0.85),
-        Color(red: 0.55, green: 0.30, blue: 0.95),
+    private static let vividRGB: [(CGFloat, CGFloat, CGFloat)] = [
+        (0.92, 0.30, 0.56), (0.98, 0.56, 0.20), (0.14, 0.72, 0.84), (0.56, 0.34, 0.92),
+    ]
+    private static let fallbackRGB: [(CGFloat, CGFloat, CGFloat)] = [
+        (0.40, 0.26, 0.80), (0.14, 0.40, 0.86), (0.10, 0.64, 0.64), (0.78, 0.30, 0.58),
     ]
 
-    private static let fallbackPalette: [Color] = [
-        Color(red: 0.36, green: 0.20, blue: 0.78),
-        Color(red: 0.10, green: 0.35, blue: 0.85),
-        Color(red: 0.05, green: 0.62, blue: 0.62),
-        Color(red: 0.78, green: 0.25, blue: 0.55),
-    ]
+    private static var platformFallbackColors: [PlatformColor] {
+        fallbackRGB.map { PlatformColor(red: $0.0, green: $0.1, blue: $0.2, alpha: 1) }
+    }
+
+    private static var platformVividColors: [PlatformColor] {
+        vividRGB.map { PlatformColor(red: $0.0, green: $0.1, blue: $0.2, alpha: 1) }
+    }
 
     var body: some View {
         ZStack {
             base
-            GeometryReader { geometry in
-                let size = geometry.size
-                ZStack {
-                    ForEach(0..<4, id: \.self) { index in
-                        blob(index: index, size: size)
-                    }
-                }
-                .frame(width: size.width, height: size.height)
-            }
-            // A light veil only: enough to keep text readable, not so
-            // much that the aurora disappears (the old 0.52 veil over
-            // 0.55-opacity blobs left ~26% colour and read as plain black).
-            base.opacity(isDark ? 0.18 : 0.30)
+            AuroraPlatformRepresentable(
+                colors: colors,
+                isDark: isDark,
+                vivid: vivid,
+                active: appeared && tabVisible && scenePhase == .active,
+                captureActive: capture.isCaptured
+            )
+            .allowsHitTesting(false)
+            // Same light readability veil as before: aurora stays clearly visible.
+            base.opacity(isDark ? 0.16 : 0.28).allowsHitTesting(false)
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .onAppear {
-            if vivid {
-                // Fast gradient into the picks palette on entry.
-                colors = Self.fallbackPalette
-                withAnimation(.easeInOut(duration: 0.7)) { colors = Self.vividPalette }
-            }
-            startDrift()
+            appeared = true
+            tabVisible = tabVisibility?.isVisible.value ?? tabVisible
+            if vivid { colors = Self.platformVividColors }
         }
-        .onDisappear { drifting = false }
-        .onChange(of: scenePhase) { startDrift() }
+        .onDisappear { appeared = false }
         .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { visible in
-            guard tabVisible != visible else { startDrift(); return }
             tabVisible = visible
-            startDrift()
         }
-        .task(id: coverURLs.prefix(12).map(\.absoluteString)) {
-            if !vivid { await loadCoverColors() }
-        }
-    }
-
-    /// Four tabs each carry an aurora; only the visible one may drift.
-    /// Sixteen repeat-forever layers compositing off-screen is fill
-    /// rate the visible page pays for.
-    private func startDrift() {
-        guard !Platform.isReduceMotionEnabled, tabVisible, scenePhase == .active else {
-            if !tabVisible || scenePhase != .active { drifting = false }
-            return
-        }
-        guard !drifting else { return }
-        withAnimation(.easeInOut(duration: vivid ? 9 : 17).repeatForever(autoreverses: true)) {
-            drifting = true
+        .task(id: "\(coverURLs.prefix(12).map(\.absoluteString).joined(separator: "|"))|\(vivid)") {
+            if vivid {
+                colors = Self.platformVividColors
+            } else {
+                await loadCoverColors()
+            }
         }
     }
 
-    private func blob(index: Int, size: CGSize) -> some View {
-        let color = colors[index % colors.count]
-        // Capped: four near-full-screen gradient layers per tab page,
-        // all drifting forever, is fill-rate the phone feels as jank.
-        let diameter = min(max(size.width, size.height) * 0.72, 460)
-        // Resting centres spread over the page; the drift moves each blob
-        // a good fraction of the screen so the flow is plainly visible.
-        let centers: [(CGFloat, CGFloat)] = [(0.18, 0.14), (0.85, 0.32), (0.25, 0.72), (0.80, 0.88)]
-        let drifts: [(CGFloat, CGFloat)] = [(0.34, 0.20), (-0.38, 0.26), (0.40, -0.18), (-0.30, -0.24)]
-        let center = centers[index]
-        let drift = drifts[index]
-        // Offset, not position: position is a layout property, and
-        // animating it repeat-forever re-lays-out the page every frame
-        // on every mounted tab — a main-thread tax that never stops.
-        // Offset + scale are render transforms the compositor owns.
-        return Circle()
-            .fill(RadialGradient(
-                colors: [color.opacity(vivid ? (isDark ? 0.78 : 0.55) : (isDark ? 0.62 : 0.42)), color.opacity(0)],
-                center: .center, startRadius: 0, endRadius: diameter / 2))
-            .frame(width: diameter, height: diameter)
-            .offset(x: size.width * (center.0 - 0.5 + (drifting ? drift.0 : 0)),
-                    y: size.height * (center.1 - 0.5 + (drifting ? drift.1 : 0)))
-            .drawingGroup()
-            .scaleEffect(drifting ? 1.18 : 0.92)
-    }
-
-    /// Tint the blobs from the user's covers (average colour, un-weighted
-    /// back to full strength). Falls back to the palette per missing slot.
     private func loadCoverColors() async {
         let picks = [0, 3, 6, 9].compactMap { coverURLs.indices.contains($0) ? coverURLs[$0] : nil }
-        guard !picks.isEmpty else { return }
-        var loaded: [Color] = []
+        guard !picks.isEmpty else {
+            colors = Self.platformFallbackColors
+            return
+        }
+        var loaded: [PlatformColor] = []
         for url in picks {
+            if Task.isCancelled { return }
             if let assets = await DetailArtworkProvider.shared.assets(for: url) {
-                loaded.append(Self.boostedColor(assets))
+                // Keep cover's natural hue (no extreme inverse-saturation math
+                // that created harsh posterised patches). Gentle lift for glow.
+                let lift: (CGFloat) -> CGFloat = { v in
+                    let c = CGFloat(min(1, max(0, v)))
+                    return c * 0.88 + 0.10
+                }
+                loaded.append(PlatformColor(red: lift(assets.red), green: lift(assets.green), blue: lift(assets.blue), alpha: 1))
             }
         }
         guard !loaded.isEmpty, !Task.isCancelled else { return }
-        // Fill any missing slots from the palette so all four blobs glow.
         while loaded.count < 4 {
-            loaded.append(Self.fallbackPalette[loaded.count])
+            loaded.append(Self.platformFallbackColors[loaded.count])
         }
-        withAnimation(.easeInOut(duration: 1.2)) { colors = loaded }
+        colors = loaded
     }
+}
 
-    private static func boostedColor(_ assets: DetailArtworkAssets) -> Color {
-        // DetailArtworkProvider mixes the average toward a neutral base;
-        // invert that mix to recover the cover's own colour.
-        let weight = assets.isDark ? 0.38 : 0.30
-        let neutral = assets.isDark ? 0.055 * 0.62 : 0.94 * 0.70
-        func channel(_ value: Double) -> Double {
-            min(1, max(0, (value - neutral) / weight))
+private struct AuroraPlatformRepresentable: PlatformViewRepresentable {
+    let colors: [PlatformColor]
+    let isDark: Bool
+    let vivid: Bool
+    let active: Bool
+    let captureActive: Bool
+
+    #if os(iOS)
+    func makeUIView(context: Context) -> AuroraBackingView { AuroraBackingView() }
+    func updateUIView(_ view: AuroraBackingView, context: Context) {
+        view.apply(colors: colors, isDark: isDark, vivid: vivid, active: active, captureActive: captureActive)
+    }
+    static func dismantleUIView(_ view: AuroraBackingView, coordinator: ()) {
+        view.forceHideImmediately()
+    }
+    #elseif os(macOS)
+    func makeNSView(context: Context) -> AuroraBackingView { AuroraBackingView() }
+    func updateNSView(_ view: AuroraBackingView, context: Context) {
+        view.apply(colors: colors, isDark: isDark, vivid: vivid, active: active, captureActive: captureActive)
+    }
+    static func dismantleNSView(_ view: AuroraBackingView, coordinator: ()) {
+        view.forceHideImmediately()
+    }
+    #endif
+}
+
+private final class AuroraBackingView: PlatformView {
+    private let blobLayers: [CALayer] = (0..<4).map { _ in CALayer() }
+    private var currentDiameter: CGFloat = 0
+    private var currentColorKeys = ""
+    private var lastActiveState: Bool?
+    private var lastCaptureApplied: Bool?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        #if os(macOS)
+        wantsLayer = true
+        if layer == nil { layer = CALayer() }
+        #endif
+        #if os(iOS)
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        #endif
+        layer?.backgroundColor = nil
+        if let rootLayer = layer {
+            rootLayer.masksToBounds = true
+            for blob in blobLayers {
+                blob.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+                blob.contentsGravity = .resize
+                blob.masksToBounds = false
+                rootLayer.addSublayer(blob)
+            }
         }
-        return Color(red: channel(assets.red),
-                     green: channel(assets.green),
-                     blue: channel(assets.blue))
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    #if os(iOS)
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateLayoutFrames()
+    }
+    #elseif os(macOS)
+    override func layout() {
+        super.layout()
+        updateLayoutFrames()
+    }
+    #endif
+
+    private func updateLayoutFrames() {
+        let size = bounds.size
+        guard size.width > 1, size.height > 1 else { return }
+        // Large overlapping soft curtains (~1.45x screen max dimension) instead
+        // of small 460pt islands that separated into 4 harsh colour patches.
+        let diameter = max(size.width, size.height) * 1.45
+        let centers: [(CGFloat, CGFloat)] = [(0.24, 0.26), (0.78, 0.28), (0.25, 0.75), (0.76, 0.74)]
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (i, blob) in blobLayers.enumerated() {
+            if abs(blob.frame.width - diameter) > 0.5 {
+                blob.bounds = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+                let c = centers[i]
+                blob.position = CGPoint(x: size.width * c.0, y: size.height * c.1)
+            }
+        }
+        currentDiameter = diameter
+        CATransaction.commit()
+    }
+
+    private static let textureCacheLock = NSLock()
+    nonisolated(unsafe) private static var textureCache: [String: CGImage] = [:]
+
+    /// Gaussian-like smooth radial falloff `(1 - r)^2.2` sampled at 24 stops:
+    /// reaches alpha 0 at the outer edge with zero slope discontinuity — no
+    /// hard circle rim, no colour banding, soft aurora blending.
+    private static func blobTexture(color: PlatformColor) -> CGImage? {
+        let key = String(describing: color.cgColor)
+        textureCacheLock.lock()
+        if let cached = textureCache[key] {
+            textureCacheLock.unlock()
+            return cached
+        }
+        textureCacheLock.unlock()
+
+        let side = 256
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: side * 4,
+                                  space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        var colors: [CGColor] = []
+        var locations: [CGFloat] = []
+        let stops = 24
+        for i in 0..<stops {
+            let r = CGFloat(i) / CGFloat(stops - 1)
+            let alpha = pow(max(0, 1 - r), 2.2)
+            colors.append(color.withAlphaComponent(alpha).cgColor)
+            locations.append(r)
+        }
+        guard let gradient = CGGradient(colorsSpace: space, colors: colors as CFArray, locations: &locations) else { return nil }
+        let center = CGPoint(x: CGFloat(side) / 2, y: CGFloat(side) / 2)
+        ctx.drawRadialGradient(gradient, startCenter: center, startRadius: 0,
+                               endCenter: center, endRadius: CGFloat(side) / 2, options: [])
+        guard let image = ctx.makeImage() else { return nil }
+        textureCacheLock.lock()
+        if textureCache.count > 24 { textureCache.removeAll() }
+        textureCache[key] = image
+        textureCacheLock.unlock()
+        return image
+    }
+
+    func apply(colors: [PlatformColor], isDark: Bool, vivid: Bool, active: Bool, captureActive: Bool) {
+        guard !colors.isEmpty, layer != nil else { return }
+        updateLayoutFrames()
+        let opacity: Float = Float(isDark ? (vivid ? 0.62 : 0.56) : (vivid ? 0.46 : 0.40))
+        let colorKey = colors.map { c in c.cgColor.components?.map { String(format: "%.2f", $0) }.joined(separator: ",") ?? "0" }
+            .joined(separator: "|") + "|\(opacity)"
+
+        if !active {
+            forceHideImmediately()
+            return
+        }
+
+        // Visible: unhide immediately (no crossfade of hidden bitmap) and
+        // add animations ONLY if not already running (idempotent -> no reset).
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        isHidden = false
+        layer?.isHidden = false
+        if colorKey != currentColorKeys {
+            let colorChangedBefore = currentColorKeys.isEmpty
+            for (i, blob) in blobLayers.enumerated() {
+                let targetColor = colors[i % colors.count]
+                blob.opacity = opacity
+                if let image = Self.blobTexture(color: targetColor) {
+                    if colorChangedBefore {
+                        blob.contents = image
+                    } else {
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(false)
+                        let fade = CATransition()
+                        fade.type = .fade
+                        fade.duration = 0.8
+                        blob.add(fade, forKey: "aurora.colorFade")
+                        blob.contents = image
+                        CATransaction.commit()
+                    }
+                }
+            }
+            currentColorKeys = colorKey
+        }
+        CATransaction.commit()
+
+        let positions: [(CGFloat, CGFloat)] = [(0.24, 0.26), (0.78, 0.28), (0.25, 0.75), (0.76, 0.74)]
+        let size = bounds.size
+        guard size.width > 1, size.height > 1 else { return }
+        for (i, blob) in blobLayers.enumerated() {
+            let c = positions[i]
+            let baseCenter = CGPoint(x: size.width * c.0, y: size.height * c.1)
+            if blob.animation(forKey: "aurora.orbit") == nil {
+                let ampX = size.width * (i.isMultiple(of: 2) ? 0.13 : -0.13)
+                let ampY = size.height * 0.10
+                var values: [NSValue] = []
+                for k in 0...12 {
+                    let theta = CGFloat(k) / 12.0 * 2 * .pi
+                    let dx = cos(theta + CGFloat(i) * 0.7) * ampX
+                    let dy = sin(theta + CGFloat(i) * 1.1) * ampY
+                    values.append(platformPointValue(CGPoint(x: baseCenter.x + dx, y: baseCenter.y + dy)))
+                }
+                let orbit = CAKeyframeAnimation(keyPath: "position")
+                orbit.values = values
+                orbit.duration = CFTimeInterval(26 + i * 4)
+                orbit.repeatCount = .infinity
+                orbit.calculationMode = .linear
+                orbit.isRemovedOnCompletion = false
+
+                let breathe = CABasicAnimation(keyPath: "transform.scale")
+                breathe.fromValue = 0.94
+                breathe.toValue = 1.08
+                breathe.autoreverses = true
+                breathe.repeatCount = .infinity
+                breathe.duration = CFTimeInterval(14 + i * 2)
+                breathe.isRemovedOnCompletion = false
+
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                blob.add(orbit, forKey: "aurora.orbit")
+                blob.add(breathe, forKey: "aurora.breathe")
+                CATransaction.commit()
+            }
+            let targetSpeed: Float = Platform.isReduceMotionEnabled ? 0 : (captureActive ? 0.2 : 1.0)
+            CALayerSpeedControl.setSpeed(targetSpeed, on: blob)
+        }
+
+        if lastCaptureApplied != captureActive {
+            lastCaptureApplied = captureActive
+            ScreenCaptureMonitor.shared.noteApplied("背景极光", captureActive
+                ? "CA层平滑降速 speed=0.2（渲染服务器执行，主线程零每帧更新，极光保留）"
+                : "CA层正常速度 speed=1.0")
+        }
+        lastActiveState = true
+    }
+
+    func forceHideImmediately() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for blob in blobLayers {
+            blob.removeAllAnimations()
+            blob.speed = 1
+            blob.timeOffset = 0
+            blob.beginTime = 0
+        }
+        // Remove CATransition too so hidden->visible never shows a ghost snapshot.
+        layer?.removeAllAnimations()
+        isHidden = true
+        layer?.isHidden = true
+        CATransaction.commit()
+        lastActiveState = false
+        lastCaptureApplied = nil
+    }
+
+    private func platformPointValue(_ point: CGPoint) -> NSValue {
+        #if os(iOS)
+        return NSValue(cgPoint: point)
+        #else
+        return NSValue(point: point)
+        #endif
     }
 }
 
-/// 封面墙取图与槽位调度：
-/// - 固定 28 格占位槽位永不减少、失败只保留占位不连坐，真实封面到一张盖一张；
-/// - 取图回到真机验证过能出 28 张封面的 `ImageCache` 通道（build 217 日志
-///   多次 `已出图=28`），每张图外加 8s 硬超时竞速（超时即放弃本次并立即释放并发名额）；
-/// - 并发名额账本 `WallPermitLedger` 用锁在后台直接释放，**不依赖 MainActor 回调**
-///   才能腾出并发位——即使主线程短暂繁忙也不会像 build 218 那样 3 个加载挂住
-///   后整墙永久只有占位砖；
-/// - 每 15s 自动巡检补缺，单 URL 指数退避冷却（最长 60s）互不传染；
-/// - 首图成功立即写日志，其余按 3s 节流输出完整计数。
-private nonisolated final class WallPermitLedger: @unchecked Sendable {
-    private let lock = NSLock()
-    private var tickets: [Int: String] = [:]
-    private var nextTicket = 1
-    private let limit: Int
-
-    init(limit: Int) { self.limit = limit }
-
-    func acquire(urlKey: String) -> Int? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard tickets.count < limit else { return nil }
-        let ticket = nextTicket
-        nextTicket += 1
-        tickets[ticket] = urlKey
-        return ticket
-    }
-
-    func release(ticket: Int) {
-        lock.lock()
-        tickets[ticket] = nil
-        lock.unlock()
-    }
-
-    func activeKeys() -> Set<String> {
-        lock.lock()
-        defer { lock.unlock() }
-        return Set(tickets.values)
-    }
-
-    var activeCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return tickets.count
-    }
-}
-
-private nonisolated final class WallOnceGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var claimed = false
-    func claim() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if claimed { return false }
-        claimed = true
-        return true
-    }
-}
+// MARK: - #2 / #9 Cover Wall: 5×12 row-major slots, stable URLs, UIKit CA conveyor
 
 private enum CoverWallLoader {
     static func fetch(_ poolURL: URL) async -> PlatformImage? {
-        // 与 build 217 验证过能出图的通道一致：ImageCache 内部已做并发上限、
-        // 合并同 URL 请求、ImageIO 缩略图解码与磁盘/内存缓存。
-        let targets = wallTileLoadURLs(for: poolURL)
-        for target in targets {
+        // Try crisp poolURL (256) first; fall back to 160 only on genuine failure.
+        // No artificial 8s cancel-and-requeue — that starved ImageCache permits and
+        // abandoned slow-but-valid covers before they finished.
+        for target in wallTileLoadURLs(for: poolURL) {
             if Task.isCancelled { return nil }
+            if let cached = ImageCache.shared.cachedImage(for: target) { return cached }
             if let image = await ImageCache.shared.image(for: target) { return image }
         }
         return nil
@@ -364,40 +511,35 @@ private enum CoverWallLoader {
 @MainActor
 private final class CoverWallImageHub: ObservableObject {
     static let shared = CoverWallImageHub()
-    static let slotCount = 28
-    static let slotsPerRow = 7
+    static let rowCount = 5
+    static let slotsPerRow = 12
+    static let slotCount = rowCount * slotsPerRow // 60 slots
     private static let cacheKey = "ambientCoverURLsCache"
-    static let fillOrder: [Int] = (0..<slotsPerRow).flatMap { col in
-        (0..<4).map { row in row * slotsPerRow + col }
-    }
+    /// Row-major order: fill row 0 left-to-right, then row 1, ... so first
+    /// rendered covers appear as complete horizontal rows instead of a
+    /// single vertical stripe with a sparse right side.
+    static let fillOrder: [Int] = Array(0..<slotCount)
     private static let maxConcurrent = 4
-    private static let loadTimeout: TimeInterval = 8
 
     @Published private(set) var slots: [URL?] = Array(repeating: nil, count: CoverWallImageHub.slotCount)
     @Published private(set) var images: [String: PlatformImage] = [:]
 
-    private let ledger = WallPermitLedger(limit: CoverWallImageHub.maxConcurrent)
     private var candidates: [URL] = []
     private var candidateSignature = ""
     private var failedUntil: [String: Date] = [:]
     private var failAttempts: [String: Int] = [:]
-    private var visible = true
-    private var lastLogAt = Date.distantPast
+    private var inFlight = Set<String>()
+    private var visible = false
     private var retryTask: Task<Void, Never>?
     private var successCount = 0
     private var failCount = 0
-    private var timeoutCount = 0
+    private var lastLogAt = Date.distantPast
 
     var rows: [[URL?]] {
-        (0..<4).map { row in
+        (0..<Self.rowCount).map { row in
             let start = row * Self.slotsPerRow
             return Array(slots[start..<(start + Self.slotsPerRow)])
         }
-    }
-
-    func allows(_ url: URL) -> Bool {
-        guard let until = failedUntil[url.absoluteString] else { return true }
-        return Date() >= until
     }
 
     func setVisible(_ value: Bool) {
@@ -409,6 +551,8 @@ private final class CoverWallImageHub: ObservableObject {
         } else if changed {
             retryTask?.cancel()
             retryTask = nil
+            // Note: in-flight ImageCache requests are intentionally NOT cancelled
+            // so partial progress completes and populates memory cache.
         }
     }
 
@@ -416,15 +560,18 @@ private final class CoverWallImageHub: ObservableObject {
         var seen = Set<String>()
         var unique = urls.filter { seen.insert($0.absoluteString).inserted }
         if unique.isEmpty, candidates.isEmpty {
-            // Cold start: last session's verified covers fill the wall
-            // immediately instead of waiting for platform data to land.
-            let cached = UserDefaults.standard.stringArray(forKey: Self.cacheKey) ?? []
-            unique = cached.compactMap(URL.init(string:))
+            unique = (UserDefaults.standard.stringArray(forKey: Self.cacheKey) ?? [])
+                .compactMap(URL.init(string:))
                 .filter { seen.insert($0.absoluteString).inserted }
         }
+        // Append-only candidates: never drop covers that already work.
         if !unique.isEmpty {
-            // 只增不撤：候选变空时绝不把已有候选或槽位清掉。
-            candidates = unique
+            var merged = candidates
+            var inMerged = Set(merged.map(\.absoluteString))
+            for url in unique where inMerged.insert(url.absoluteString).inserted {
+                merged.append(url)
+            }
+            candidates = Array(merged.prefix(96))
         }
         fillSlots()
         enqueueMissing()
@@ -432,136 +579,94 @@ private final class CoverWallImageHub: ObservableObject {
         if signature != candidateSignature {
             candidateSignature = signature
             logSummary(force: true)
-        } else {
-            logSummary()
         }
-        startRetryLoopIfNeeded()
+        if visible { startRetryLoopIfNeeded() }
     }
 
-    /// 槽位只补不撤：保留每格已有 URL；重复占位的格只换成还没上墙的候选；
-    /// 候选不足 28 个时才循环候选补满，候选为空时一格都不动。
+    /// Slots are sticky: once a slot has a URL it KEEPS that URL (no
+    /// `swapFailedSlots` churn). New covers only fill nil slots in row-major
+    /// order, preferring URLs not already on the wall; cycle only if pool < 60.
     private func fillSlots() {
         guard !candidates.isEmpty else { return }
         var next = slots
-        var used = Set<String>()
-        var duplicateSlots: [Int] = []
-        for index in Self.fillOrder {
-            guard let url = next[index] else { continue }
-            if used.insert(url.absoluteString).inserted { continue }
-            duplicateSlots.append(index)
-        }
-        var fresh: [URL] = []
-        var freshKeys = Set<String>()
-        for url in candidates {
-            let key = url.absoluteString
-            if !used.contains(key), freshKeys.insert(key).inserted { fresh.append(url) }
-        }
-        var cursor = 0
+        var used = Set(next.compactMap { $0?.absoluteString })
+        var freshCursor = 0
+        let fresh = candidates.filter { !used.contains($0.absoluteString) }
         func takeFresh() -> URL? {
-            while cursor < fresh.count {
-                let url = fresh[cursor]
-                cursor += 1
-                if used.insert(url.absoluteString).inserted { return url }
+            while freshCursor < fresh.count {
+                let u = fresh[freshCursor]
+                freshCursor += 1
+                if !used.contains(u.absoluteString) { used.insert(u.absoluteString); return u }
             }
             return nil
         }
         for index in Self.fillOrder where next[index] == nil {
-            if let url = takeFresh() { next[index] = url }
+            if let f = takeFresh() { next[index] = f }
         }
-        for index in duplicateSlots {
-            if let url = takeFresh() { next[index] = url }
-        }
-        if !candidates.isEmpty {
-            var cycle = 0
-            for index in Self.fillOrder where next[index] == nil {
-                next[index] = candidates[cycle % candidates.count]
-                cycle += 1
-            }
+        var cycle = 0
+        for index in Self.fillOrder where next[index] == nil {
+            next[index] = candidates[cycle % candidates.count]
+            cycle += 1
         }
         if next != slots { slots = next }
     }
 
-    private func swapFailedSlots(_ key: String) {
-        let onScreen = Set(slots.compactMap { $0?.absoluteString })
-        guard let replacement = candidates.first(where: { candidate in
-            let value = candidate.absoluteString
-            return value != key && !onScreen.contains(value) && allows(candidate)
-        }) else { return }
-        var next = slots
-        var changed = false
-        for index in Self.fillOrder where next[index]?.absoluteString == key {
-            next[index] = replacement
-            changed = true
-        }
-        if changed { slots = next }
+    private func allows(_ url: URL) -> Bool {
+        guard let until = failedUntil[url.absoluteString] else { return true }
+        return Date() >= until
     }
 
     private func enqueueMissing() {
         guard visible else { return }
-        let inFlight = ledger.activeKeys()
-        var seen = Set<String>()
+        var queued = Set<String>()
         for index in Self.fillOrder {
-            guard ledger.activeCount < Self.maxConcurrent else { break }
+            guard inFlight.count < Self.maxConcurrent else { break }
             guard let url = slots[index] else { continue }
             let key = url.absoluteString
             guard images[key] == nil else { continue }
-            guard !inFlight.contains(key), seen.insert(key).inserted else { continue }
+            guard !inFlight.contains(key), queued.insert(key).inserted else { continue }
             guard allows(url) else { continue }
-            guard let ticket = ledger.acquire(urlKey: key) else { continue }
-            startLoad(url, ticket: ticket, key: key)
+            inFlight.insert(key)
+            startLoad(url, key: key)
         }
     }
 
-    private func startLoad(_ url: URL, ticket: Int, key: String) {
-        let ledger = self.ledger
-        let gate = WallOnceGate()
-        // 真正的下载任务：完成后若竞速获胜则释放名额并通知主线程记图。
-        let fetchTask = Task.detached(priority: .utility) { [weak self] in
+    private func startLoad(_ url: URL, key: String) {
+        Task { @MainActor [weak self] in
             let image = await CoverWallLoader.fetch(url)
-            guard gate.claim() else { return }
-            ledger.release(ticket: ticket)
-            Task { @MainActor [weak self] in
-                self?.complete(key: key, image: image, timedOut: false)
-            }
-        }
-        // 硬超时兜底：8 秒未回（不论 ImageCache 内部卡在排队、磁盘还是网络），
-        // 立刻在后台释放并发名额，绝不让一格把整墙并发位永久吃光。
-        Task.detached(priority: .utility) { [weak self] in
-            try? await Task.sleep(for: .seconds(CoverWallImageHub.loadTimeout))
-            if Task.isCancelled { return }
-            guard gate.claim() else { return }
-            fetchTask.cancel()
-            ledger.release(ticket: ticket)
-            Task { @MainActor [weak self] in
-                self?.complete(key: key, image: nil, timedOut: true)
-            }
+            guard let self else { return }
+            self.inFlight.remove(key)
+            self.complete(key: key, image: image)
+            self.enqueueMissing()
         }
     }
 
-    private func complete(key: String, image: PlatformImage?, timedOut: Bool) {
+    private func complete(key: String, image: PlatformImage?) {
         if let image {
+            // Never overwrite a valid image with nil; covers never disappear.
             images[key] = image
             failedUntil[key] = nil
             failAttempts[key] = nil
             successCount += 1
+            if images.count == 1 {
+                RunLog.info(.performance, "封面墙首张真实封面出图成功 槽位总数=\(Self.slotCount)")
+            }
         } else {
-            if timedOut { timeoutCount += 1 } else { failCount += 1 }
-            let attempt = min(4, (failAttempts[key] ?? 0) + 1)
+            failCount += 1
+            let attempt = min(5, (failAttempts[key] ?? 0) + 1)
             failAttempts[key] = attempt
-            let delay = min(60, 8.0 * pow(2.0, Double(attempt - 1)))
-            failedUntil[key] = Date().addingTimeInterval(delay)
-            swapFailedSlots(key)
+            // Short per-URL in-place backoff (2/4/8/16/32s), slot URL unchanged.
+            failedUntil[key] = Date().addingTimeInterval(min(32, pow(2.0, Double(attempt))))
         }
         persistVerified()
-        logSummary(force: image != nil && images.count <= 2)
-        enqueueMissing()
+        logSummary(force: image != nil && images.count <= 3)
     }
 
     private func startRetryLoopIfNeeded() {
         guard visible, retryTask == nil else { return }
         retryTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(15))
+                try? await Task.sleep(for: .seconds(5))
                 guard let self, !Task.isCancelled else { return }
                 guard self.visible else { return }
                 self.fillSlots()
@@ -578,7 +683,7 @@ private final class CoverWallImageHub: ObservableObject {
             let key = url.absoluteString
             if images[key] != nil, seen.insert(key).inserted {
                 ordered.append(key)
-                if ordered.count >= 36 { break }
+                if ordered.count >= 96 { break }
             }
         }
         guard !ordered.isEmpty else { return }
@@ -589,257 +694,328 @@ private final class CoverWallImageHub: ObservableObject {
 
     private func logSummary(force: Bool = false) {
         let now = Date()
-        guard force || now.timeIntervalSince(lastLogAt) >= 3 else { return }
+        guard force || now.timeIntervalSince(lastLogAt) >= 4 else { return }
         lastLogAt = now
         let distinct = Set(slots.compactMap { $0?.absoluteString }).count
         let cooling = failedUntil.values.filter { Date() < $0 }.count
-        DiagFlags.mark("封面墙 槽位=\(slots.count) 候选=\(candidates.count) 去重=\(distinct) 已出图=\(images.count) 在途=\(ledger.activeCount) 成功=\(successCount) 失败=\(failCount) 超时=\(timeoutCount) 冷却中=\(cooling)")
+        RunLog.info(.performance, "封面墙进度 槽位=\(slots.count) 候选=\(candidates.count) 去重URL=\(distinct) 已出图=\(images.count) 在途=\(inFlight.count) 累计成功=\(successCount) 累计失败=\(failCount) 退避中=\(cooling)")
     }
 }
 
-/// Scheme 2, home only: tilted rows of cover tiles drifting like a conveyor
-/// across the top third, under a soft veil dissolving into the aurora
-/// below. Parallax-lags and fades out as the page scrolls.
+/// Top cover wall banner — sits in the home content flow (NOT behind featured
+/// cards in ScrollView.background, so it never overlaps featured or gets cut
+/// by parallax). `scrollOffset` is accepted for source compatibility and
+/// intentionally ignored: no scroll-driven offset/opacity on the wall, which
+/// together with the old SwiftUI spring + conveyor double-offset caused
+/// misalignment and ghosting while scrolling.
 struct HomeCoverWall: View {
     let coverURLs: [URL]
-    /// Vertical scroll offset of the home list (0 at rest, negative scrolled up).
-    let scrollOffset: CGFloat
+    var scrollOffset: CGFloat = 0
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.tabVisibility) private var tabVisibility
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var hub = CoverWallImageHub.shared
+    @ObservedObject private var capture = ScreenCaptureMonitor.shared
+    @State private var tabVisible = true
+    @State private var inHierarchy = false
+
     private var base: Color { Theme.LikedMusic.background(colorScheme) }
 
-    private var wallOpacity: Double {
-        Double(min(max(1 + scrollOffset / 300, 0), 1))
-    }
-
     var body: some View {
-        ZStack(alignment: .top) {
-            Color.clear
-            // 始终挂着：28 格占位砖从第一帧起就在屏上，封面逐格盖上占位块。
-            // 不再有 `if hub.showsWall` 和它的 0.6s 淡入淡出——加载失败/超时/
-            // 候选变化都不会让整墙消失或闪烁。
-            wall
-                .opacity(wallOpacity)
-                .offset(y: min(max(-scrollOffset * 0.35, 0), 120))
+        GeometryReader { geometry in
+            let width = max(geometry.size.width, 320)
+            ZStack {
+                base.opacity(0.35)
+                // Five rows × 12 slots. Each row is 1.45× container width and
+                // the stack is 312pt tall; after -8° rotation inside a 230pt
+                // clip box the content bounding box (~660×396pt) exceeds all
+                // four edges of (width×230) by >=80pt, so the tilted top row
+                // NEVER exposes a slanted bare wedge or looks sparse.
+                VStack(spacing: 8) {
+                    ForEach(0..<CoverWallImageHub.rowCount, id: \.self) { row in
+                        WallConveyorRow(
+                            urls: row < hub.rows.count ? hub.rows[row] : [],
+                            images: hub.images,
+                            speed: row.isMultiple(of: 2) ? -16 : 13,
+                            active: inHierarchy && tabVisible && scenePhase == .active,
+                            captureActive: capture.isCaptured
+                        )
+                        .frame(width: width * 1.45, height: 56)
+                    }
+                }
+                .frame(width: width * 1.45, height: 312)
+                .rotationEffect(.degrees(-8))
+                .frame(width: width, height: 230, alignment: .center)
+            }
+            .frame(width: width, height: 230)
+            .clipped()
+            .overlay {
+                LinearGradient(
+                    stops: [
+                        .init(color: base.opacity(0.04), location: 0),
+                        .init(color: base.opacity(0.0), location: 0.72),
+                        .init(color: base.opacity(0.68), location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom
+                )
+                .allowsHitTesting(false)
+            }
         }
-        .ignoresSafeArea()
+        .frame(height: 230)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .onAppear {
+            inHierarchy = true
+            tabVisible = tabVisibility?.isVisible.value ?? true
             hub.setCandidates(coverURLs)
-            hub.setVisible(tabVisibility?.isVisible.value ?? TabVisibility.alwaysVisible.isVisible.value)
+            hub.setVisible(tabVisible && scenePhase == .active)
         }
-        .task(id: coverURLs) {
-            // 候选快照非空变化时显式同步；即使背景层视图身份未重建也能拉到新池。
-            hub.setCandidates(coverURLs)
+        .onDisappear {
+            inHierarchy = false
+            hub.setVisible(false)
         }
+        .task(id: coverURLs) { hub.setCandidates(coverURLs) }
         .onChange(of: coverURLs) { _, new in hub.setCandidates(new) }
+        .onChange(of: scenePhase) { _, newPhase in
+            hub.setVisible(tabVisible && newPhase == .active)
+        }
         .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { visible in
-            hub.setVisible(visible)
+            tabVisible = visible
+            hub.setVisible(visible && scenePhase == .active)
         }
-    }
-
-    private var wall: some View {
-        GeometryReader { geometry in
-            let width = geometry.size.width
-            let rows = hub.rows
-            let images = hub.images
-            VStack(spacing: 6) {
-                ForEach(0..<4, id: \.self) { row in
-                    CoverWallRow(
-                        urls: row < rows.count ? rows[row] : [],
-                        images: images,
-                        speed: row.isMultiple(of: 2) ? 7 : -5.5,
-                        entranceDelay: Double(row) * 0.12,
-                        active: wallOpacity > 0.02
-                    )
-                }
-            }
-            .rotationEffect(.degrees(-6))
-            .scaleEffect(1.08)
-            .frame(width: width, height: 205, alignment: .center)
-            .clipped()
-            .overlay {
-                // 轻罩只压一点点底：不再在顶部盖 35% 底色——那是"瓦片看不清、
-                // 只剩顶部零星几张"的一半原因。
-                LinearGradient(
-                    stops: [
-                        .init(color: base.opacity(0.10), location: 0),
-                        .init(color: base.opacity(0.03), location: 0.6),
-                        .init(color: base.opacity(0.18), location: 0.84),
-                        .init(color: base.opacity(0), location: 1),
-                    ],
-                    startPoint: .top, endPoint: .bottom
-                )
-            }
-            // 渐隐只放在最后一段：四行网格整屏清晰可见，底缘柔和融进极光。
-            .mask {
-                LinearGradient(
-                    stops: [
-                        .init(color: .black, location: 0),
-                        .init(color: .black, location: 0.68),
-                        .init(color: .black.opacity(0.55), location: 0.88),
-                        .init(color: .clear, location: 1),
-                    ],
-                    startPoint: .top, endPoint: .bottom
-                )
-            }
-        }
-        .frame(height: 205)
     }
 }
 
-/// One conveyor row: the tile sequence twice, sliding by one sequence
-/// width forever. Transform-only animation, so it stays at display rate
-/// regardless of what the page above it is doing.
-private struct CoverWallRow: View {
+#if os(iOS)
+/// Fixed-frame UIKit row of two equal tile sequences, translated forever by a
+/// Core Animation `transform.translation.x` animation on the render server.
+/// Pausing uses layer speed=0 in place (never resets translation, never removes
+/// the animation, never runs SwiftUI `withAnimation` state flips).
+private struct WallConveyorRow: UIViewRepresentable {
     let urls: [URL?]
     let images: [String: PlatformImage]
-    /// Points per second; sign is direction.
     let speed: Double
-    var entranceDelay: Double = 0
-    var active = true
-    @State private var entered = false
-    @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.tabVisibility) private var tabVisibility
-    @State private var tabVisible = true
-    @State private var running = false
+    let active: Bool
+    let captureActive: Bool
 
-    static let tile: CGFloat = 42
-    static let pitch: CGFloat = tile + 6
+    func makeUIView(context: Context) -> ConveyorTrackView {
+        ConveyorTrackView()
+    }
 
-    @State private var shifted = false
-    @State private var entranceTask: Task<Void, Never>?
-    @State private var loopTask: Task<Void, Never>?
+    func updateUIView(_ view: ConveyorTrackView, context: Context) {
+        view.configure(urls: urls, images: images, speed: speed, active: active, captureActive: captureActive)
+    }
 
-    /// Repeat the row's 7 slots enough times that one sequence covers the full
-    /// tilted+scaled screen width (~540pt > 430pt screen after -7° rotation),
-    /// so shifting by one sequence width never exposes an empty right edge.
-    /// nil 槽位 = 占位砖（没有候选 URL 时也照样铺满）。
-    private var displayURLs: [URL?] {
-        guard !urls.isEmpty else { return Array(repeating: nil, count: 9) }
-        var result: [URL?] = []
-        var index = 0
-        while result.count < 9 {
-            result.append(urls[index % urls.count])
-            index += 1
+    static func dismantleUIView(_ view: ConveyorTrackView, coordinator: ()) {
+        view.pauseInPlace()
+    }
+}
+
+private final class ConveyorTrackView: UIView {
+    private static let tile: CGFloat = 56
+    private static let spacing: CGFloat = 10
+    private static let pitch: CGFloat = tile + spacing // 66
+    private static let tilesPerSequence = 16
+    // Single sequence width = 16 * 66 = 1056pt > row visible width (~620pt):
+    // shifting by one sequenceWidth across two concatenated copies never
+    // exposes either end.
+    private static let sequenceWidth: CGFloat = CGFloat(tilesPerSequence) * pitch
+
+    private let track = UIView()
+    private var tileContainers: [UIView] = []
+    private var imageViews: [UIImageView] = []
+    private var lastRenderedKey: [String?] = []
+    private var lastRowSignature = ""
+    private var currentSpeed = 0.0
+    private var isConfigured = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = false
+        isUserInteractionEnabled = false
+        backgroundColor = .clear
+        track.isUserInteractionEnabled = false
+        addSubview(track)
+        let count = Self.tilesPerSequence * 2
+        for _ in 0..<count {
+            let tileView = UIView(frame: CGRect(x: 0, y: 0, width: Self.tile, height: Self.tile))
+            tileView.backgroundColor = UIColor.label.withAlphaComponent(0.13)
+            tileView.layer.cornerRadius = 9
+            tileView.layer.cornerCurve = .continuous
+            tileView.layer.borderWidth = 0.5
+            tileView.layer.borderColor = UIColor.label.withAlphaComponent(0.10).cgColor
+            tileView.layer.masksToBounds = true
+            let iv = UIImageView(frame: tileView.bounds)
+            iv.contentMode = .scaleAspectFill
+            iv.clipsToBounds = true
+            iv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            iv.isUserInteractionEnabled = false
+            tileView.addSubview(iv)
+            track.addSubview(tileView)
+            tileContainers.append(tileView)
+            imageViews.append(iv)
+            lastRenderedKey.append(nil)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        track.frame = CGRect(x: 0, y: 0, width: Self.sequenceWidth * 2, height: Self.tile)
+        for (i, view) in tileContainers.enumerated() {
+            let f = CGRect(x: CGFloat(i) * Self.pitch, y: 0, width: Self.tile, height: Self.tile)
+            if view.frame != f { view.frame = f }
+        }
+    }
+
+    private func sequenceKeys(for urls: [URL?]) -> [String?] {
+        var result: [String?] = []
+        result.reserveCapacity(Self.tilesPerSequence)
+        if urls.isEmpty {
+            for _ in 0..<Self.tilesPerSequence { result.append(nil) }
+        } else {
+            for i in 0..<Self.tilesPerSequence {
+                result.append(urls[i % urls.count]?.absoluteString)
+            }
         }
         return result
     }
 
-    private var sequenceWidth: CGFloat { CGFloat(max(displayURLs.count, 1)) * Self.pitch }
+    func configure(urls: [URL?], images: [String: PlatformImage], speed: Double, active: Bool, captureActive: Bool) {
+        layoutIfNeeded()
+        let keys = sequenceKeys(for: urls)
+        let signature = keys.map { $0 ?? "-" }.joined(separator: "|") + "|\(speed)"
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
 
-    var body: some View {
-        HStack(spacing: 6) {
-            sequence
-            sequence
-        }
-        .drawingGroup()
-        .offset(x: shifted ? -sequenceWidth : 0)
-        .frame(width: sequenceWidth, alignment: .leading)
-        // Entrance displacement on its own layer: sharing one offset
-        // let the repeat-forever loop hijack the spring mid-flight.
-        .offset(x: entered ? 0 : 520)
-        .onAppear {
-            // Entrance and loop displacement are independent and
-            // additive: rows spring in from the right, staggered,
-            // once; the conveyor loop stays frozen until the
-            // entrance settles, then starts.
-            if !entered {
-                withAnimation(.spring(response: 0.85, dampingFraction: 0.86)
-                    .delay(0.15 + entranceDelay)) { entered = true }
-                entranceTask?.cancel()
-                entranceTask = Task { @MainActor in
-                    try? await Task.sleep(for: .seconds(1.15 + entranceDelay))
-                    guard !Task.isCancelled else { return }
-                    startLoop()
-                }
-            } else {
-                startLoop()
-            }
-        }
-        .onDisappear { stopLoop() }
-        .onChange(of: scenePhase) { startLoop() }
-        .onChange(of: active) { startLoop() }
-        .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { visible in
-            guard tabVisible != visible else { startLoop(); return }
-            tabVisible = visible
-            startLoop()
-        }
-    }
-
-    private func stopLoop() {
-        running = false
-        loopTask?.cancel()
-        loopTask = nil
-        entranceTask?.cancel()
-        entranceTask = nil
-        var transaction = Transaction()
-        transaction.disablesAnimations = true
-        withTransaction(transaction) { shifted = speed < 0 }
-    }
-
-    private func startLoop() {
-        guard tabVisible, active, scenePhase == .active else { stopLoop(); return }
-        guard entered, !running, !Platform.isReduceMotionEnabled, speed != 0 else { return }
-        running = true
-        let duration = Double(sequenceWidth) / abs(speed)
-        if speed < 0 {
-            // Commit the left-shifted start without animation on its own
-            // render pass first, then animate on a later pass.
-            var reset = Transaction()
-            reset.disablesAnimations = true
-            withTransaction(reset) { shifted = true }
-            loopTask?.cancel()
-            loopTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(60))
-                guard !Task.isCancelled, running, tabVisible, active, scenePhase == .active else { return }
-                withAnimation(.linear(duration: duration).repeatForever(autoreverses: false)) {
-                    shifted = false
+        // Update images per tile WITHOUT touching frames, transforms or layer
+        // animation. Only crossfade when a pixel image first becomes available.
+        for slot in 0..<Self.tilesPerSequence {
+            let key = keys[slot]
+            for copy in 0..<2 {
+                let idx = copy * Self.tilesPerSequence + slot
+                let cachedHasImage = key.flatMap { images[$0] != nil } ?? false
+                let needsAssign = lastRenderedKey[idx] != key || (cachedHasImage && imageViews[idx].image == nil)
+                if needsAssign {
+                    lastRenderedKey[idx] = key
+                    let img = key.flatMap { images[$0] }
+                    if img != nil {
+                        let view = imageViews[idx]
+                        UIView.transition(with: view, duration: 0.2, options: [.transitionCrossDissolve, .beginFromCurrentState]) {
+                            view.image = img
+                        }
+                    } else {
+                        imageViews[idx].image = nil
+                    }
                 }
             }
+        }
+
+        if signature != lastRowSignature {
+            lastRowSignature = signature
+            currentSpeed = speed
+            ensureLoopAnimation(speed: speed)
+            isConfigured = true
+        }
+
+        let shouldRun = active && !captureActive && !Platform.isReduceMotionEnabled && currentSpeed != 0
+        if shouldRun {
+            track.layer.isHidden = false
+            resumeLayerInPlace()
         } else {
-            loopTask?.cancel()
-            withAnimation(.linear(duration: duration).repeatForever(autoreverses: false)) {
-                shifted = true
-            }
+            pauseLayerSpeedOnly()
         }
+        CATransaction.commit()
+
+        if captureActive {
+            ScreenCaptureMonitor.shared.noteApplied("封面墙传送带", "已平滑冻结传送带 speed=0（格子不减、位移不归零，录屏0额外运动）")
+        } else if active {
+            ScreenCaptureMonitor.shared.noteApplied("封面墙传送带", "正常运行 speed=1 CA线性传送带（单份宽1056pt过扫描铺满）")
+        }
+        _ = isConfigured
     }
 
-    private var sequence: some View {
-        HStack(spacing: 6) {
-            ForEach(Array(displayURLs.enumerated()), id: \.offset) { _, url in
-                CoverWallTile(image: url.flatMap { images[$0.absoluteString] })
-            }
+    private func ensureLoopAnimation(speed: Double) {
+        let magnitude = max(1, abs(speed))
+        if let existing = track.layer.animation(forKey: "wall.conveyor") as? CABasicAnimation,
+           abs(existing.duration - Double(Self.sequenceWidth) / magnitude) < 0.5 {
+            return
         }
+        // Re-create only when row speed magnitude changed.
+        track.layer.speed = 1
+        track.layer.timeOffset = 0
+        track.layer.beginTime = 0
+        track.layer.removeAnimation(forKey: "wall.conveyor")
+        let anim = CABasicAnimation(keyPath: "transform.translation.x")
+        // speed < 0 moves left: 0 -> -W; speed > 0 moves right: -W -> 0.
+        anim.fromValue = speed < 0 ? 0 : -Self.sequenceWidth
+        anim.toValue = speed < 0 ? -Self.sequenceWidth : 0
+        anim.duration = Double(Self.sequenceWidth) / magnitude
+        anim.repeatCount = .infinity
+        anim.isRemovedOnCompletion = false
+        anim.timingFunction = CAMediaTimingFunction(name: .linear)
+        track.layer.add(anim, forKey: "wall.conveyor")
+    }
+
+    private func pauseLayerSpeedOnly() {
+        let layer = track.layer
+        guard layer.speed != 0 else { return }
+        guard layer.animation(forKey: "wall.conveyor") != nil else {
+            layer.speed = 0
+            return
+        }
+        let pausedTime = layer.convertTime(CACurrentMediaTime(), from: nil)
+        layer.speed = 0
+        layer.timeOffset = pausedTime
+        layer.beginTime = 0
+    }
+
+    private func resumeLayerInPlace() {
+        let layer = track.layer
+        guard layer.animation(forKey: "wall.conveyor") != nil else { return }
+        guard layer.speed == 0 else { return }
+        let pausedTime = layer.timeOffset
+        layer.speed = 1
+        layer.timeOffset = 0
+        layer.beginTime = 0
+        let timeSincePause = layer.convertTime(CACurrentMediaTime(), from: nil) - pausedTime
+        layer.beginTime = timeSincePause
+    }
+
+    func pauseInPlace() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pauseLayerSpeedOnly()
+        CATransaction.commit()
     }
 }
-
-/// 一格：圆角占位砖（暗/亮主题都清晰可见）+ 命中时盖上的封面。
-/// 图片没到/失败/URL 变化都只退回占位砖，这一格永远不会消失。
-private struct CoverWallTile: View {
-    let image: PlatformImage?
+#else
+/// macOS helper fallback: static 5×12 tilted grid (no UIKit dependency).
+private struct WallConveyorRow: View {
+    let urls: [URL?]
+    let images: [String: PlatformImage]
+    let speed: Double
+    let active: Bool
+    let captureActive: Bool
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.primary.opacity(0.13))
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
-            if let image {
-                Image(platformImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-            } else {
-                Image(systemName: "music.note")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.primary.opacity(0.32))
+        HStack(spacing: 10) {
+            ForEach(0..<16, id: \.self) { i in
+                let url = urls.isEmpty ? nil : urls[i % urls.count]
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.primary.opacity(0.12))
+                    .overlay {
+                        if let url, let image = images[url.absoluteString] {
+                            Image(platformImage: image).resizable().aspectRatio(contentMode: .fill)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .frame(width: 56, height: 56)
             }
         }
-        .frame(width: CoverWallRow.tile, height: CoverWallRow.tile)
-        .clipped()
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 }
+#endif

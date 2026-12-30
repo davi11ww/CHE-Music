@@ -276,13 +276,27 @@ struct SingOverlayLyrics: View {
     /// KTV already shows the song over the big picture at the top, so it
     /// hides this second copy; Selfie Sing keeps it.
     var showsTrackHeader = true
+    /// KTV mode: drop the extra SwiftUI shadow compositor pass over the Metal
+    /// lyric surface and rely on MelismaKit's built-in Metal edge fades instead
+    /// of an outer SwiftUI `.mask`. Word highlight, row spring/blur and backdrop
+    /// effects are all preserved. Selfie Sing keeps its original look (false).
+    var nativeEdgeFadeOnly: Bool = false
 
     var body: some View {
+        Group {
+            if nativeEdgeFadeOnly {
+                column
+            } else {
+                column.shadow(color: .black.opacity(0.55), radius: 8, y: 2)
+            }
+        }
+    }
+
+    private var column: some View {
         VStack(alignment: .leading, spacing: 10) {
             if showsTrackHeader { trackHeader }
             lyrics
         }
-        .shadow(color: .black.opacity(0.55), radius: 8, y: 2)
     }
 
     private var trackHeader: some View {
@@ -311,7 +325,7 @@ struct SingOverlayLyrics: View {
         // variant, so sing-along lyrics move exactly like the outside ones.
         Group {
             if let lyrics = player.lyrics, !lyrics.isEmpty {
-                MelismaLyricsColumn(lyrics: lyrics, overlayStyle: true)
+                MelismaLyricsColumn(lyrics: lyrics, overlayStyle: true, edgeFadeCompact: nativeEdgeFadeOnly)
                     .id(player.currentTrack?.id)
             } else {
                 Text("暂无歌词")

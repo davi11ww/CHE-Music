@@ -1,145 +1,294 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
-/// NetEase Cloud Music's own dynamic cover （动态封面）, as a supplement to
-/// Apple Music motion artwork: much of the Chinese catalog has a NetEase
-/// dynamic cover and no Apple editorial video. Best-effort — the weapi
-/// endpoints are unofficial and may answer empty off-region or under
-/// risk control, in which case the caller keeps the still cover.
+/// NetEase Cloud Music's own dynamic cover (动态封面) and MV stream lookup via weapi.
+///
+/// Build 219 root causes fixed here:
+/// 1. `WeAPI` modulus was a 276-hex corrupted value (canonical is 256 hex) — RSA failed server-side
+///    and NetEase answered with empty bodies for every request.
+/// 2. `cloudsearch/get/web` returned `code: 50000005`; switched to `cloudsearch/pc` with `search/get` fallback.
+/// 3. Dynamic cover `songplay/dynamic-cover` returned 301 anonymously and requires `songId` (not `id`) plus
+///    login cookie `MUSIC_U` when available. NetEase 301 / empty-body WAF blocks are NEVER cached as "no cover".
+/// 4. WeAPI requests are serialized through a global gate (>= 0.85s spacing + back-off on empty bodies)
+///    to avoid tripping NetEase WAF from concurrent page lookups.
 extension MotionCoverFetcher {
     func neteaseDynamicCover(_ track: Track) async throws -> MotionCoverMatcher.Outcome? {
+        // `songplay/dynamic-cover` always answers 301 without a login `MUSIC_U`
+        // cookie. Skipping anonymous WeAPI calls avoids tripping WAF rate limits
+        // that would also block signed-in MV lookups later.
+        let hasLoginCookie = await MainActor.run {
+            MusicAccountManager.shared.accounts.contains {
+                $0.provider == .netease && ($0.credentials["MUSIC_U"]?.isEmpty == false)
+            }
+        }
+        guard hasLoginCookie else { return nil }
         var songIDs: [Int] = []
-        // A NetEase track already carries its NetEase song id.
         if track.provider == .netease, track.id > 0 { songIDs.append(track.id) }
-        if let found = try? await neteaseSearchSongID(track), !songIDs.contains(found) {
+        if let found = try await neteaseSearchSongID(track), !songIDs.contains(found) {
             songIDs.append(found)
         }
         for songID in songIDs {
-            guard let video = try? await neteaseDynamicCoverVideo(songID: songID) else { continue }
-            return .video(albumID: "netease-\(songID)", tall: video, square: nil)
+            if let video = try await neteaseDynamicCoverVideo(songID: songID) {
+                return .video(albumID: "netease-\(songID)", tall: video, square: nil)
+            }
         }
         return nil
     }
 
-    /// Finds the NetEase song for this track by title + artist, accepting
-    /// name variants （繁简 is folded by `RecordingMatcher.normalized`,
-    /// edition/featuring suffixes by containment).
     private func neteaseSearchSongID(_ track: Track) async throws -> Int? {
         let artist = track.artists.first?.name ?? ""
         let keyword = "\(track.name) \(artist)".trimmingCharacters(in: .whitespaces)
-        guard !keyword.isEmpty,
-              let json = try await weapi("cloudsearch/get/web", [
-                  "s": keyword, "type": 1, "offset": 0, "total": true, "limit": 8,
-              ]),
-              let songs = (json["result"] as? [String: Any])?["songs"] as? [[String: Any]]
-        else { return nil }
-        let wantedTitle = RecordingMatcher.normalized(track.name)
-        let wantedArtist = RecordingMatcher.normalized(artist)
-        let wantedAlbum = RecordingMatcher.normalized(track.album.name)
-        for song in songs {
-            guard let id = (song["id"] as? NSNumber)?.intValue,
-                  let name = song["name"] as? String else { continue }
-            let title = RecordingMatcher.normalized(name)
-            guard title == wantedTitle || title.contains(wantedTitle) || wantedTitle.contains(title)
-            else { continue }
-            let artists = (song["ar"] as? [[String: Any]] ?? [])
-                .compactMap { $0["name"] as? String }
-                .map(RecordingMatcher.normalized)
-            let album = RecordingMatcher.normalized(
-                (song["al"] as? [String: Any])?["name"] as? String ?? "")
-            if artists.contains(wantedArtist) || (!wantedAlbum.isEmpty && album == wantedAlbum) {
-                return id
-            }
+        guard !keyword.isEmpty else { return nil }
+        if let json = try await weapi("cloudsearch/pc", [
+            "s": keyword, "type": "1", "offset": "0", "total": true, "limit": "6",
+        ]), let id = MVStreamCatalog.extractDynamicCoverSongID(json: json, title: track.name,
+                                                               artist: artist, duration: track.duration) {
+            return id
+        }
+        if let json = try await weapi("search/get", [
+            "s": keyword, "type": "1", "offset": "0", "total": true, "limit": "6",
+        ]) {
+            return MVStreamCatalog.extractDynamicCoverSongID(json: json, title: track.name,
+                                                             artist: artist, duration: track.duration)
         }
         return nil
     }
 
     private func neteaseDynamicCoverVideo(songID: Int) async throws -> URL? {
-        // Public implementations disagree on path/parameter names;
-        // try the matrix, first hit wins.
-        let attempts: [(String, [String: Any])] = [
-            ("songplay/dynamic-cover", ["songId": "\(songID)"]),
-            ("songplay/dynamic-cover", ["id": "\(songID)"]),
-            ("song/dynamic/cover", ["songId": "\(songID)", "id": "\(songID)"]),
-            ("songplay/dynamic-cover", ["songId": "\(songID)", "id": "\(songID)"]),
-        ]
-        for (path, payload) in attempts {
-            if let json = try? await weapi(path, payload),
-               let url = Self.dynamicCoverURL(in: json) { return url }
-        }
-        return nil
-    }
-
-    private static func dynamicCoverURL(in json: [String: Any]) -> URL? {
-        // The response shape is undocumented and has moved before; take
-        // the first https mp4 anywhere in it, preferring cover/video keys.
-        var candidates: [(score: Int, url: URL)] = []
-        func walk(_ value: Any, key: String) {
-            switch value {
-            case let text as String:
-                guard text.hasPrefix("https://"),
-                      text.lowercased().contains(".mp4") || text.lowercased().contains(".m3u8"),
-                      let url = URL(string: text) else { return }
-                let lower = key.lowercased()
-                let score = (lower.contains("cover") ? 2 : 0)
-                    + (lower.contains("video") || lower.contains("url") ? 1 : 0)
-                candidates.append((score, url))
-            case let dict as [String: Any]:
-                for (childKey, child) in dict { walk(child, key: childKey) }
-            case let array as [Any]:
-                for child in array { walk(child, key: key) }
-            default:
-                break
-            }
-        }
-        walk(json, key: "")
-        return candidates.max { $0.score < $1.score }?.url
+        guard let json = try await weapi("songplay/dynamic-cover", ["songId": "\(songID)"]) else { return nil }
+        let code = (json["code"] as? NSNumber)?.intValue ?? 0
+        // code 200 = ok. code 301 (not logged in) or 5xx = temporary/unavailable, never report "noVideo".
+        guard code == 200 else { return nil }
+        return MVStreamCatalog.extractDynamicCoverURLs(json: json).tall
     }
 
     private func weapi(_ path: String, _ payload: [String: Any]) async throws -> [String: Any]? {
         try await WeAPI.call(path, payload, session: session)
     }
+
+    // MARK: - MV helpers (used by MV lookup and featured MV shelf)
+
+    /// NetEase MV shelf from `personalized/mv` (weapi empty payload `{}`).
+    func neteaseMVFeed() async -> [MVFeedItem] {
+        guard let json = try? await WeAPI.call("personalized/mv", [:], session: session) else { return [] }
+        let code = (json["code"] as? NSNumber)?.intValue ?? 200
+        guard code == 200 else { return [] }
+        return MVStreamCatalog.parseNetEasePersonalizedMV(root: json)
+    }
+
+    /// Resolves playable NetEase MV streams for a song (or a known NetEase MV id), with verified parsing.
+    func neteaseMVCandidates(title: String, artist: String, duration: TimeInterval,
+                             mvid: Int) async -> [MVStreamCandidate] {
+        var ids: [Int] = mvid > 0 ? [mvid] : []
+        if ids.isEmpty {
+            let query = "\(artist) \(title)".trimmingCharacters(in: .whitespaces)
+            for path in ["cloudsearch/pc", "search/get"] {
+                guard let json = try? await WeAPI.call(path, [
+                    "s": query, "type": "1004", "limit": "8", "offset": "0", "total": true,
+                ], session: session) else { continue }
+                let hits = MVStreamCatalog.parseNetEaseMVSearch(json: json, title: title,
+                                                                artist: artist, duration: duration)
+                if !hits.isEmpty {
+                    for (id, _) in hits.prefix(2) where !ids.contains(id) { ids.append(id) }
+                    break
+                }
+            }
+        }
+        var out: [MVStreamCandidate] = []
+        for id in ids.prefix(2) {
+            var idCandidates: [MVStreamCandidate] = []
+            for rung in ["1080", "720", "480", "240"] {
+                if let json = try? await WeAPI.call("song/enhance/play/mv/url", [
+                    "id": id, "r": rung,
+                ], session: session), (json["code"] as? NSNumber)?.intValue == 200,
+                   let data = json["data"] as? [String: Any],
+                   let urlString = data["url"] as? String, !urlString.isEmpty,
+                   let url = MVStreamCatalog.httpURL(urlString) {
+                    let r = (data["r"] as? NSNumber)?.intValue ?? Int(rung) ?? 0
+                    idCandidates.append(MVStreamCandidate(
+                        url: url, isHLS: url.absoluteString.lowercased().contains(".m3u8"),
+                        source: "netease", qualityLabel: r > 0 ? "\(r)P" : "\(rung)P",
+                        hasAudio: true, isPreview: false,
+                        referer: "https://music.163.com/",
+                        expiresAt: Date().addingTimeInterval(3_300).timeIntervalSince1970))
+                    // Two top tiers per MV is plenty alongside vkey/CDN retries.
+                    if idCandidates.count >= 2 { break }
+                }
+            }
+            if idCandidates.isEmpty,
+               let detail = try? await WeAPI.call("mv/detail", ["id": id], session: session) {
+                idCandidates.append(contentsOf: MVStreamCatalog.parseNetEaseDetailCandidates(json: detail).map { c in
+                    MVStreamCandidate(url: c.url, isHLS: c.isHLS, source: c.source, qualityLabel: c.qualityLabel,
+                                      hasAudio: c.hasAudio, isPreview: c.isPreview, referer: "https://music.163.com/",
+                                      expiresAt: c.expiresAt)
+                })
+            }
+            if !idCandidates.isEmpty {
+                out.append(contentsOf: idCandidates)
+                break
+            }
+        }
+        return MVStreamCatalog.deduplicated(out)
+    }
 }
 
-/// NetEase weapi: double AES-CBC with a random secret, the secret
-/// RSA-encrypted (raw, reversed) under NetEase's public modulus — the
-/// same scheme the NetEase plugin uses through `PluginCrypto`.
-/// Shared by the dynamic-cover and MV lookups.
-enum WeAPI {
-    static func call(_ path: String, _ payload: [String: Any],
-                     session: URLSession = .shared) async throws -> [String: Any]? {
-        var body = payload
-        body["csrf_token"] = ""
-        let text = String(decoding: try JSONSerialization.data(withJSONObject: body), as: UTF8.self)
-        let secret = String(PluginCrypto.randomBytes(16).map {
-            Character(UnicodeScalar(97 + $0 % 26))
-        })
-        func aes(_ value: String, key: String) throws -> String {
-            var options = PluginCrypto.CipherOptions()
-            options.key = Data(key.utf8)
-            options.iv = Data("0102030405060708".utf8)
-            return try PluginCrypto.cipher(Data(value.utf8), options).base64EncodedString()
+/// Rate gate for NetEase weapi: serializes start slots with spacing and lets WAF back-offs push
+/// subsequent requests out instead of hammering NetEase when risk control kicks in.
+private actor WeAPIGate {
+    static let shared = WeAPIGate()
+    private var nextSlot: TimeInterval = 0
+
+    func acquire(minSpacing: TimeInterval = 0.85) async {
+        let now = ProcessInfo.processInfo.systemUptime
+        let slot = max(now, nextSlot)
+        nextSlot = slot + minSpacing
+        let wait = slot - now
+        if wait > 0.02 {
+            try? await Task.sleep(nanoseconds: UInt64(min(wait, 8) * 1_000_000_000))
         }
-        let params = try aes(aes(text, key: "0CoJUm6Qyw8W8jud"), key: secret)
-        let modulus = "e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb7b725152b3ab17a876aea8a5aa76d2e417629ec4ee341f56135fccf695280104e0312ecbda92557c938701114af6a50234131c685437d02223b969930a323da9428123af1a05f02a86757b76d8095508f746a9d48a9ad533a8e19f104152a58b61e292b9b5a1b0f3a81a7c34aab"
-        let encSecKey = try PluginCrypto.rsa(
-            Data(String(secret.reversed()).utf8), publicKey: modulus, padding: "none"
-        ).map { String(format: "%02x", $0) }.joined()
+    }
 
-        var request = URLRequest(url: URL(string: "https://music.163.com/weapi/\(path)?csrf_token=")!)
-        request.httpMethod = "POST"
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
-        request.setValue("appver=9.0.0; os=ios; osver=17.0; channel=distribution; __csrf=",
-                         forHTTPHeaderField: "Cookie")
-        var form = URLComponents()
-        form.queryItems = [URLQueryItem(name: "params", value: params),
-                           URLQueryItem(name: "encSecKey", value: encSecKey)]
-        request.httpBody = form.percentEncodedQuery.map { Data($0.utf8) }
+    func backOff(_ seconds: TimeInterval) {
+        let now = ProcessInfo.processInfo.systemUptime
+        nextSlot = max(nextSlot, now + seconds)
+    }
+}
 
-        let (data, response) = try await session.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200, !data.isEmpty,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
-        return json
+/// NetEase weapi: double AES-CBC with a random secret, secret RSA-encrypted (raw, reversed)
+/// under NetEase's public modulus — same scheme as `PluginCrypto` and CloudMusicApi.
+enum WeAPI {
+    static let canonicalModulus = "e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb7b725152b3ab17a876aea8a5aa76d2e417629ec4ee341f56135fccf695280104e0312ecbda92557c938701114af6c9d05c4f7f0c3685b7a46bee255932575cce10b424d813cfe4875d3e82047b97ddef52741d546b8e289dc6935b3ece0462db0a22b8e7"
+
+    static let chromeUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        + "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+
+    static let sharedSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 12
+        configuration.timeoutIntervalForResource = 20
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        return URLSession(configuration: configuration)
+    }()
+
+    private static let cookieLock = NSLock()
+    nonisolated(unsafe) private static var cookieCache: (cookie: String, csrf: String, at: Date)?
+
+    static func call(_ path: String, _ payload: [String: Any],
+                     session: URLSession? = nil) async throws -> [String: Any]? {
+        let client = session ?? sharedSession
+        let trimmed = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        for attempt in 0..<3 {
+            try Task.checkCancellation()
+            await WeAPIGate.shared.acquire(minSpacing: 0.85)
+            let cookie = await cookieInfo()
+            var body = payload
+            body["csrf_token"] = cookie.csrf
+            guard let serialized = try? JSONSerialization.data(withJSONObject: body) else { return nil }
+            let text = String(decoding: serialized, as: UTF8.self)
+            let secret = String(PluginCrypto.randomBytes(16).map {
+                Character(UnicodeScalar(97 + $0 % 26))
+            })
+            func aes(_ value: String, key: String) throws -> String {
+                var options = PluginCrypto.CipherOptions()
+                options.key = Data(key.utf8)
+                options.iv = Data("0102030405060708".utf8)
+                return try PluginCrypto.cipher(Data(value.utf8), options).base64EncodedString()
+            }
+            guard let firstAES = try? aes(text, key: "0CoJUm6Qyw8W8jud"),
+                  let params = try? aes(firstAES, key: secret),
+                  let rsaData = try? PluginCrypto.rsa(
+                      Data(String(secret.reversed()).utf8),
+                      publicKey: canonicalModulus, padding: "none") else { return nil }
+            let encSecKey = rsaData.map { String(format: "%02x", $0) }.joined()
+            var form = URLComponents()
+            form.queryItems = [URLQueryItem(name: "params", value: params),
+                               URLQueryItem(name: "encSecKey", value: encSecKey)]
+            guard let formBody = form.percentEncodedQuery.map({ Data($0.utf8) }) else { return nil }
+
+            var urlComponents = URLComponents(string: "https://music.163.com/weapi/" + trimmed)
+            var query = urlComponents?.queryItems ?? []
+            query.append(URLQueryItem(name: "csrf_token", value: cookie.csrf))
+            urlComponents?.queryItems = query
+            guard let url = urlComponents?.url else { return nil }
+
+            var request = URLRequest(url: url, timeoutInterval: 12)
+            request.httpMethod = "POST"
+            request.httpBody = formBody
+            request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+            request.setValue("https://music.163.com", forHTTPHeaderField: "Origin")
+            request.setValue(chromeUserAgent, forHTTPHeaderField: "User-Agent")
+            request.setValue(cookie.cookie, forHTTPHeaderField: "Cookie")
+
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await client.data(for: request)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if attempt < 2 {
+                    try? await Task.sleep(nanoseconds: UInt64(1_200_000_000 * (attempt + 1)))
+                    continue
+                }
+                throw error
+            }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  !data.isEmpty,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  json["code"] != nil else {
+                // Empty 200 body or HTML WAF challenge = temporary risk control, never a "no result".
+                await WeAPIGate.shared.backOff(Double(attempt + 1) * 2.0)
+                if attempt < 2 {
+                    try? await Task.sleep(nanoseconds: UInt64((1_500_000_000 + Int64(attempt) * 1_500_000_000)))
+                    continue
+                }
+                return nil
+            }
+            return json
+        }
+        return nil
+    }
+
+    private static func cookieInfo() async -> (cookie: String, csrf: String) {
+        cookieLock.lock()
+        if let cached = cookieCache, Date().timeIntervalSince(cached.at) < 60 {
+            cookieLock.unlock()
+            return (cached.cookie, cached.csrf)
+        }
+        cookieLock.unlock()
+
+        let nmtid: String = {
+            let key = "netease.weapi.nmtid"
+            if let saved = UserDefaults.standard.string(forKey: key), saved.count == 32 { return saved }
+            let generated = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+            UserDefaults.standard.set(generated, forKey: key)
+            return generated
+        }()
+        var credentials = await MainActor.run { () -> [String: String] in
+            MusicAccountManager.shared.accounts.first(where: { $0.provider == .netease })?.credentials ?? [:]
+        }
+        // Plugin cookie strings sometimes arrive under a single `cookie` blob.
+        if let rawCookie = credentials["cookie"], credentials["MUSIC_U"] == nil {
+            for pair in rawCookie.split(separator: ";") {
+                let parts = pair.split(separator: "=", maxSplits: 1)
+                if parts.count == 2 {
+                    credentials[String(parts[0]).trimmingCharacters(in: .whitespaces)] =
+                        String(parts[1]).trimmingCharacters(in: .whitespaces)
+                }
+            }
+        }
+        let csrf = credentials["__csrf"] ?? ""
+        var parts = ["NMTID=\(nmtid)", "appver=9.0.0", "os=pc", "__csrf=\(csrf)"]
+        if let musicU = credentials["MUSIC_U"], !musicU.isEmpty { parts.append("MUSIC_U=\(musicU)") }
+        if let musicA = credentials["MUSIC_A"], !musicA.isEmpty { parts.append("MUSIC_A=\(musicA)") }
+        let cookie = parts.joined(separator: "; ") + ";"
+        cookieLock.lock()
+        cookieCache = (cookie, csrf, Date())
+        cookieLock.unlock()
+        return (cookie, csrf)
     }
 }

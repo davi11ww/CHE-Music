@@ -107,7 +107,17 @@ enum PluginModels {
         case let other?: credits(other).map(\.name).joined(separator: " / ")
         case nil: ""
         }
-        return ProviderAlbum(id: id, name: object["title"]?.string ?? object["name"]?.string ?? "", artistName: artist,
+        // AM / plugin library payloads sometimes wrap album info in nested `album` or
+        // omit title on partially hydrated rows; never fabricate a blank album card.
+        let rawName = object["title"]?.string ?? object["name"]?.string
+            ?? object["album"]?.object?["name"]?.string ?? object["album"]?.object?["title"]?.string
+            ?? (object["album"]?.string ?? "")
+        let cleanName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanName.isEmpty else {
+            RunLog.warning(.library, "丢弃插件空标题专辑占位 provider=\(provider.rawValue) id=\(id) 原始字段=\(object.keys.sorted().joined(separator: ","))")
+            return nil
+        }
+        return ProviderAlbum(id: id, name: cleanName, artistName: artist,
                              coverURL: url(object["coverUrl"]), source: provider, trackCount: object["trackCount"]?.int,
                              releaseType: object["releaseType"]?.string, releaseDateMS: object["releaseDate"]?.int)
     }

@@ -569,7 +569,12 @@ final class PlatformCatalogStore {
     /// Albums found by keyword; unlike catalog albums they carry the release type.
     func registerSearchAlbums(_ items: [ProviderAlbum], provider: MusicProvider) throws -> [AlbumSummary] {
         var changed = false
-        let result = items.map { item in
+        var droppedEmpty = 0
+        let result = items.compactMap { item -> AlbumSummary? in
+            guard !item.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                droppedEmpty += 1
+                return nil
+            }
             let id = Self.identifier(provider: provider, kind: "album", value: item.id)
             if put(item, \.albums, id) { changed = true }
             return AlbumSummary(
@@ -650,7 +655,12 @@ final class PlatformCatalogStore {
 
     func registerProviderAlbums(_ items: [ProviderAlbum], provider: MusicProvider) throws -> [AlbumSummary] {
         var changed = false
-        let result = items.map { item in
+        var droppedEmpty = 0
+        let result = items.compactMap { item -> AlbumSummary? in
+            guard !item.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                droppedEmpty += 1
+                return nil
+            }
             let id = Self.identifier(provider: provider, kind: "album", value: item.id)
             if put(item, \.albums, id) { changed = true }
             return AlbumSummary(
@@ -661,6 +671,9 @@ final class PlatformCatalogStore {
                 publishTime: item.releaseDateMS ?? 0,
                 size: item.trackCount ?? 0
             )
+        }
+        if droppedEmpty > 0 {
+            RunLog.warning(.library, "专辑入库拦截空标题条目 \(droppedEmpty) 个 provider=\(provider.rawValue)")
         }
         if changed { persist() }
         return result
@@ -746,4 +759,3 @@ extension PlatformCatalogStore {
         return (remote + remaining.values.filter { $0.ownerID == ownerID }.sorted { $0.id < $1.id }, remaining)
     }
 }
-

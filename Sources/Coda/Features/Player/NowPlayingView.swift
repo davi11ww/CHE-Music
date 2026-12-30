@@ -59,6 +59,7 @@ struct NowPlayingView: View {
     #if os(iOS)
     // Restore the last explicit lyric/artwork choice across presentations and launches.
     @AppStorage("player.singleColumnLyricsVisible") private var showsSingleColumnLyrics = true
+    @AppStorage("diag.fpsOverlay") private var fpsOverlayEnabled = false
     @State private var loadedArtwork = CachedImageState()
     @State private var loadedArtworkColors: ArtworkColors = .fallback
     @StateObject private var motionCover = MotionCoverModel()
@@ -147,6 +148,15 @@ struct NowPlayingView: View {
             enabled: player.showNowPlaying))
         .modifier(MeteredDownloadAlert(enabled: player.showNowPlaying))
         #endif
+        .overlay(alignment: .topTrailing) {
+            #if os(iOS)
+            if fpsOverlayEnabled {
+                FPSOverlayView(scene: isKTVLyrics ? "KTV伴唱" : "播放页", active: player.showNowPlaying)
+                    .padding(.top, 52)
+                    .padding(.trailing, 10)
+            }
+            #endif
+        }
         #if os(iOS)
         .task(id: currentArtworkURL) {
             await loadArtwork()
@@ -250,7 +260,15 @@ struct NowPlayingView: View {
             backdropArtwork = MelismaBackdropView(artwork: nil, configuration: backdropConfiguration,
                                                   isPlaying: player.isPlaying && !immersive && !isKTVLyrics)
         }
-        return backdropArtwork
+        return Group {
+            if isKTVLyrics {
+                // KTV: never mount the hidden MelismaBackdrop Metal pipeline;
+                // the shared-player blurred ambient layer + veil is sufficient.
+                Color.black
+            } else {
+                backdropArtwork
+            }
+        }
             .ignoresSafeArea()
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -272,7 +290,8 @@ struct NowPlayingView: View {
                            !isKTVLyrics {
                             NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying,
                                                   heightFraction: 1,
-                                                  onReady: { motionCover.markReady(cover) })
+                                                  onReady: { motionCover.markReady(cover) },
+                                                  onFailure: { Task { @MainActor in motionCover.advanceCandidate() } })
                                 .opacity(immersive ? 1 : 0)
                                 .animation(.easeInOut(duration: 0.45), value: immersive)
                                 .id(cover.url)
@@ -307,19 +326,18 @@ struct NowPlayingView: View {
                     // blur pass costs a fraction of the full-screen
                     // one and looks identical under an 85pt-equivalent
                     // blur. Shares the card's decoder (see MusicVideo).
-                    SyncedMusicVideoView(url: mvURL,
-                                         playing: player.isPlaying && player.showNowPlaying,
-                                         position: { player.livePlaybackTime + musicVideo.syncOffset },
-                                         loops: musicVideo.loopsPreview)
+                    KTVAmbientMVBackdrop(url: mvURL,
+                                         playing: player.isPlaying && player.showNowPlaying)
                         .frame(width: 144, height: 256)
-                        .blur(radius: 12)
                         .scaleEffect(max(size.width / 144, size.height / 256) * 1.35)
                 } else if let cover = motionCover.cover {
                     LoopingVideo(url: cover.url,
                                  playing: player.isPlaying && player.showNowPlaying,
-                                 onReady: {})
+                                 onReady: {},
+                                 onFailure: { Task { @MainActor in motionCover.advanceCandidate() } })
                         .frame(width: 160, height: 213)
                         .blur(radius: 16)
+                        .drawingGroup()
                         .scaleEffect(max(size.width / 160, size.height / 213) * 1.35)
                 } else if let artworkImage {
                     Image(platformImage: artworkImage)
@@ -380,7 +398,10 @@ struct NowPlayingView: View {
                 SyncedMusicVideoView(url: mvURL,
                                      playing: player.isPlaying && player.showNowPlaying,
                                      position: { player.livePlaybackTime + musicVideo.syncOffset },
-                                     loops: musicVideo.loopsPreview)
+                                     loops: false,
+                                     aspectFill: false,
+                                     headers: musicVideo.videoHeaders,
+                                     onFailure: { Task { @MainActor in musicVideo.advanceCandidate() } })
                     .transition(.opacity)
             } else {
                 // No MV: cover base with an explicit
@@ -402,12 +423,54 @@ struct NowPlayingView: View {
                         }
                         .foregroundStyle(.white.opacity(0.85))
                         .shadow(color: .black.opacity(0.5), radius: 8, y: 2)
+                    } else {
+                        VStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.regular)
+                                .tint(.white)
+                            Text("正在查找全长 MV…")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.white.opacity(0.88))
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 10)
+                        .background(.black.opacity(0.45), in: Capsule())
                     }
                 }
                 .transition(.opacity)
             }
         }
         .frame(width: width, height: height)
+        .overlay(alignment: .bottomLeading) {
+            // Honest provenance label: full MV shows source + quality; a preview
+            // fallback is explicitly labelled "非完整 MV" with full-MV search.
+            if musicVideo.videoURL != nil {
+                HStack(spacing: 6) {
+                    Text(musicVideo.isPreviewOnly
+                         ? (musicVideo.previewBadgeText ?? "预览片段 · 非完整 MV")
+                         : "全长 MV · \(musicVideo.sourceLabelText) · \(musicVideo.qualityLabelText)")
+                        .font(.caption2.weight(.semibold))
+                        .lineLimit(1)
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(musicVideo.isPreviewOnly ? Color.orange.opacity(0.88) : Color.black.opacity(0.55),
+                                    in: Capsule())
+                    if musicVideo.isPreviewOnly {
+                        Button("重播") { Task { @MainActor in musicVideo.replayCurrent() } }
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7).padding(.vertical, 4)
+                            .background(.white.opacity(0.24), in: Capsule())
+                            .foregroundStyle(.white)
+                        Button("重找全长") { Task { await musicVideo.retryLookup() } }
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 7).padding(.vertical, 4)
+                            .background(.white.opacity(0.24), in: Capsule())
+                            .foregroundStyle(.white)
+                    }
+                }
+                .padding(.leading, 10)
+                .padding(.bottom, 8)
+            }
+        }
         // AM music-video card: rounded corners, a hairline highlight
         // stroke and a soft shadow lift it off the blurred backdrop,
         // which still flows behind it with no gaps.
@@ -479,7 +542,7 @@ struct NowPlayingView: View {
     /// The artwork page is filled by the motion cover. Until its first frame
     /// is ready the still cover stays. KTV lyrics keep it full-screen too.
     private func showsMotionCover(size: CGSize) -> Bool {
-        motionCover.isReady(for: player.currentTrack)
+        motionCover.isFor(player.currentTrack)
             && portraitShowsArtwork && usesPortraitLayout(size: size)
     }
 
@@ -1921,15 +1984,8 @@ struct NowPlayingView: View {
                             (panel.size.height - railEffectiveBottom) / 290))
                         ZStack(alignment: .bottomTrailing) {
                             SingOverlayLyrics(lyricsHeight: landscapeLyricsHeight,
-                                              showsTrackHeader: false)
-                                .mask {
-                                    LinearGradient(
-                                        stops: [.init(color: .clear, location: 0),
-                                                .init(color: .black, location: min(0.5, 20 / landscapeLyricsHeight)),
-                                                .init(color: .black, location: max(0.5, 1 - 24 / landscapeLyricsHeight)),
-                                                .init(color: .clear, location: 1)],
-                                        startPoint: .top, endPoint: .bottom)
-                                }
+                                              showsTrackHeader: false,
+                                              nativeEdgeFadeOnly: true)
                                 .clipped()
                                 .padding(.trailing, 76)
                                 .id(player.currentTrack?.id)
@@ -1948,18 +2004,10 @@ struct NowPlayingView: View {
                             ktvMVCard(width: mvWidth, height: mvHeight)
                                 .frame(width: panel.size.width)
                                 .padding(.top, mvTop)
-                            SingOverlayLyrics(lyricsHeight: lyricsHeight, showsTrackHeader: false)
-                                // Passed lines fade out inside the
-                                // viewport, below the MV — never as
-                                // half-glyphs peeking from behind it.
-                                .mask {
-                                    LinearGradient(
-                                        stops: [.init(color: .clear, location: 0),
-                                                .init(color: .black, location: min(0.5, 20 / lyricsHeight)),
-                                                .init(color: .black, location: max(0.5, 1 - 24 / lyricsHeight)),
-                                                .init(color: .clear, location: 1)],
-                                        startPoint: .top, endPoint: .bottom)
-                                }
+                            // Edge fade is rendered natively inside MelismaKit's
+                            // Metal pass (edgeFadeCompact); no outer SwiftUI mask.
+                            SingOverlayLyrics(lyricsHeight: lyricsHeight, showsTrackHeader: false,
+                                              nativeEdgeFadeOnly: true)
                                 .clipped()
                                 .padding(.top, gap)
                                 .padding(.trailing, 76)

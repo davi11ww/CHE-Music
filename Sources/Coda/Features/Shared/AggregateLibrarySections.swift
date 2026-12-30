@@ -241,39 +241,43 @@ struct AggregateLibrarySections: View {
 
     // MARK: - Recent albums
 
-    private struct RecentAlbum: Identifiable {
-        let album: AlbumRef
-        let title: String
-        let artist: String
-        var id: String { "\(album.id)|\(title)" }
+    private struct RecentPlayItem: Identifiable {
+        let song: Track
+        let key: String
+        var id: String { key }
+        var title: String { song.name.isEmpty ? song.album.name : song.name }
+        var artist: String { song.artistNames.isEmpty ? song.album.name : song.artistNames }
+        var coverURL: URL? { song.album.picUrl?.resizedImageURL(256) }
     }
 
-    /// Albums from this device's real play history, newest first.
-    /// Plugin platforms carry stable NEGATIVE album ids, so `id > 0`
-    /// here dropped every non-NetEase play (14 songs showed 1 card).
-    private var recentAlbums: [RecentAlbum] {
+    private let player = PlayerService.shared
+
+    /// Song-level recently played shelf, newest `playedAt` first, merged only
+    /// for the SAME song (never by album). 14 different songs -> 14 cards.
+    private var recentPlayItems: [RecentPlayItem] {
         var seen = Set<String>()
-        var result: [RecentAlbum] = []
-        for record in history.records {
-            let album = record.song.album
-            let title = album.name.isEmpty ? record.song.name : album.name
-            guard !title.isEmpty,
-                  seen.insert("\(album.id)|\(title)").inserted else { continue }
-            result.append(RecentAlbum(album: album, title: title,
-                                      artist: record.song.artistNames))
+        var result: [RecentPlayItem] = []
+        for record in history.records.sorted(by: { $0.playedAt > $1.playedAt }) {
+            let key = LocalPlaybackHistory.songKey(record.song)
+            guard seen.insert(key).inserted else { continue }
+            result.append(RecentPlayItem(song: record.song, key: key))
             if result.count >= 24 { break }
         }
         return result
     }
 
+    private var recentPlayTracks: [Track] { recentPlayItems.map(\.song) }
+
     private var recentAlbumsSection: some View {
         VStack(alignment: .leading, spacing: sectionSpacing) {
             SectionHeader(title: "最近播放") { openDestination(.recents) }
                 .padding(.horizontal, inset)
-            HomeCoverShelf(items: recentAlbums, cardWidth: 84, rows: 1) { item in
-                CoverCard(coverURL: item.album.picUrl?.resizedImageURL(256),
+            HomeCoverShelf(items: recentPlayItems, cardWidth: 84, rows: 1) { item in
+                CoverCard(coverURL: item.coverURL,
                           title: item.title, subtitle: item.artist, size: 84) {
-                    openDestination(.album(item.album.id))
+                    // Play the tapped song directly from the recent queue instead of
+                    // opening an album page whose id may be 0 / meaningless for plugins.
+                    player.play(tracks: recentPlayTracks, source: .none, startAt: item.song, context: .recents)
                 }
             }
         }

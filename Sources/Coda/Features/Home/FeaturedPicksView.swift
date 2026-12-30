@@ -15,8 +15,9 @@ struct FeaturedPicksView: View {
     @State private var revealedSections = 3
     @State private var loadedRestPlatforms = false
     #if os(iOS)
-    @State private var mvPlayback: MVPlayback?
-    @State private var resolvingMV: String?
+    @ObservedObject private var mvFeed = MVFeedModel.shared
+    @State private var mvPresentation: MVPlayerPresentation?
+    @State private var resolvingMVIDs: Set<String> = []
     @State private var mvFailed = false
     #endif
 
@@ -196,13 +197,15 @@ struct FeaturedPicksView: View {
             await model.load(force: force, forPicks: true, platformLimit: force ? nil : 3)
         }
         #if os(iOS)
-        .fullScreenCover(item: $mvPlayback) { playback in
-            SystemVideoPlayer(url: playback.url)
-                .ignoresSafeArea()
+        .fullScreenCover(item: $mvPresentation) { presentation in
+            MVPlayerSheetView(presentation: presentation)
         }
-        .alert("没有找到这首歌的完整 MV", isPresented: $mvFailed) {
+        .alert("MV 暂不可用", isPresented: $mvFailed) {
             Button("好", role: .cancel) {}
+        } message: {
+            Text("这首歌暂时没有抓到可播的 MV 流（部分 MV 需登录或受地区版权限制），可稍后重试。")
         }
+        .task { await mvFeed.loadIfNeeded() }
         #endif
     }
 
@@ -217,78 +220,186 @@ struct FeaturedPicksView: View {
                 SectionHeader(title: "MV 推荐")
             }
             .padding(.horizontal, Theme.Layout.contentInset)
-            VStack(spacing: Theme.Spacing.control) {
-                ForEach(Array(stride(from: 0, to: mvTracks.count, by: 2)), id: \.self) { row in
-                    HStack(alignment: .top, spacing: Theme.Spacing.control) {
-                        ForEach(Array(mvTracks[row..<min(row + 2, mvTracks.count)]), id: \.id) { track in
-                    Button { playMV(track) } label: {
-                        VStack(alignment: .leading, spacing: 6) {
-                            // Fixed 16:9 box via GeometryReader + overlay: the
-                            // decoded image's intrinsic size never reaches the
-                            // parent's layout proposal, so rows cannot stretch
-                            // or overlap when square album covers arrive.
-                            Color.clear
-                                .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                                .overlay {
-                                    GeometryReader { geometry in
-                                        ZStack {
-                                            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(640), animated: false)
-                                                .frame(width: geometry.size.width, height: geometry.size.height)
-                                                .clipped()
-                                            Color.black.opacity(0.18)
-                                            if resolvingMV == mvKey(track) {
-                                                ProgressView().tint(.white)
-                                            } else {
-                                                Image(systemName: "play.circle.fill")
-                                                    .font(.system(size: 34))
-                                                    .foregroundStyle(.white.opacity(0.92))
-                                                    .shadow(color: .black.opacity(0.4), radius: 6, y: 2)
-                                            }
-                                        }
-                                        .frame(width: geometry.size.width, height: geometry.size.height)
-                                    }
-                                }
-                                .clipped()
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            Text(track.name)
-                                .font(.system(size: 14, weight: .semibold))
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            Text("\(track.artistNames) · \(track.provider.shortName)")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                        .buttonStyle(.interactiveCard)
-                        }
-                        if row + 1 >= mvTracks.count { Color.clear.frame(maxWidth: .infinity) }
+
+            if !mvFeed.items.isEmpty {
+                let columns = [GridItem(.flexible(), spacing: Theme.Spacing.control),
+                               GridItem(.flexible(), spacing: Theme.Spacing.control)]
+                LazyVGrid(columns: columns, spacing: Theme.Spacing.control) {
+                    ForEach(Array(mvFeed.items.prefix(8))) { item in
+                        mvFeedCard(item)
                     }
                 }
+                .padding(.horizontal, Theme.Layout.contentInset)
+            } else if mvFeed.isLoading || !mvFeed.lastLoadFailed {
+                VStack(spacing: 12) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在加载 MV 推荐…").font(.footnote).foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    let columns = [GridItem(.flexible(), spacing: Theme.Spacing.control),
+                                   GridItem(.flexible(), spacing: Theme.Spacing.control)]
+                    LazyVGrid(columns: columns, spacing: Theme.Spacing.control) {
+                        ForEach(0..<4, id: \.self) { _ in
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.secondary.opacity(0.12))
+                                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                        }
+                    }
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
+            } else {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("MV 榜单暂未连上，可直接搜歌曲 MV").font(.footnote).foregroundStyle(.secondary)
+                        Spacer()
+                        Button("重试") { Task { await mvFeed.load() } }
+                            .font(.footnote.weight(.semibold))
+                    }
+                    // Explicitly labeled song-to-MV search (never disguised as an MV feed entry).
+                    let columns = [GridItem(.flexible(), spacing: Theme.Spacing.control),
+                                   GridItem(.flexible(), spacing: Theme.Spacing.control)]
+                    LazyVGrid(columns: columns, spacing: Theme.Spacing.control) {
+                        ForEach(mvTracks, id: \.id) { track in
+                            Button { playMVTrackSearch(track) } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Color.clear
+                                        .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                                        .overlay {
+                                            ZStack {
+                                                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(640), animated: false)
+                                                    .scaledToFill()
+                                                Color.black.opacity(0.28)
+                                                if resolvingMVIDs.contains("track-\(track.id)") {
+                                                    ProgressView().tint(.white)
+                                                } else {
+                                                    VStack(spacing: 4) {
+                                                        Image(systemName: "magnifyingglass.circle.fill")
+                                                            .font(.system(size: 30))
+                                                            .foregroundStyle(.white.opacity(0.92))
+                                                        Text("搜索 MV").font(.caption2.weight(.semibold)).foregroundStyle(.white)
+                                                    }
+                                                }
+                                            }
+                                            .clipped()
+                                        }
+                                        .clipped()
+                                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                    Text(track.name).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                                    Text(track.artistNames).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.interactiveCard)
+                        }
+                    }
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
         }
     }
 
-    private func mvKey(_ track: Track) -> String {
-        "\(track.artistNames)|\(track.name)".lowercased()
+    private func mvFeedCard(_ item: MVFeedItem) -> some View {
+        Button { playMVFeedItem(item) } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                Color.clear
+                    .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                    .overlay {
+                        GeometryReader { geometry in
+                            ZStack {
+                                CachedAsyncImage(url: item.coverURL?.absoluteString.resizedImageURL(640), animated: false)
+                                    .frame(width: geometry.size.width, height: geometry.size.height)
+                                    .clipped()
+                                Color.black.opacity(0.16)
+                                if resolvingMVIDs.contains(item.id) {
+                                    ProgressView().tint(.white)
+                                } else {
+                                    Image(systemName: "play.circle.fill")
+                                        .font(.system(size: 34))
+                                        .foregroundStyle(.white.opacity(0.92))
+                                        .shadow(color: .black.opacity(0.4), radius: 4, y: 1)
+                                }
+                                VStack {
+                                    HStack {
+                                        Spacer()
+                                        Text(item.sourceName)
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(.black.opacity(0.45), in: Capsule())
+                                    }
+                                    Spacer()
+                                    HStack {
+                                        Spacer()
+                                        if item.duration > 0 {
+                                            Text(Self.formatDuration(item.duration))
+                                                .font(.system(size: 10, weight: .medium))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 5).padding(.vertical, 1)
+                                                .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 4))
+                                        }
+                                    }
+                                }
+                                .padding(6)
+                            }
+                            .frame(width: geometry.size.width, height: geometry.size.height)
+                            .clipped()
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                Text(item.title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text(item.artist.isEmpty ? item.sourceName : "\(item.artist) · \(item.sourceName)")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.interactiveCard)
+        .disabled(resolvingMVIDs.contains(item.id))
     }
 
-    private func playMV(_ track: Track) {
-        guard resolvingMV == nil else { return }
-        resolvingMV = mvKey(track)
+    private static func formatDuration(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    private func playMVFeedItem(_ item: MVFeedItem) {
+        guard !resolvingMVIDs.contains(item.id) else { return }
+        resolvingMVIDs.insert(item.id)
         Task {
-            let result = await MusicVideoLookup.find(
-                title: track.name, artist: track.artistNames,
-                duration: track.duration, neteaseMVID: track.mvID)
-            resolvingMV = nil
-            // Full MV preferred; a 30-second preview still plays
-            // rather than dead-ending on an alert.
-            if let result {
-                mvPlayback = MVPlayback(url: result.url)
+            let list = await mvFeed.resolveCandidates(for: item)
+            resolvingMVIDs.remove(item.id)
+            if !list.isEmpty {
+                mvPresentation = MVPlayerPresentation(
+                    title: item.title, artist: item.artist, coverURL: item.coverURL,
+                    initialCandidates: list,
+                    reloadCandidates: { await MVFeedModel.shared.resolveCandidates(for: item) }
+                )
+            } else {
+                mvFailed = true
+            }
+        }
+    }
+
+    private func playMVTrackSearch(_ track: Track) {
+        let key = "track-\(track.id)"
+        guard !resolvingMVIDs.contains(key) else { return }
+        resolvingMVIDs.insert(key)
+        Task {
+            let list = await MusicVideoLookup.candidates(for: track)
+            resolvingMVIDs.remove(key)
+            if !list.isEmpty {
+                mvPresentation = MVPlayerPresentation(
+                    title: track.name, artist: track.artistNames,
+                    coverURL: track.album.picUrl.flatMap(URL.init(string:)),
+                    initialCandidates: list,
+                    reloadCandidates: { await MusicVideoLookup.candidates(for: track) }
+                )
             } else {
                 mvFailed = true
             }
@@ -299,40 +410,6 @@ struct FeaturedPicksView: View {
     // MARK: - Per-provider picks（分区视图在文件末尾，独立观察各自 home）
 
 }
-
-#if os(iOS)
-private struct MVPlayback: Identifiable {
-    let url: URL
-    var id: String { url.absoluteString }
-}
-
-/// The system video player (AVPlayerViewController): full-screen,
-/// native controls, picture-in-picture and AirPlay included.
-private struct SystemVideoPlayer: UIViewControllerRepresentable {
-    let url: URL
-
-    func makeUIViewController(context: Context) -> AVPlayerViewController {
-        let player = AVPlayer(url: url)
-        player.automaticallyWaitsToMinimizeStalling = true
-        let controller = AVPlayerViewController()
-        controller.player = player
-        controller.allowsPictureInPicturePlayback = true
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try? AVAudioSession.sharedInstance().setActive(true)
-        player.play()
-        return controller
-    }
-
-    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {}
-
-    static func dismantleUIViewController(_ controller: AVPlayerViewController,
-                                          coordinator: ()) {
-        controller.player?.pause()
-        controller.player = nil
-    }
-}
-#endif
-
 
 // MARK: - 精选分区（每平台独立观察，只发布自己区块）
 

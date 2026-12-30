@@ -424,7 +424,10 @@ final class KaraokeLineView: UIView {
         let link = CADisplayLink(target: linkTarget, selector: #selector(KaraokeLineLinkTarget.step(_:)))
         // The link alone sets the cadence: a second timer check here dropped
         // every callback that arrived a fraction early, halving the rate.
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+        let maxFPS = min(120, UIScreen.main.maximumFramesPerSecond)
+        link.preferredFrameRateRange = UIScreen.main.isCaptured
+            ? CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+            : CAFrameRateRange(minimum: Float(min(60, maxFPS)), maximum: Float(maxFPS), preferred: Float(maxFPS))
         link.add(to: .main, forMode: .common)
         displayLink = link
     }

@@ -30,9 +30,9 @@ final class MotionCoverStore {
     enum Failure: Error { case badResponse, unusablePlaylist, tooLarge }
 
     nonisolated static let maximumBytes: Int64 = 300 * 1024 * 1024
-    nonisolated static let maximumFileBytes: Int64 = 30 * 1024 * 1024
-    private static let noVideoLifetime: TimeInterval = 7 * 86_400
-    private static let unmatchedLifetime: TimeInterval = 86_400
+    nonisolated static let maximumFileBytes: Int64 = 120 * 1024 * 1024
+    private static let noVideoLifetime: TimeInterval = 2 * 3_600
+    private static let unmatchedLifetime: TimeInterval = 30 * 60
     private static let failureLifetime: TimeInterval = 5 * 60
 
     private let directory: URL
@@ -48,7 +48,20 @@ final class MotionCoverStore {
         self.directory = directory
         self.fetcher = fetcher
         self.now = now
-        entries = (try? JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: Self.index(in: directory)))) ?? [:]
+        var loaded = (try? JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: Self.index(in: directory)))) ?? [:]
+        // One-time migration: older builds cached transient failures / broken-token
+        // responses as 7-day "no motion cover" negatives. Drop only negative
+        // placeholders (never downloaded video files).
+        let purgeKey = "motionCover.negativeCachePurged.v2"
+        if !UserDefaults.standard.bool(forKey: purgeKey) {
+            let before = loaded.count
+            loaded = loaded.filter { $0.value.file != nil || $0.value.squareFile != nil }
+            UserDefaults.standard.set(true, forKey: purgeKey)
+            if before != loaded.count {
+                RunLog.info(.playback, "动态封面负缓存迁移：清除 \(before - loaded.count) 条历史无封面占位记录")
+            }
+        }
+        entries = loaded
     }
 
     private static func index(in directory: URL) -> URL { directory.appendingPathComponent("index.json") }
@@ -126,13 +139,16 @@ final class MotionCoverStore {
             var videos = Videos()
             if let tall {
                 let name = "\(albumID).mp4"
-                videos.tall = try await download(tall, named: name)
-                names.append(name)
+                videos.tall = try? await download(tall, named: name)
+                if videos.tall != nil { names.append(name) }
             }
             if let square {
                 let name = "\(albumID)-square.mp4"
-                videos.square = try await download(square, named: name)
-                names.append(name)
+                videos.square = try? await download(square, named: name)
+                if videos.square != nil { names.append(name) }
+            }
+            guard videos.tall != nil || videos.square != nil else {
+                throw MotionCoverStore.Failure.unusablePlaylist
             }
             // Cleared meanwhile: leave nothing behind.
             guard generation == started else {
@@ -170,6 +186,41 @@ final class MotionCoverStore {
     private func isCurrent(_ entry: Entry?) -> Bool {
         guard let entry, entry.file == nil, entry.squareFile == nil else { return false }
         return now().timeIntervalSince(entry.checkedAt) < (entry.matched ? Self.noVideoLifetime : Self.unmatchedLifetime)
+    }
+
+    /// Fast streaming-first candidates for the in-app player: a local file if
+    /// already downloaded, otherwise remote URLs that pass a live probe (HLS
+    /// `#EXTM3U` or MP4 byte-range 200/206). Playback starts on the remote URL
+    /// immediately; a background task also persists the local cuts for lock
+    /// screen and next launch. Never returns a negative-cached "none" quickly
+    /// without asking the live catalog.
+    func playableCandidates(for track: Track, excluding excluded: Set<URL> = []) async -> [URL] {
+        let local = cached(for: track)
+        if let local, !excluded.contains(local) { return [local] }
+        let album = Self.albumKey(track)
+        let remote = await fetcher.remoteVideoURLs(for: track)
+        let filtered = remote.filter { !excluded.contains($0) }
+        guard !filtered.isEmpty else {
+            if let local { return [local] }
+            return []
+        }
+        let verified = await fetcher.probeVideoURLs(Array(filtered.prefix(6)))
+        if !verified.isEmpty {
+            RunLog.info(.playback, "动态封面在线流式候选就绪 \(verified.count) 个（首候选 \(verified[0].host ?? "")）")
+            // Persist local files in the background for lock screen & next cold start.
+            if album != nil {
+                let store = self
+                Task { @MainActor in
+                    _ = await store.videos(for: track)
+                }
+            }
+            return verified
+        }
+        if let local { return [local] }
+        // Probe failed for every URL (e.g. flaky network): still give AVPlayer the
+        // first Apple/m8tec remote URLs to try directly — AVPlayer's own HLS stack
+        // is often more resilient than a short probe.
+        return Array(filtered.prefix(2))
     }
 
     func clear() {
@@ -231,46 +282,89 @@ struct MotionCoverFetcher: Sendable {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 15
         configuration.timeoutIntervalForResource = 120
-        configuration.allowsConstrainedNetworkAccess = false
+        configuration.allowsConstrainedNetworkAccess = true
         configuration.httpAdditionalHeaders = ["User-Agent": userAgent]
         return URLSession(configuration: configuration)
     }()
 
     func find(_ track: Track) async throws -> MotionCoverMatcher.Outcome {
-        do {
-            let outcome = try await MotionCoverMatcher(
-                searchPage: { term in
-                    try await page("search", query: [URLQueryItem(name: "term", value: term)])
-                },
-                albumPage: { id in try await page("album/\(id)") }
-            ).find(track)
-            if case .video = outcome { return outcome }
-            // The web catalog is storefront-bound and its pages change shape;
-            // the m8tec index of the same editorial videos is the fallback,
-            // and NetEase's own dynamic cover covers releases Apple never
-            // made motion artwork for (much of the Chinese catalog).
-            if let fallback = try? await appleAmpArtwork(track) { return fallback }
-            if let fallback = try? await m8tecArtwork(track) { return fallback }
-            if let fallback = try? await neteaseDynamicCover(track) { return fallback }
-            return outcome
-        } catch {
-            if let fallback = try? await appleAmpArtwork(track) { return fallback }
-            if let fallback = try? await m8tecArtwork(track) { return fallback }
-            if let fallback = try? await neteaseDynamicCover(track) { return fallback }
-            throw error
+        // Race all sources concurrently instead of waiting for a slow web HTML
+        // scrape (up to 15s) before trying amp-api. First `.video` wins.
+        let first = await raceVideoOutcomes(track)
+        if let first { return first }
+        return .unmatched
+    }
+
+    func remoteVideoURLs(for track: Track) async -> [URL] {
+        async let apple = try? appleAmpArtwork(track)
+        async let m8 = try? m8tecArtwork(track)
+        async let ne = try? neteaseDynamicCover(track)
+        var ordered: [URL] = []
+        var seen = Set<URL>()
+        for outcome in await [apple, m8, ne] {
+            guard case .video(_, let tall, let square) = outcome else { continue }
+            for url in [tall, square].compactMap({ $0 }) where seen.insert(url).inserted {
+                ordered.append(url)
+            }
+        }
+        return ordered
+    }
+
+    func probeVideoURLs(_ urls: [URL]) async -> [URL] {
+        await withTaskGroup(of: (Int, URL?).self) { group in
+            for (index, url) in urls.enumerated() {
+                group.addTask { (index, await self.probeVideoURL(url) ? url : nil) }
+            }
+            var results: [(Int, URL)] = []
+            for await (index, url) in group {
+                if let url { results.append((index, url)) }
+            }
+            return results.sorted { $0.0 < $1.0 }.map(\.1)
         }
     }
 
-    private struct M8tecResponse: Decodable {
-        let url: String?
-        let url_tall: String?
-        let artist: String?
-        let album: String?
+    private func probeVideoURL(_ url: URL) async -> Bool {
+        var request = URLRequest(url: url, timeoutInterval: 4.0)
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+        if url.pathExtension.lowercased() == "m3u8" || url.absoluteString.contains(".m3u8") {
+            guard let (data, response) = try? await session.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200 else { return false }
+            return String(decoding: data.prefix(65_536), as: UTF8.self).contains("#EXTM3U")
+        }
+        request.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200 || http.statusCode == 206,
+              !data.isEmpty else { return false }
+        let type = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        return !type.contains("text/html")
     }
 
-    /// Apple Music animated artwork via the public m8tec API
-    /// (https://artwork.m8tec.top), searched by artist and album name.
-    /// Returns nil when the album has none or the match is not this release;
+    private func raceVideoOutcomes(_ track: Track) async -> MotionCoverMatcher.Outcome? {
+        await withTaskGroup(of: MotionCoverMatcher.Outcome?.self) { group in
+            group.addTask { try? await self.appleAmpArtwork(track) }
+            group.addTask { try? await self.m8tecArtwork(track) }
+            group.addTask { try? await self.neteaseDynamicCover(track) }
+            group.addTask {
+                let matcher = MotionCoverMatcher(
+                    searchPage: { term in try await self.page("search", query: [URLQueryItem(name: "term", value: term)]) },
+                    albumPage: { id in try await self.page("album/\(id)") }
+                )
+                return try? await matcher.find(track)
+            }
+            var fallback: MotionCoverMatcher.Outcome?
+            for await outcome in group {
+                guard let outcome else { continue }
+                if case .video = outcome {
+                    group.cancelAll()
+                    return outcome
+                }
+                if fallback == nil { fallback = outcome }
+            }
+            return fallback
+        }
+    }
+
     /// the caller then keeps the still cover.
     private func m8tecArtwork(_ track: Track) async throws -> MotionCoverMatcher.Outcome? {
         guard let artist = track.artists.first?.name, !artist.isEmpty, !track.album.name.isEmpty else { return nil }
@@ -419,74 +513,98 @@ extension MotionCoverFetcher {
     func appleAmpArtwork(_ track: Track) async throws -> MotionCoverMatcher.Outcome? {
         guard let artist = track.artists.first?.name, !artist.isEmpty,
               !track.album.name.isEmpty, let token = await ampWebToken() else { return nil }
+        let baseAlbum = track.album.name.replacingOccurrences(
+            of: #"(?i)\s*[-–(\[]\s*(deluxe|single|ep|remaster(ed)?|explicit).*$"#,
+            with: "", options: .regularExpression)
+
+        // Round 1: album search across 4 storefronts concurrently (not 6 serial round-trips).
         var candidates: [(id: Int, storefront: String)] = []
         var seen = Set<String>()
         func add(_ id: Int, _ country: String) {
-            if seen.insert("\(country)-\(id)").inserted { candidates.append((id, country.lowercased())) }
+            let code = country.lowercased()
+            if seen.insert("\(code)-\(id)").inserted { candidates.append((id, code)) }
         }
-        for country in ["CN", "HK", "TW", "US", "JP", "KR"] {
-            for item in await itunesSearch(term: "\(artist) \(track.album.name)",
-                                           entity: "album", country: country) {
-                guard let id = (item["collectionId"] as? NSNumber)?.intValue,
-                      Self.sameName(item["collectionName"] as? String ?? "", track.album.name),
-                      Self.sameName(item["artistName"] as? String ?? "", artist)
-                else { continue }
-                add(id, country)
-            }
-            if candidates.count >= 6 { break }
-        }
-        if candidates.isEmpty {
-            // Single/EP releases file under a different album name:
-            // reverse-lookup through the song.
+        await withTaskGroup(of: (String, [[String: Any]]).self) { group in
             for country in ["CN", "US", "HK", "TW"] {
-                for item in await itunesSearch(term: "\(artist) \(track.name)",
-                                               entity: "song", country: country) {
+                group.addTask { (country, await self.itunesSearch(term: "\(artist) \(track.album.name)", entity: "album", country: country)) }
+            }
+            for await (country, items) in group {
+                for item in items {
                     guard let id = (item["collectionId"] as? NSNumber)?.intValue,
-                          Self.sameName(item["trackName"] as? String ?? "", track.name),
+                          Self.sameName(item["collectionName"] as? String ?? "", track.album.name),
                           Self.sameName(item["artistName"] as? String ?? "", artist)
                     else { continue }
                     add(id, country)
                 }
-                if !candidates.isEmpty { break }
             }
         }
-        for candidate in candidates.prefix(6) {
-            guard let url = URL(string: "https://amp-api.music.apple.com/v1/catalog/\(candidate.storefront)/albums/\(candidate.id)?extend=editorialVideo")
-            else { continue }
-            var request = URLRequest(url: url)
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            request.setValue("https://music.apple.com", forHTTPHeaderField: "Origin")
-            request.setValue("https://music.apple.com/", forHTTPHeaderField: "Referer")
-            guard let (data, response) = try? await session.data(for: request),
-                  (response as? HTTPURLResponse)?.statusCode == 200,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let first = (json["data"] as? [[String: Any]])?.first,
-                  let attributes = first["attributes"] as? [String: Any],
-                  let editorial = attributes["editorialVideo"] as? [String: Any]
-            else { continue }
-            func video(_ keys: [String]) -> URL? {
-                for key in keys {
-                    if let text = (editorial[key] as? [String: Any])?["video"] as? String,
-                       let url = URL(string: text), url.scheme == "https" { return url }
+
+        // Round 2 (single/EP editions): reverse lookup via song in parallel.
+        if candidates.isEmpty {
+            await withTaskGroup(of: (String, [[String: Any]]).self) { group in
+                for (country, albumTerm) in [("CN", track.album.name), ("US", track.album.name), ("HK", baseAlbum), ("TW", baseAlbum)] {
+                    group.addTask { (country, await self.itunesSearch(term: "\(artist) \(albumTerm)", entity: "song", country: country)) }
                 }
-                return nil
-            }
-            var tall = video(["motionTallVideo3x4", "motionDetailTall"])
-            var square = video(["motionSquareVideo1x1", "motionDetailSquare"])
-            if tall == nil && square == nil {
-                // Unknown future variant keys: take any video, classify by name.
-                for (key, value) in editorial {
-                    guard let text = (value as? [String: Any])?["video"] as? String,
-                          let url = URL(string: text), url.scheme == "https" else { continue }
-                    if key.lowercased().contains("tall") { tall = tall ?? url }
-                    else { square = square ?? url }
+                for await (country, items) in group {
+                    for item in items {
+                        guard let id = (item["collectionId"] as? NSNumber)?.intValue,
+                              Self.sameName(item["trackName"] as? String ?? "", track.name),
+                              Self.sameName(item["artistName"] as? String ?? "", artist)
+                        else { continue }
+                        add(id, country)
+                    }
                 }
-            }
-            if tall != nil || square != nil {
-                return .video(albumID: "\(candidate.id)", tall: tall, square: square)
             }
         }
-        return nil
+        guard !candidates.isEmpty else { return nil }
+
+        // Fetch editorialVideo for up to 8 album/storefront pairs concurrently; first hit wins.
+        let slice = Array(candidates.prefix(8))
+        return await withTaskGroup(of: MotionCoverMatcher.Outcome?.self) { group in
+            for candidate in slice {
+                group.addTask {
+                    guard let url = URL(string: "https://amp-api.music.apple.com/v1/catalog/\(candidate.storefront)/albums/\(candidate.id)?extend=editorialVideo")
+                    else { return nil }
+                    var request = URLRequest(url: url, timeoutInterval: 7)
+                    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                    request.setValue("https://music.apple.com", forHTTPHeaderField: "Origin")
+                    request.setValue("https://music.apple.com/", forHTTPHeaderField: "Referer")
+                    guard let (data, response) = try? await self.session.data(for: request),
+                          (response as? HTTPURLResponse)?.statusCode == 200,
+                          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let first = (json["data"] as? [[String: Any]])?.first,
+                          let attributes = first["attributes"] as? [String: Any],
+                          let editorial = attributes["editorialVideo"] as? [String: Any]
+                    else { return nil }
+                    func video(_ keys: [String]) -> URL? {
+                        for key in keys {
+                            if let text = (editorial[key] as? [String: Any])?["video"] as? String,
+                               let url = URL(string: text), url.scheme == "https" { return url }
+                        }
+                        return nil
+                    }
+                    var tall = video(["motionTallVideo3x4", "motionDetailTall"])
+                    var square = video(["motionSquareVideo1x1", "motionDetailSquare"])
+                    if tall == nil && square == nil {
+                        for (key, value) in editorial {
+                            guard let text = (value as? [String: Any])?["video"] as? String,
+                                  let url = URL(string: text), url.scheme == "https" else { continue }
+                            if key.lowercased().contains("tall") { tall = tall ?? url }
+                            else { square = square ?? url }
+                        }
+                    }
+                    guard tall != nil || square != nil else { return nil }
+                    return .video(albumID: "\(candidate.id)", tall: tall, square: square) as MotionCoverMatcher.Outcome
+                }
+            }
+            for await outcome in group {
+                if case .video = outcome {
+                    group.cancelAll()
+                    return outcome
+                }
+            }
+            return nil
+        }
     }
 
     private func itunesSearch(term: String, entity: String, country: String) async -> [[String: Any]] {
@@ -498,8 +616,14 @@ extension MotionCoverFetcher {
             URLQueryItem(name: "limit", value: "10"),
             URLQueryItem(name: "country", value: country),
         ]
-        guard let url = address.url,
-              let (data, response) = try? await session.data(from: url),
+        guard let url = address.url else { return [] }
+        var req = URLRequest(url: url, timeoutInterval: 6)
+        req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+        return await parseItunes(req)
+    }
+
+    private func parseItunes(_ req: URLRequest) async -> [[String: Any]] {
+        guard let (data, response) = try? await session.data(for: req),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return [] }

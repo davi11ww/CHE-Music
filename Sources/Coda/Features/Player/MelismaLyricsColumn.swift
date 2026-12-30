@@ -21,6 +21,12 @@ struct MelismaLyricsColumn: View {
     /// a short transparent band, passed lines hidden, so it reads like
     /// the main lyrics page instead of hard-cutting line by line.
     var overlayStyle = false
+    /// KTV overlay-only: use MelismaKit's native compact Metal edge fades instead
+    /// of wrapping the Metal view in an outer SwiftUI `.mask` (offscreen pass).
+    var edgeFadeCompact = false
+    #if os(iOS)
+    @ObservedObject private var screenCapture = ScreenCaptureMonitor.shared
+    #endif
 
     /// Only clock sampling and tap-to-seek need the player. Observing it
     /// would re-run this body on unrelated updates; the sampling task
@@ -88,7 +94,7 @@ struct MelismaLyricsColumn: View {
         // library default, so natural lyric scrolling follows at display
         // rate on 120 Hz phones. CADisableMinimumFrameDurationOnPhone is
         // already set in Info.plist.
-        config.performance.fpsCap = 120
+        config.performance.fpsCap = fpsCapForCurrentMode
         // Apple Music lyric presentation, matched frame-by-frame to the
         // reference recording: the sung line stays bright white and
         // sharp, other rows sit dimmer and blur more with distance,
@@ -104,8 +110,15 @@ struct MelismaLyricsColumn: View {
         config.effects.blurRowStep = 1.6
         config.effects.maxBlurRadius = 6
         config.effects.blurTransition = 0.45
-        config.effects.topEdgeFadeFraction = 0.10
-        config.effects.bottomEdgeFadeFraction = 0.16
+        if overlayStyle && edgeFadeCompact {
+            // Matches the old 20pt / 24pt outer mask fade on a ~250pt band,
+            // done inside Metal instead of an outer offscreen SwiftUI mask.
+            config.effects.topEdgeFadeFraction = 0.075
+            config.effects.bottomEdgeFadeFraction = 0.09
+        } else {
+            config.effects.topEdgeFadeFraction = 0.10
+            config.effects.bottomEdgeFadeFraction = 0.16
+        }
         config.effects.wordFadeWidth = 0.8
         config.effects.inactiveRowScale = 0.985
         config.layout.interludeDotScale = 1.2
@@ -113,21 +126,47 @@ struct MelismaLyricsColumn: View {
         if !overlayStyle {
             config.layout.focusPosition = 0.30
         }
-        // Focus advance is decided in document(): only a clear pause
-        // (>= 1s) moves to the next line early to wait; fast lines
-        // with small gaps enter on their own cue. MelismaKit's own
-        // lead-in/bridge would advance every line, so both are off.
+        // Gap-size based advance (LyricsGapTiming):
+        // - Small gap (< 3.0s): never enter early; conservative timeline holds
+        //   focus on the finished line until the next line's exact cue `start`.
+        // - Large gap (>= 3.0s, no upper bound): melismaLine inserts a single
+        //   invisible lead word starting at previousFinish + 0.25s so focus
+        //   moves to the next line and waits there while real syllables keep
+        //   their exact authored times.
         config.behavior.timing.isLeadInEnabled = false
         config.behavior.timing.bridgeShortGap = 0
+        config.behavior.timing.advanceStrategy = .conservative
+        config.behavior.timing.trackOffset = 0
+        // MelismaKit computes effectiveSweepAdvance = highlightAdvance - 0.1;
+        // setting 0.1 cancels its built-in 100ms sweep lead.
+        config.behavior.timing.highlightAdvance = 0.1
+        config.behavior.timing.highlightAnticipation = 0
+        config.behavior.timing.preservesCompletedParallelHighlight = true
+        config.motion.focusesInterludeSlot = false
         config.motion.springDuration = 0.55
         config.motion.springBounce = 0.35
         config.behavior.interaction.browseResumeDelay = 3.5
         return config
     }
 
+    private var fpsCapForCurrentMode: Int {
+        #if os(iOS)
+        return screenCapture.isCaptured ? 60 : 120
+        #else
+        return 120
+        #endif
+    }
+
     var body: some View {
         GeometryReader { geometry in
             LyricsPlayer(controller: controller, configuration: configuration(width: geometry.size.width + 32))
+            // MelismaKit v1.3.0 `LyricsView.configuration.didSet` never updates an
+            // already-created CADisplayLink's `preferredFrameRateRange`. Re-keying
+            // ONLY LyricsPlayer on the singleton `@StateObject controller` on
+            // capture-state flip makes `controller.attach(newView)` create a fresh
+            // display link configured with the new fpsCap, while controller keeps
+            // the current document and playback position. Happens ONLY on flip.
+            .id("melisma-fpscap-\(fpsCapForCurrentMode)")
             .onLineTap { event in
                 // event.seekTime is on the lyric timeline; convert back to
                 // media time before handing it to the player.
@@ -150,6 +189,9 @@ struct MelismaLyricsColumn: View {
             .offset(x: -16)
             .accessibilityIdentifier("syncedLyricsScroll")
             .onAppear {
+                #if os(iOS)
+                screenCapture.noteApplied("歌词Metal渲染", "fpsCap=\(fpsCapForCurrentMode)（正常120/录屏60，CADisplayLink已按该上限创建）")
+                #endif
                 installIfNeeded()
                 #if os(iOS)
                 DispatchQueue.main.async { onInitialFocusPrepared?() }
@@ -158,6 +200,14 @@ struct MelismaLyricsColumn: View {
             .onChange(of: lyrics) { _ in
                 installIfNeeded()
             }
+            #if os(iOS)
+            .onChange(of: screenCapture.isCaptured) { _ in
+                screenCapture.noteApplied("歌词Metal渲染", "fpsCap=\(fpsCapForCurrentMode)（正常120/录屏60，CADisplayLink已按该上限创建）")
+                lastSyncedTime = nil
+                controller.synchronize(time: player.livePlaybackTime + player.lyricsTimeOffset,
+                                       playing: player.lyricsClockIsAdvancing, rate: 1, seek: true, motion: .immediate)
+            }
+            #endif
             .task(id: isPresented) {
                 guard isPresented else { return }
                 installIfNeeded()
@@ -296,16 +346,10 @@ struct MelismaLyricsColumn: View {
             }
             let display = lyrics.lines.indices.contains(index) ? lyrics.lines[index] : nil
             let nextTime = timeline.indices.contains(index + 1) ? timeline[index + 1].time : nil
-            // Apple Music scrolls to the next line as soon as the sung
-            // line finishes and waits there for the words. MelismaKit
-            // instead holds focus on the finished line through short
-            // gaps (its lead-in only advances ~1s before the next cue),
-            // so hand it the previous line's finish time: melismaLine
-            // bridges short gaps with an invisible lead word, moving
-            // focus at the finish while the word sweep still starts
-            // on the authored first syllable. Long gaps keep the
-            // interlude dots.
-            let previousFinish = index > 0 ? Self.finishTime(of: timeline[index - 1]) : nil
+            // previousFinish is THIS previous line's last syllable end
+            // (clamped to the immediately following line's authored cue
+            // `line.time` so stretched durations never swallow the gap).
+            let previousFinish = index > 0 ? Self.finishTime(of: timeline[index - 1], nextLineTime: line.time) : nil
             let main = melismaLine(
                 from: line,
                 display: display,
@@ -329,12 +373,17 @@ struct MelismaLyricsColumn: View {
     /// end when word timing exists (authored line durations often
     /// stretch across the pause to the next cue), else the authored
     /// duration.
-    private static func finishTime(of line: TimedLyricLine) -> TimeInterval {
+    private static func finishTime(of line: TimedLyricLine, nextLineTime: TimeInterval? = nil) -> TimeInterval {
         let start = max(0, line.time)
+        let rawEnd: TimeInterval
         if let syllableEnd = line.syllables.map(\.endTime).max() {
-            return max(start, syllableEnd)
+            rawEnd = max(start, syllableEnd)
+        } else {
+            rawEnd = start + max(0, line.duration ?? 0)
         }
-        return start + max(0, line.duration ?? 0)
+        // Clamp malformed stretched durations to the next cue so they never
+        // fabricate overlap or swallow a real pause.
+        return min(rawEnd, max(start, nextLineTime ?? rawEnd))
     }
 
     private static func melismaLine(
@@ -350,19 +399,21 @@ struct MelismaLyricsColumn: View {
         // keeping a stretched authored end would hold focus (and the
         // highlight) through the pause instead of advancing.
         let end = syllableEnd ?? authoredEnd ?? nextLineTime ?? (start + 5)
-        // Short pause since the previous line finished: begin this
-        // line's range there so focus scrolls to it and waits, like
-        // Apple Music. Gaps of 3.5s+ stay interludes with dots.
-        let gap = previousFinish.map { start - $0 }
-        // Only bridge a clear pause (>= 1s): scroll to the next
-        // line just after this one finishes (+0.3s vocal tail) and
-        // wait there, like AM. Small gaps (fast singing) never
-        // advance early; the line enters on its own cue.
-        let waitsFromPrevious = gap.map { $0 >= 1.0 && $0 <= 3.5 } ?? false
-        let rangeStart = waitsFromPrevious
-            ? min(start - 0.4, (previousFinish ?? start) + 0.3)
-            : start
-        let range = LyricRange(rangeStart, max(end, start))
+        // Compute the TRUE first cue of this line (AM word timing: first syllable
+        // start; plain LRC: line timestamp). Gap classification uses this cue,
+        // never a stretched line end. Works identically for AM and LRC sources.
+        let realWords = line.syllables.isEmpty
+            ? [MelismaModel.LyricWord(text: sanitized(line.text),
+                                      range: LyricRange(start, max(end, start)))]
+            : words(from: line.syllables, furigana: display?.furigana)
+        let firstCue = realWords.first?.range.start ?? start
+        // Explicit gap-size rule:
+        // gap >= 3.0s -> leadStart = previousFinish + 0.25 (no 3.5s upper cap);
+        // gap <  3.0s -> nil, line range starts at the real cue so focus never
+        // enters early.
+        let leadStart = LyricsGapTiming.leadStart(firstCue: firstCue, previousFinish: previousFinish)
+        let rangeStart = leadStart ?? firstCue
+        let range = LyricRange(rangeStart, max(end, firstCue))
 
         var translations: [LyricTextLayer] = []
         if let translation = line.translation ?? display?.translation,
@@ -388,18 +439,14 @@ struct MelismaLyricsColumn: View {
         let isDuet = line.agent?.alignment == .flipped
         let agent = line.agent?.identifier ?? ""
 
-        var mainWords = line.syllables.isEmpty
-            ? [MelismaModel.LyricWord(text: sanitized(line.text),
-                                      range: LyricRange(start, max(end, start)))]
-            : words(from: line.syllables, furigana: display?.furigana)
-        if waitsFromPrevious {
-            // Invisible lead word spanning the pause: MelismaKit
-            // derives the line bounds from its words, so this is what
-            // moves focus here at the previous finish; the authored
-            // words keep their own timing and sweep on cue.
+        var mainWords = realWords
+        if let leadStart, leadStart < firstCue {
+            // Invisible lead word spanning ONLY the allowed waiting window.
+            // Real syllable words keep exact ranges so per-character sweep
+            // still starts on the sung syllable, never during the pause.
             mainWords.insert(
                 MelismaModel.LyricWord(text: " ",
-                                       range: LyricRange(rangeStart, start)),
+                                       range: LyricRange(leadStart, firstCue)),
                 at: 0
             )
         }

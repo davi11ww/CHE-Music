@@ -70,7 +70,9 @@ struct CollectionsView: View {
         #endif
     }
 
-    private var albums: [CollectedItem<AlbumSummary>] { page.filtered(collections.albums) }
+    private var albums: [CollectedItem<AlbumSummary>] {
+        page.filtered(collections.albums).filter { !$0.shown.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
     private var artists: [CollectedItem<ArtistSummary>] { page.filtered(collections.artists) }
     private var isEmpty: Bool { collections.albums.isEmpty && collections.artists.isEmpty }
     private var isLoading: Bool { isEmpty && (!hasLoaded || !collections.loadingProviders.isEmpty) }
@@ -316,6 +318,10 @@ struct LibrarySectionView: View {
     @EnvironmentObject private var account: AccountStore
     @State private var isLoading = true
 
+    private var savedAlbums: [AlbumSummary] {
+        account.likedAlbums.filter { !$0.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
     private var playlists: [PlaylistSummary] {
         if section == .subscribedPlaylists { return account.subscribedPlaylists }
         guard let liked = account.likedSongsPlaylist else { return account.createdPlaylists }
@@ -325,7 +331,7 @@ struct LibrarySectionView: View {
     private var isEmpty: Bool {
         switch section {
         case .createdPlaylists, .subscribedPlaylists: return playlists.isEmpty
-        case .albums: return account.likedAlbums.isEmpty
+        case .albums: return savedAlbums.isEmpty
         case .artists: return account.likedArtists.isEmpty
         }
     }
@@ -352,7 +358,7 @@ struct LibrarySectionView: View {
                                 }.buttonStyle(.interactiveCard)
                             }
                         case .albums:
-                            ForEach(account.likedAlbums) { album in
+                            ForEach(savedAlbums) { album in
                                 NavigationLink(value: Destination.album(album.id)) {
                                     CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384),
                                                   title: album.name, subtitle: album.artistName)

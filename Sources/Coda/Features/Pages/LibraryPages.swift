@@ -48,16 +48,58 @@ private struct RecentsList: View {
     private var isLoading: Bool { provider == nil ? !local.isLoaded : resource.isLoading }
     private var error: String? { provider == nil ? nil : resource.error }
 
+    /// Filter + sort done directly on records (never rebuilding order via a
+    /// `song.id` dictionary, which collided for repeated plays or shared ids).
+    /// Default order is strictly `playedAt` descending with deterministic tie-break.
     private var displayedRecords: [RecentSongPlayRecord] {
-        let ids = Dictionary(sort.tracks(records.map(\.song), matching: filter).enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
-        return records.filter { ids[$0.song.id] != nil }.sorted { ids[$0.song.id]! < ids[$1.song.id]! }
+        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
+        let indexed = records.enumerated().filter { _, record in
+            query.isEmpty || record.song.name.localizedCaseInsensitiveContains(query)
+                || record.song.artistNames.localizedCaseInsensitiveContains(query)
+                || record.song.album.name.localizedCaseInsensitiveContains(query)
+        }
+        let sorted = indexed.sorted { lhs, rhs in
+            let a = lhs.element, b = rhs.element
+            switch sort {
+            case .original:
+                if a.playedAt != b.playedAt { return a.playedAt > b.playedAt }
+                return lhs.offset < rhs.offset
+            case .reversed:
+                if a.playedAt != b.playedAt { return a.playedAt < b.playedAt }
+                return lhs.offset < rhs.offset
+            case .song, .album, .artist:
+                let ka = sort == .song ? a.song.name : (sort == .album ? a.song.album.name : a.song.artistNames)
+                let kb = sort == .song ? b.song.name : (sort == .album ? b.song.album.name : b.song.artistNames)
+                let cmp = ka.localizedStandardCompare(kb)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                if a.playedAt != b.playedAt { return a.playedAt > b.playedAt }
+                return lhs.offset < rhs.offset
+            }
+        }
+        return sorted.map(\.element)
+    }
+
+    /// Row identities guaranteed 100% unique per displayed row even when two
+    /// records share `song.id` and `playedAt` (e.g. platform `playTime` missing
+    /// -> 1970 epoch). Previously duplicate `rowIDs` made SwiftUI's `ForEach`
+    /// collapse 14 rows down to 1.
+    private func uniqueRowIDs(for displayed: [RecentSongPlayRecord]) -> [String] {
+        displayed.enumerated().map { offset, record in
+            "\(offset)#\(LocalPlaybackHistory.songKey(record.song))#\(Int64(record.playedAt.timeIntervalSince1970 * 1000))"
+        }
     }
 
     /// Marks each song with its platform where several are listed together.
     private var platforms: [Int: [AggregateSearch.Hit<Track>]] {
         guard provider == nil else { return [:] }
-        return Dictionary(records.map { ($0.song.id, [.init(provider: $0.song.provider, item: $0.song)]) },
-                          uniquingKeysWith: { first, _ in first })
+        var result: [Int: [AggregateSearch.Hit<Track>]] = [:]
+        for record in records {
+            let hit = AggregateSearch.Hit<Track>(provider: record.song.provider, item: record.song)
+            var list = result[record.song.id] ?? []
+            if !list.contains(where: { $0.provider == hit.provider }) { list.append(hit) }
+            result[record.song.id] = list
+        }
+        return result
     }
 
     var body: some View {
@@ -68,7 +110,7 @@ private struct RecentsList: View {
                 MusicLibraryHeaderSkeleton(showsSaveButton: false)
             } else {
                 MusicLibraryHeader(title: String(localized: "最近播放"), icon: "clock.fill",
-                                   tracks: records.map(\.song),
+                                   tracks: displayed.map(\.song),
                                    subtitle: provider?.name ?? String(localized: "本地"),
                                    filter: $filter, sort: $sort,
                                    historySource: $selection, historyProviders: providers,
@@ -96,8 +138,9 @@ private struct RecentsList: View {
             } else {
                 MusicTrackPanel(
                     tracks: displayed.map(\.song),
-                    rowIDs: displayed.map(\.id),
+                    rowIDs: uniqueRowIDs(for: displayed),
                     context: .recents,
+                    playbackQueue: displayed.map(\.song),
                     showsLikeButton: false
                 )
             }

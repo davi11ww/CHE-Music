@@ -341,6 +341,7 @@ private struct DiagSettingsSection: View {
     @AppStorage("diag.homeLoad") private var homeLoad = false
     @AppStorage("diag.libraryLoad") private var libraryLoad = false
     @AppStorage("diag.exploreLoad") private var exploreLoad = false
+    @AppStorage("diag.fpsOverlay") private var fpsOverlay = false
 
     private var snapshotText: String {
         let mode = AggregateMode.shared
@@ -360,6 +361,7 @@ private struct DiagSettingsSection: View {
             Toggle("首页加载诊断", isOn: $homeLoad)
             Toggle("音乐库加载诊断", isOn: $libraryLoad)
             Toggle("探索页加载诊断", isOn: $exploreLoad)
+            Toggle("帧率浮层（每秒刷新，每10秒写FPS实测日志）", isOn: $fpsOverlay)
         } header: {
             Text("诊断（只记日志，不影响功能）")
         } footer: {

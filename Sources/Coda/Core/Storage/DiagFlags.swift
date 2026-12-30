@@ -8,11 +8,11 @@ import Foundation
 /// 开关状态与启动分步都写进运行日志（设置 → 运行日志可导出）。
 enum DiagFlags {
     private static let keys = ["aurora", "coverWall", "autoScroll", "picks",
-                               "listeningAnim", "homeLoad", "libraryLoad", "exploreLoad"]
+                               "listeningAnim", "homeLoad", "libraryLoad", "exploreLoad", "fpsOverlay"]
     /// Bump to force every switch back off on upgrade: a user who turned
     /// them all on is frozen out of the app and cannot reach Settings to
     /// undo it, so the reset has to happen before any switch is read.
-    private static let resetVersion = 4
+    private static let resetVersion = 5
     private static var didResetCheck = false
 
     private static func ensureReset() {
@@ -58,6 +58,7 @@ enum DiagFlags {
     static var homeLoad: Bool { on("homeLoad") }
     static var libraryLoad: Bool { on("libraryLoad") }
     static var exploreLoad: Bool { on("exploreLoad") }
+    static var fpsOverlay: Bool { on("fpsOverlay") }
 
     static var summary: String {
         "极光=\(aurora) 封面墙=\(coverWall) 自动滚动=\(autoScroll) 精选=\(picks) "

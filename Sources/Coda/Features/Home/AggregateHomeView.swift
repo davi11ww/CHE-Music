@@ -1,22 +1,18 @@
+import QuartzCore
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
-@MainActor
-private final class HomeScrollBox: ObservableObject {
-    @Published var offset: CGFloat = 0
-}
-
-/// Aurora + cover wall, observing scroll offset alone so scrolling
-/// never invalidates the page body above it.
+/// Page background is now ONLY the CA aurora. The cover wall sits in the
+/// content flow above 「专属精选推荐」 so it never overlaps featured cards,
+/// never rides ScrollView.background parallax and never gets clipped into
+/// a slanted sliver.
 private struct HomeBackdropLayer: View {
     @ObservedObject var model: AggregateHomeModel
-    @ObservedObject var scrollBox: HomeScrollBox
 
     var body: some View {
-        ZStack(alignment: .top) {
-            let urls = model.ambientCoverURLs
-            AuroraBackdropView(coverURLs: urls)
-            HomeCoverWall(coverURLs: urls, scrollOffset: scrollBox.offset)
-        }
+        AuroraBackdropView(coverURLs: model.ambientCoverURLs)
     }
 }
 
@@ -29,11 +25,7 @@ struct AggregateHomeView: View {
     @StateObject private var model = AggregateHomeModel.shared
     @ObservedObject private var accounts = MusicAccountManager.shared
     @State private var tabVisible = true
-    /// Scroll position for the ambient backdrop's parallax/fade only.
-    /// Kept in a box observed solely by the backdrop: as @State on
-    /// this view, every quantized step rebuilt the whole page
-    /// (section list included) mid-scroll — 划快了就卡。
-    @StateObject private var scrollBox = HomeScrollBox()
+    @AppStorage("diag.fpsOverlay") private var fpsOverlayEnabled = false
     /// Launch entrance: aurora and cover wall fade in, cards fly in.
     @State private var backdropShown = false
 
@@ -55,6 +47,12 @@ struct AggregateHomeView: View {
             // longer report that it has scrolled away.
             VStack(alignment: .leading, spacing: HomeLayout.sectionSpacing) {
                 AppTabRootTitleHeader(pageGapBelow: HomeLayout.sectionSpacing + 8)
+                if !mode.browsingProviders.isEmpty {
+                    HomeCoverWall(coverURLs: model.ambientCoverURLs)
+                        .frame(height: 230)
+                        .padding(.horizontal, 0)
+                        .pageSection(kind: "home-cover-wall", estimatedHeight: 230)
+                }
                 PageSectionStack(spacing: HomeLayout.sectionSpacing) {
                     if mode.browsingProviders.isEmpty {
                         emptyPage
@@ -79,31 +77,24 @@ struct AggregateHomeView: View {
             .appTabRootTitleLift(pageTopPadding: phoneLayout.contentInset - 8)
             .padding(.bottom, phoneLayout.contentInset - 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            // Read the real scroll offset from the enclosing ScrollView
-            // (iOS 18+). A sentinel minY inside the LazyVStack reported
-            // transient positions while estimated heights settled: one
-            // upward spike baked into the baseline left the cover wall at
-            // opacity 0 forever after launch ("闪一下就消失"). Distance is
-            // 0 at rest regardless of safe areas or the title lift.
-            .onScrollGeometryChange(for: CGFloat.self, of: { geometry in
-                max(0, geometry.contentOffset.y + geometry.contentInsets.top)
-            }) { _, distance in
-                // 20pt step, observed only by HomeBackdropLayer (never
-                // rebuilds the page body above).
-                let quantized = -(distance / 20).rounded() * 20
-                if quantized != scrollBox.offset { scrollBox.offset = quantized }
-            }
+
         }
         .environment(\.denseTrackRows, true)
         .background {
-            // Cover wall across the top, aurora behind everything below
-            // it. The aurora lives in this page's own background: behind
-            // the iOS 26 TabView it was covered by the opaque tab pages.
-            HomeBackdropLayer(model: model, scrollBox: scrollBox)
+            HomeBackdropLayer(model: model)
                 .opacity(backdropShown ? 1 : 0)
                 .onAppear {
                     withAnimation(.easeOut(duration: 0.9)) { backdropShown = true }
                 }
+        }
+        .overlay(alignment: .topTrailing) {
+            #if os(iOS)
+            if fpsOverlayEnabled {
+                FPSOverlayView(scene: "推荐首页", active: tabVisible)
+                    .padding(.top, 104)
+                    .padding(.trailing, 10)
+            }
+            #endif
         }
         .onAppear { DiagFlags.mark("推荐页 appear") }
         .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { tabVisible = $0 }
@@ -159,107 +150,83 @@ private struct AggregateFeaturedRow: View, Equatable {
     }
 }
 
-/// 「专属精选推荐」横滑无缝循环：卡片序列复制三份，从中间一份起步，
-/// 滑出中间区间就无感跳回等价位置——尾接头、头接尾，不回弹不重播。
+/// 「专属精选推荐」横滑无缝循环（#5 帧率 + #12 匀速连续）：
+/// - iOS 用原生 `UIScrollView` + `CADisplayLink` 匀速积分 `contentOffset`（线速度恒定 34pt/s），
+///   渲染由滚动图层合成，不触发 SwiftUI body 重算、不用 `LazyHStack` 重建、不反复解码封面。
+/// - 只读 UIKit 真实触摸标志 `isTracking / isDragging / isDecelerating` 判断手指让位：
+///   程序性 `setContentOffset` 绝不会把这些标志置真，彻底消灭旧版 `onScrollPhaseChange`
+///   把每秒一次的程序性滚动误判为“用户正在触摸”导致「滑 1 秒 → 停 3 秒」的根因。
+/// - 移除 3 秒冷却、4 秒 readyAt 延迟、回卷跳变阈值区；手指松手且惯性结束即无缝恢复匀速。
+/// - 三份完全同构副本，偏移始终收在 `[sequenceWidth, 2*sequenceWidth)`，回卷映射到像素完全相同的位置。
 private struct LoopingFeaturedScroll: View {
     let slots: [AggregateFeatureSlot]
     let inset: CGFloat
     @Environment(\.scenePhase) private var scenePhase
-    @State private var position = ScrollPosition()
-    @State private var centered = false
-    @State private var entered = false
-    /// Scroll bookkeeping lives outside @State: writing state on every
-    /// geometry change rebuilt the whole home page twenty times a
-    /// second (the auto-scroll tick), saturating the main thread until
-    /// taps stopped landing — on every tab, since this tab stays
-    /// mounted. The box never invalidates the view.
-    @State private var scroll = ScrollBox()
+    @Environment(\.tabVisibility) private var tabVisibility
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openDestination) private var openDestination
+    @State private var tabVisible = true
+    @State private var appeared = false
+    @ObservedObject private var capture = ScreenCaptureMonitor.shared
 
-    @MainActor private final class ScrollBox {
-        var offset: CGFloat = 0
-        var lastTouch = Date.distantPast
-        var touching = false
-        var visible = false
-        var readyAt: Date?
-    }
-
-    private var pitch: CGFloat { FeaturedCard.width + Theme.Spacing.control }
-    private var sequenceWidth: CGFloat { pitch * CGFloat(max(slots.count, 1)) }
+    private var activeNow: Bool { appeared && tabVisible && scenePhase == .active }
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: Theme.Spacing.control) {
-                ForEach(0..<3, id: \.self) { copy in
-                    ForEach(Array(slots.enumerated()), id: \.element.id) { index, slot in
-                        card(slot, animated: copy == 1 && index == 0)
-                            .id("\(copy)-\(slot.id)")
-                            // Launch entrance: cards fly in from the
-                            // lower right, staggered, spring-settled.
-                            .offset(x: entered ? 0 : 90, y: entered ? 0 : 46)
-                            .opacity(entered ? 1 : 0)
-                            .animation(.spring(response: 0.62, dampingFraction: 0.82)
-                                .delay(Double(min(index, 4)) * 0.07), value: entered)
+        Group {
+            #if os(iOS)
+            LoopingFeaturedCarousel(
+                slots: slots,
+                inset: inset,
+                active: activeNow,
+                captureActive: capture.isCaptured,
+                cardContent: { slot, animated in
+                    AnyView(
+                        card(slot, animated: animated)
+                            .environment(\.openDestination, openDestination)
+                            .environment(\.colorScheme, colorScheme)
+                            .environment(\.tabVisibility, tabVisibility)
+                            .frame(width: FeaturedCard.width, height: FeaturedCard.height)
+                    )
+                }
+            )
+            .frame(height: FeaturedCard.height + 12)
+            .padding(.vertical, 6)
+            #else
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: Theme.Spacing.control) {
+                    ForEach(Array(slots.prefix(12).enumerated()), id: \.element.id) { _, slot in
+                        card(slot, animated: false)
                     }
                 }
+                .padding(.horizontal, inset)
             }
-            .padding(.horizontal, inset)
             .frame(height: FeaturedCard.height)
-            .scrollTargetLayout()
+            #endif
         }
-        .scrollPosition($position)
-        .compatScrollClipDisabled()
         .onAppear {
-            scroll.visible = true
-            guard !centered else { return }
-            centered = true
-            scroll.offset = sequenceWidth
-            position.scrollTo(x: sequenceWidth)
-            entered = true
+            appeared = true
+            tabVisible = tabVisibility?.isVisible.value ?? true
+            preloadCovers()
         }
-        .onDisappear { scroll.visible = false }
-        .onScrollPhaseChange { _, phase in
-            scroll.touching = phase != .idle
-            if scroll.touching { scroll.lastTouch = Date() }
+        .onDisappear { appeared = false }
+        .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { tabVisible = $0 }
+        .task(id: slots.compactMap { $0.feature?.coverURL.absoluteString }.joined(separator: "|")) {
+            preloadCovers()
         }
-        .task {
-            // Slow auto-scroll, looping seamlessly; a touch pauses it
-            // and it resumes after 3 s without interaction. Each tick
-            // animates the scroll position linearly over the whole
-            // interval, so the compositor moves it at display rate —
-            // the old unanimated 4pt jump every 450ms read as ~2fps.
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(1000))
-                guard centered, entered, scroll.visible, scenePhase == .active,
-                      slots.count >= 3, slots.allSatisfy({ $0.feature != nil }),
-                      !scroll.touching,
-                      Date().timeIntervalSince(scroll.lastTouch) > 3 else { continue }
-                // Let the data-arrival wave (covers, colours, wall)
-                // settle before adding motion on top of it.
-                if scroll.readyAt == nil { scroll.readyAt = Date() }
-                guard Date().timeIntervalSince(scroll.readyAt ?? .distantPast) > 4 else { continue }
-                withAnimation(.linear(duration: 1.0)) {
-                    position.scrollTo(x: scroll.offset + 9)
+    }
+
+    /// Pre-decode upcoming cover images into ImageCache memory before they enter
+    /// the viewport so card bodies never decode images mid-scroll.
+    private func preloadCovers() {
+        let urls = slots.compactMap { $0.feature?.coverURL }.prefix(18)
+        guard !urls.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            for url in urls {
+                if let cached = await ImageCache.shared.cachedImage(for: url) {
+                    _ = cached
+                    continue
                 }
-            }
-        }
-        .onChange(of: slots.count) { _, _ in
-            position.scrollTo(x: sequenceWidth)
-        }
-        .onScrollGeometryChange(for: CGFloat.self) { geometry in
-            geometry.contentOffset.x
-        } action: { _, newOffset in
-            scroll.offset = newOffset
-            // Recenter by exactly one sequence: the visible cards are
-            // identical, so the jump is invisible. Idle only — doing it
-            // inside the geometry callback mid-fling feeds back into
-            // itself, and with too few cards it ping-pongs.
-            guard slots.count >= 3, !scroll.touching else { return }
-            var jump = Transaction()
-            jump.disablesAnimations = true
-            if newOffset < sequenceWidth * 0.5 {
-                withTransaction(jump) { position.scrollTo(x: newOffset + sequenceWidth) }
-            } else if newOffset > sequenceWidth * 1.5 {
-                withTransaction(jump) { position.scrollTo(x: newOffset - sequenceWidth) }
+                _ = await ImageCache.shared.image(for: url)
             }
         }
     }
@@ -282,6 +249,237 @@ private struct LoopingFeaturedScroll: View {
         }
     }
 }
+
+#if os(iOS)
+private struct LoopingFeaturedCarousel: UIViewRepresentable {
+    let slots: [AggregateFeatureSlot]
+    let inset: CGFloat
+    let active: Bool
+    let captureActive: Bool
+    let cardContent: (AggregateFeatureSlot, Bool) -> AnyView
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> CarouselContainerView {
+        let view = CarouselContainerView()
+        view.scrollView.showsHorizontalScrollIndicator = false
+        view.scrollView.showsVerticalScrollIndicator = false
+        view.scrollView.bounces = true
+        view.scrollView.alwaysBounceHorizontal = true
+        view.scrollView.delaysContentTouches = false
+        view.scrollView.clipsToBounds = true
+        view.scrollView.contentInsetAdjustmentBehavior = .never
+        context.coordinator.attach(to: view)
+        return view
+    }
+
+    func updateUIView(_ view: CarouselContainerView, context: Context) {
+        let shown = slots.isEmpty ? (0..<5).map { AggregateFeatureSlot.placeholder(id: "initial\($0)") } : Array(slots.prefix(12))
+        context.coordinator.update(
+            slots: shown,
+            inset: inset,
+            active: active,
+            captureActive: captureActive,
+            cardContent: cardContent,
+            parentController: view.codaParentViewController
+        )
+    }
+
+    static func dismantleUIView(_ view: CarouselContainerView, coordinator: Coordinator) {
+        coordinator.tearDown()
+    }
+
+    final class CarouselContainerView: UIView {
+        let scrollView = UIScrollView(frame: .zero)
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            clipsToBounds = true
+            addSubview(scrollView)
+        }
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if scrollView.frame != bounds { scrollView.frame = bounds }
+        }
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil { isHidden = false } // stays composited when reattached, tick gates on window != nil
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        private weak var container: CarouselContainerView?
+        private weak var parentVC: UIViewController?
+        private var controllers: [UIHostingController<AnyView>] = []
+        private var displayLink: CADisplayLink?
+        private var lastTimestamp: CFTimeInterval = 0
+        private var slotCountInControllers = -1
+        private var didCenterInitial = false
+        private var currentSequenceWidth: CGFloat = 0
+        private var activeNow = false
+        private var allReady = false
+        private var lastSlotContentKey = ""
+        private var lastInset: CGFloat = -1
+        private var lastLoggedCapture: Bool?
+        private var fadePlayed = false
+
+        /// Constant linear speed (points per second): fast enough to read clearly,
+        /// slow enough to look editorial; continuous 30s+ with zero stops.
+        private let velocity: CGFloat = 34
+
+        func attach(to view: CarouselContainerView) {
+            container = view
+            let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+            let maxFPS = Float(min(120, UIScreen.main.maximumFramesPerSecond))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: Float(min(60, maxFPS)), maximum: maxFPS, preferred: maxFPS)
+            link.add(to: .main, forMode: .common)
+            displayLink = link
+        }
+
+        func update(slots: [AggregateFeatureSlot], inset: CGFloat, active: Bool, captureActive: Bool,
+                    cardContent: @escaping (AggregateFeatureSlot, Bool) -> AnyView,
+                    parentController: UIViewController?) {
+            guard let container else { return }
+            activeNow = active
+            parentVC = parentVC ?? parentController
+            container.backgroundColor = .clear
+
+            let n = max(slots.count, 1)
+            let perSequence = max(n, 6) // at least 6 tiles per sequence so sequenceWidth >> viewport width
+            let pitch = FeaturedCard.width + Theme.Spacing.control
+            let sequenceWidth = CGFloat(perSequence) * pitch
+            currentSequenceWidth = sequenceWidth
+            allReady = slots.count >= 3 && slots.allSatisfy { $0.feature != nil }
+
+            // Only rebuild hosting controllers when tile count changes.
+            if slotCountInControllers != perSequence * 3 {
+                tearDownControllers()
+                slotCountInControllers = perSequence * 3
+                didCenterInitial = false
+                guard let parent = parentVC ?? container.codaParentViewController else { return }
+                parentVC = parent
+                for _ in 0..<(perSequence * 3) {
+                    let hc = UIHostingController<AnyView>(rootView: AnyView(EmptyView()))
+                    hc.view.backgroundColor = .clear
+                    hc.view.autoresizingMask = []
+                    parent.addChild(hc)
+                    container.scrollView.addSubview(hc.view)
+                    hc.didMove(toParent: parent)
+                    controllers.append(hc)
+                }
+            }
+
+            // Re-render SwiftUI card roots ONLY when content signature changes,
+            // never on CADisplayLink ticks or contentOffset changes.
+            let contentKey = slots.map { slot -> String in
+                if let f = slot.feature { return "\(slot.id)#\(f.coverURL?.absoluteString ?? "")#\(f.headline)" }
+                return "\(slot.id)#placeholder"
+            }.joined(separator: "|") + "|\(String(describing: slotCountInControllers))"
+            if contentKey != lastSlotContentKey {
+                lastSlotContentKey = contentKey
+                for copy in 0..<3 {
+                    for i in 0..<perSequence {
+                        let index = copy * perSequence + i
+                        guard controllers.indices.contains(index), !slots.isEmpty else { continue }
+                        let slot = slots[i % slots.count]
+                        let animated = (copy == 1 && i == 0) // at most one animated cover on screen
+                        controllers[index].rootView = cardContent(slot, animated)
+                    }
+                }
+            }
+
+            // Fixed frames: 3 identical copies of perSequence slots at uniform pitch.
+            let totalWidth = inset * 2 + sequenceWidth * 3
+            let height = FeaturedCard.height
+            container.scrollView.contentSize = CGSize(width: totalWidth, height: height)
+            for copy in 0..<3 {
+                for i in 0..<perSequence {
+                    let index = copy * perSequence + i
+                    guard controllers.indices.contains(index) else { continue }
+                    let frame = CGRect(
+                        x: inset + CGFloat(copy) * sequenceWidth + CGFloat(i) * pitch,
+                        y: 0,
+                        width: FeaturedCard.width,
+                        height: height
+                    )
+                    let view = controllers[index].view!
+                    if view.frame != frame { view.frame = frame }
+                }
+            }
+            lastInset = inset
+
+            if !didCenterInitial, totalWidth > container.bounds.width, sequenceWidth > 0 {
+                didCenterInitial = true
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                container.scrollView.setContentOffset(CGPoint(x: sequenceWidth, y: 0), animated: false)
+                CATransaction.commit()
+            }
+
+            if lastLoggedCapture != captureActive {
+                lastLoggedCapture = captureActive
+                ScreenCaptureMonitor.shared.noteApplied("精选自动滑动", captureActive
+                    ? "已暂停 CADisplayLink 匀速积分（保留手动横滑）"
+                    : "匀速自动积分运行中 speed=\(Int(velocity))pt/s，无冷却/无误判触摸")
+            }
+            lastTimestamp = CACurrentMediaTime()
+        }
+
+        @objc private func tick(_ link: CADisplayLink) {
+            let now = CACurrentMediaTime()
+            let dt = min(max(now - lastTimestamp, 0), 0.05)
+            lastTimestamp = now
+            guard activeNow, allReady, let container, container.window != nil,
+                  container.bounds.width > 0, currentSequenceWidth > 0 else { return }
+            let scrollView = container.scrollView
+            // UIKit touch flags are true ONLY for real finger touch / momentum —
+            // never for programmatic setContentOffset. Touch yields instantly.
+            guard !scrollView.isTracking, !scrollView.isDragging, !scrollView.isDecelerating else { return }
+            guard !ScreenCaptureMonitor.shared.isCaptured else { return }
+
+            let sw = currentSequenceWidth
+            var nextX = scrollView.contentOffset.x + velocity * CGFloat(dt)
+            while nextX >= 2 * sw { nextX -= sw }
+            while nextX < sw { nextX += sw }
+            guard abs(nextX - scrollView.contentOffset.x) > 0.0005 else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            scrollView.setContentOffset(CGPoint(x: nextX, y: 0), animated: false)
+            CATransaction.commit()
+            _ = fadePlayed
+        }
+
+        private func tearDownControllers() {
+            for hc in controllers {
+                hc.willMove(toParent: nil)
+                hc.view.removeFromSuperview()
+                hc.removeFromParent()
+            }
+            controllers.removeAll()
+        }
+
+        func tearDown() {
+            displayLink?.invalidate()
+            displayLink = nil
+            tearDownControllers()
+            container = nil
+        }
+    }
+}
+
+private extension UIView {
+    var codaParentViewController: UIViewController? {
+        var responder: UIResponder? = self.next
+        while let current = responder {
+            if let vc = current as? UIViewController { return vc }
+            responder = current.next
+        }
+        return nil
+    }
+}
+#endif
 
 private struct AggregateFeatureCard: View, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.feature == rhs.feature && lhs.animated == rhs.animated }
