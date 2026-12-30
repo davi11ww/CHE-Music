@@ -243,18 +243,24 @@ struct AggregateLibrarySections: View {
 
     private struct RecentAlbum: Identifiable {
         let album: AlbumRef
+        let title: String
         let artist: String
-        var id: Int { album.id }
+        var id: String { "\(album.id)|\(title)" }
     }
 
     /// Albums from this device's real play history, newest first.
+    /// Plugin platforms carry stable NEGATIVE album ids, so `id > 0`
+    /// here dropped every non-NetEase play (14 songs showed 1 card).
     private var recentAlbums: [RecentAlbum] {
-        var seen = Set<Int>()
+        var seen = Set<String>()
         var result: [RecentAlbum] = []
         for record in history.records {
             let album = record.song.album
-            guard album.id > 0, !album.name.isEmpty, seen.insert(album.id).inserted else { continue }
-            result.append(RecentAlbum(album: album, artist: record.song.artistNames))
+            let title = album.name.isEmpty ? record.song.name : album.name
+            guard !title.isEmpty,
+                  seen.insert("\(album.id)|\(title)").inserted else { continue }
+            result.append(RecentAlbum(album: album, title: title,
+                                      artist: record.song.artistNames))
             if result.count >= 24 { break }
         }
         return result
@@ -266,7 +272,7 @@ struct AggregateLibrarySections: View {
                 .padding(.horizontal, inset)
             HomeCoverShelf(items: recentAlbums, cardWidth: 84, rows: 1) { item in
                 CoverCard(coverURL: item.album.picUrl?.resizedImageURL(256),
-                          title: item.album.name, subtitle: item.artist, size: 84) {
+                          title: item.title, subtitle: item.artist, size: 84) {
                     openDestination(.album(item.album.id))
                 }
             }
