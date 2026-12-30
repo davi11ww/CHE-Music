@@ -10,6 +10,10 @@ import AVKit
 struct FeaturedPicksView: View {
     @StateObject private var model = AggregateHomeModel.shared
     private var phoneLayout = PhonePageLayout()
+    /// 首屏只揭示 3 个分区，其余滚到附近再逐个揭示（错峰 120ms），
+    /// 打开精选不一次性构建全部平台的 cell 与图片任务。
+    @State private var revealedSections = 3
+    @State private var loadedRestPlatforms = false
     #if os(iOS)
     @State private var mvPlayback: MVPlayback?
     @State private var resolvingMV: String?
@@ -55,6 +59,73 @@ struct FeaturedPicksView: View {
         }
     }
 
+    private enum PicksSection: Identifiable {
+        case songs(AggregateProviderHome)
+        case albums(AggregateProviderHome)
+        case mv
+        case playlists(AggregateProviderHome)
+        var id: String {
+            switch self {
+            case .songs(let home): return "songs:\(home.id)"
+            case .albums(let home): return "albums:\(home.id)"
+            case .mv: return "mv"
+            case .playlists(let home): return "playlists:\(home.id)"
+            }
+        }
+    }
+
+    private var picksSections: [PicksSection] {
+        var result: [PicksSection] = []
+        for home in model.homes where !home.daily.isEmpty || !home.suggestions.likedTracks.isEmpty {
+            result.append(.songs(home))
+        }
+        for home in model.homes where !home.albums.isEmpty { result.append(.albums(home)) }
+        #if os(iOS)
+        if !mvTracks.isEmpty { result.append(.mv) }
+        #endif
+        for home in model.homes where !home.featuredPlaylists.isEmpty {
+            result.append(.playlists(home))
+        }
+        return result
+    }
+
+    @ViewBuilder
+    private func picksSectionView(_ section: PicksSection) -> some View {
+        switch section {
+        case .songs(let home):
+            PicksSongsSection(home: home).equatable()
+                .pageSection(kind: "picks-songs", estimatedHeight: 260)
+        case .albums(let home):
+            PicksAlbumsSection(home: home).equatable()
+                .pageSection(kind: "picks-albums", estimatedHeight: 260)
+        case .mv:
+            #if os(iOS)
+            mvSection.pageSection(kind: "picks-mv", estimatedHeight: 260)
+            #else
+            EmptyView()
+            #endif
+        case .playlists(let home):
+            PicksPlaylistsSection(home: home).equatable()
+                .pageSection(kind: "picks-playlists", estimatedHeight: 260)
+        }
+    }
+
+    private func revealMoreSections(total: Int) {
+        guard revealedSections < total else { return }
+        // 滚到附近才揭示下一批，逐个错峰 120ms；同时补加载其余
+        // 平台（打开时请求 ≤3 个平台，滚下去才加载剩下的）。
+        if !loadedRestPlatforms {
+            loadedRestPlatforms = true
+            Task { await model.load(force: false, forPicks: true) }
+        }
+        Task { @MainActor in
+            for _ in 0..<3 where revealedSections < total {
+                try? await Task.sleep(for: .milliseconds(120))
+                revealedSections += 1
+            }
+        }
+    }
+
     private var picksBody: some View {
         ScrollView {
             // Lazy sections: a plain VStack built every platform's
@@ -81,18 +152,15 @@ struct FeaturedPicksView: View {
                     .padding(.horizontal, phoneLayout.contentInset)
                 } else {
                     // 歌曲 → 专辑 → MV → 歌单混合，每区标注来源平台；
-                    // 每平台分区独立观察自己的 home，只重建自己区块。
-                    ForEach(model.homes) { home in
-                        PicksSongsSection(home: home).equatable().pageSection(kind: "picks-songs", estimatedHeight: 260)
+                    // 首屏只揭示 3 区，哨兵滚到附近（约 1.5 屏内由
+                    // 懒栈预构建触发）再逐个揭示其余分区。
+                    let sections = picksSections
+                    ForEach(Array(sections.prefix(revealedSections))) { section in
+                        picksSectionView(section)
                     }
-                    ForEach(model.homes) { home in
-                        PicksAlbumsSection(home: home).equatable().pageSection(kind: "picks-albums", estimatedHeight: 260)
-                    }
-                    #if os(iOS)
-                    if !mvTracks.isEmpty { mvSection }
-                    #endif
-                    ForEach(model.homes) { home in
-                        PicksPlaylistsSection(home: home).equatable().pageSection(kind: "picks-playlists", estimatedHeight: 260)
+                    if revealedSections < sections.count {
+                        Color.clear.frame(height: 1)
+                            .onAppear { revealMoreSections(total: sections.count) }
                     }
                     if isLoadingPicks {
                         HStack(spacing: 8) {
@@ -130,7 +198,8 @@ struct FeaturedPicksView: View {
             // 已激活平台（key 稳定，平台到达不再重跑整页加载）。
             model.sync()
             guard force || !hasAnyContent else { return }
-            await model.load(force: force, forPicks: true)
+            // 打开精选请求 ≤3 个平台；其余滚下去再补（revealMore）。
+            await model.load(force: force, forPicks: true, platformLimit: force ? nil : 3)
         }
         #if os(iOS)
         .fullScreenCover(item: $mvPlayback) { playback in
@@ -272,7 +341,7 @@ private struct PicksSongsSection: View, Equatable {
             VStack(alignment: .leading, spacing: HomeLayout.songHeaderSpacing) {
                 AggregateSectionHeader(provider: home.provider,
                                        title: home.daily.isEmpty ? String(localized: "猜你喜欢") : home.dailyTitle)
-                MusicTrackPanel(tracks: Array(tracks.prefix(12)), scrollsHorizontally: true,
+                MusicTrackPanel(tracks: Array(tracks.prefix(10)), scrollsHorizontally: true,
                                 horizontalRowLimit: 3, horizontalInset: Theme.Layout.trackListInset,
                                 showsHorizontalPanel: false, showsRowSeparators: false)
             }

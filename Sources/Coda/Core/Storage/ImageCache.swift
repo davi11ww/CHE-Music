@@ -36,7 +36,7 @@ actor ImageCache {
     /// 解码/网络齐发会挤爆 CPU 与主线程发布。内存命中不占预算；
     /// 其余最多 6 路并发，其余排队（cell 滑走取消即退出队列）。
     private var activeLoads = 0
-    private let maxConcurrentLoads = 6
+    private let maxConcurrentLoads = 4
 
     init(directory: URL = CodaPaths.imageCache, session: URLSession = .shared,
          lifetime: TimeInterval = 30 * 86_400, maximumDiskBytes: Int64 = 256 * 1_024 * 1_024,
@@ -54,8 +54,8 @@ actor ImageCache {
         memory.countLimit = 2_000
         memory.totalCostLimit = 192 * 1024 * 1024
         #else
-        memory.countLimit = 300
-        memory.totalCostLimit = 64 * 1024 * 1024
+        memory.countLimit = 400
+        memory.totalCostLimit = 80 * 1024 * 1024
         #endif
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
@@ -304,7 +304,7 @@ actor ImageCache {
                   let height = properties[kCGImagePropertyPixelHeight] as? Int {
             // 无尺寸标记的原图按显示上限 downsample 解码（最大展示面
             // 是播放页 1024），不再整张原图进内存/主线程绘制。
-            options[kCGImageSourceThumbnailMaxPixelSize] = min(max(width, height), 1024)
+            options[kCGImageSourceThumbnailMaxPixelSize] = min(max(width, height), 768) // 显示尺寸约2倍封顶
         } else {
             return PlatformImage(data: data)
         }

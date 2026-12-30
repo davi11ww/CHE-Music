@@ -106,7 +106,7 @@ final class HomeDiscoveryModel: ObservableObject {
     private func fallbackPlaylists(needed: Bool, loggedIn: Bool) async -> Content? {
         guard needed else { return nil }
         guard let playlists = try? await fetchPlaylists(loggedIn) else { return nil }
-        return .playlists(Array(playlists.prefix(24)))
+        return .playlists(Array(playlists.prefix(15)))
     }
 
     private func fallbackSongs(needed: Bool) async -> Content? {
@@ -138,8 +138,8 @@ extension HomeDiscoveryContent {
     /// 不被整包拖住；更多内容进对应分区页按需加载。
     var firstBatch: HomeDiscoveryContent {
         switch self {
-        case .playlists(let values): return .playlists(Array(values.prefix(24)))
-        case .songs(let values): return .songs(Array(values.prefix(30)))
+        case .playlists(let values): return .playlists(Array(values.prefix(15)))
+        case .songs(let values): return .songs(Array(values.prefix(15)))
         }
     }
 }

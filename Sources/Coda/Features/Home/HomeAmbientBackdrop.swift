@@ -314,7 +314,7 @@ struct HomeCoverWall: View {
     /// width, covers repeating with a row offset so a short library still
     /// fills the wall. The sequence is what gets duplicated for the loop.
     private func rowURLs(row: Int, width: CGFloat) -> [URL] {
-        let count = Int(width / (CoverWallRow.pitch * 1.15)) + 3
+        let count = min(7, Int(width / (CoverWallRow.pitch * 1.15)) + 3) // 全墙瓦片 ≤60
         return (0..<count).map { index in
             let url = coverURLs[(row * 5 + index) % coverURLs.count]
             return url.absoluteString.resizedImageURL(160) ?? url

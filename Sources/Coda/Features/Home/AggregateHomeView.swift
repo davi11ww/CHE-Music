@@ -193,7 +193,7 @@ private struct LoopingFeaturedScroll: View {
             LazyHStack(spacing: Theme.Spacing.control) {
                 ForEach(0..<3, id: \.self) { copy in
                     ForEach(Array(slots.enumerated()), id: \.element.id) { index, slot in
-                        card(slot)
+                        card(slot, animated: copy == 1 && index == 0)
                             .id("\(copy)-\(slot.id)")
                             // Launch entrance: cards fly in from the
                             // lower right, staggered, spring-settled.
@@ -262,9 +262,9 @@ private struct LoopingFeaturedScroll: View {
     }
 
     @ViewBuilder
-    private func card(_ slot: AggregateFeatureSlot) -> some View {
+    private func card(_ slot: AggregateFeatureSlot, animated: Bool = false) -> some View {
         if let feature = slot.feature {
-            AggregateFeatureCard(feature: feature).equatable()
+            AggregateFeatureCard(feature: feature, animated: animated).equatable()
         } else {
             RoundedRectangle(cornerRadius: Theme.Radius.cover, style: .continuous)
                 .fill(.quaternary.opacity(0.5))
@@ -281,21 +281,25 @@ private struct LoopingFeaturedScroll: View {
 }
 
 private struct AggregateFeatureCard: View, Equatable {
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.feature == rhs.feature }
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.feature == rhs.feature && lhs.animated == rhs.animated }
 
     let feature: AggregateFeature
+    var animated = false
     @Environment(\.openDestination) private var openDestination
     @State private var isHovering = false
     @State private var hoverExit: Task<Void, Never>?
     private let player = PlayerService.shared
 
-    init(feature: AggregateFeature) { self.feature = feature }
+    init(feature: AggregateFeature, animated: Bool = false) {
+        self.feature = feature
+        self.animated = animated
+    }
 
     var body: some View {
         Button(action: open) {
             FeaturedCard(provider: feature.provider, coverURL: feature.coverURL, headline: feature.headline,
                          caption: feature.caption, detail: feature.detail, hidesMark: isHovering,
-                         animated: feature.headline.utf8.reduce(0) { $0 &+ Int($1) } % 2 == 0)
+                         animated: animated) // 动态封面同时只播 1 个（首批大卡）
                 #if os(macOS)
                 // Inside the label, so the button scales with its card.
                 .overlay(alignment: .topTrailing) { playButton }

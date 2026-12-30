@@ -61,8 +61,13 @@ struct FeaturedCard: View {
 
     private func startFlowing() {
         guard animated, !reduceMotion, tabVisible, scenePhase == .active, !flowing else { return }
-        withAnimation(.easeInOut(duration: 9).repeatForever(autoreverses: true)) {
-            flowing = true
+        // 延迟 800ms 再播：入场/滚动初期不叠动态封面开销。
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(800))
+            guard animated, !reduceMotion, tabVisible, scenePhase == .active, !flowing else { return }
+            withAnimation(.easeInOut(duration: 9).repeatForever(autoreverses: true)) {
+                flowing = true
+            }
         }
     }
 

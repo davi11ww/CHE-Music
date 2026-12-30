@@ -136,7 +136,7 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         do {
             let tracks = try await MusicLibrary.dailyRecommendSongs()
             guard dailyGate.accepts(ticket) else { return }
-            daily = Array(tracks.prefix(30)) // 首批上限
+            daily = Array(tracks.prefix(15)) // 首批上限
             dailyError = nil
             success = true
         } catch {
@@ -156,8 +156,8 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         let (freshAlbums, freshArtists) = await (newAlbums, topArtists)
         guard catalogGate.accepts(ticket) else { return }
         // A failed half keeps its previous content and is asked again next time.
-        if let freshAlbums { albums = Array(freshAlbums.prefix(24)) }
-        if let freshArtists { artists = Array(freshArtists.prefix(24)) }
+        if let freshAlbums { albums = Array(freshAlbums.prefix(15)) }
+        if let freshArtists { artists = Array(freshArtists.prefix(15)) }
         success = freshAlbums != nil || freshArtists != nil
     }
 
@@ -360,7 +360,7 @@ final class AggregateHomeModel: ObservableObject {
     /// joins an in-flight force load and cancels a plain one. Without
     /// this, pull-to-refresh during the launch load doubled every
     /// platform request.
-    func load(force: Bool, forPicks: Bool = false) async {
+    func load(force: Bool, forPicks: Bool = false, platformLimit: Int? = nil) async {
         if let loadTask {
             if !force || loadTaskIsForce { await loadTask.value; return }
             loadTask.cancel()
@@ -368,14 +368,14 @@ final class AggregateHomeModel: ObservableObject {
         }
         loadGeneration += 1
         let generation = loadGeneration
-        let task = Task { await performLoad(force: force, forPicks: forPicks) }
+        let task = Task { await performLoad(force: force, forPicks: forPicks, platformLimit: platformLimit) }
         loadTask = task
         loadTaskIsForce = force
         await task.value
         if loadGeneration == generation { loadTask = nil; loadTaskIsForce = false }
     }
 
-    private func performLoad(force: Bool, forPicks: Bool = false) async {
+    private func performLoad(force: Bool, forPicks: Bool = false, platformLimit: Int? = nil) async {
         let signpost = OSSignposter(subsystem: "wow.caicai.coda", category: "home-load")
         let interval = signpost.beginInterval("aggregate-home-load")
         defer { signpost.endInterval("aggregate-home-load", interval) }
@@ -385,7 +385,7 @@ final class AggregateHomeModel: ObservableObject {
         }
         // One platform at a time (global budget in PlatformLoadGate
         // enforces it across paths too); arrivals never stack.
-        let homes = homes
+        let homes = platformLimit.map { Array(homes.prefix($0)) } ?? homes
         DiagFlags.mark("首页聚合加载 平台=\(homes.map(\.provider.rawValue)) force=\(force) 开关=\(DiagFlags.homeLoad)")
         await withTaskGroup(of: Void.self) { group in
             var index = 0
