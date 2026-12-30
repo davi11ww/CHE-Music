@@ -142,7 +142,7 @@ final class AggregateCollections: ObservableObject {
     func load(_ provider: MusicProvider, force: Bool = false) async {
         await PlatformLoadGate.shared.withSlot(timeout: 22, label: "收藏:\(provider.rawValue)") {
             guard !Task.isCancelled else { return }
-            await loadUngated(provider, force: force)
+            await self.loadUngated(provider, force: force)
         }
     }
 

@@ -14,7 +14,7 @@ private func isSizeSafeCoverHost(_ url: URL) -> Bool {
 
 private func normalizedWallPoolURL(_ raw: String) -> URL? {
     guard let original = URL(string: raw) else { return nil }
-    if isSizeSafeCoverHost(original) { return original.resizedImageURL(256) ?? original }
+    if isSizeSafeCoverHost(original) { return original.absoluteString.resizedImageURL(256) ?? original }
     return original
 }
 

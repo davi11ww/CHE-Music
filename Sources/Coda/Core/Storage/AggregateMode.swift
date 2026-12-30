@@ -320,7 +320,7 @@ final class AggregateMode: ObservableObject {
     private func load(_ provider: MusicProvider, force: Bool) async {
         await PlatformLoadGate.shared.withSlot(timeout: 22, label: "音乐库:\(provider.rawValue)") {
             guard !Task.isCancelled else { return }
-            await loadUngated(provider, force: force)
+            await self.loadUngated(provider, force: force)
         }
         guard provider.isAvailable, libraries[provider]?.playlists.isEmpty != false,
               libraries[provider]?.error != nil, !Task.isCancelled else { return }
@@ -329,7 +329,7 @@ final class AggregateMode: ObservableObject {
         DiagFlags.mark("\(provider.rawValue) 音乐库失败重试")
         await PlatformLoadGate.shared.withSlot(timeout: 22, label: "音乐库重试:\(provider.rawValue)") {
             guard !Task.isCancelled else { return }
-            await loadUngated(provider, force: true)
+            await self.loadUngated(provider, force: true)
         }
     }
 

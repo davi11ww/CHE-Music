@@ -70,7 +70,7 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         // 全局唯一加载名额让所有平台一直转菊花。
         await PlatformLoadGate.shared.withSlot(timeout: 22, label: "首页:\(provider.rawValue)") {
             guard !Task.isCancelled else { return }
-            await loadUngated(force: force, picksOnly: forPicks)
+            await self.loadUngated(force: force, picksOnly: forPicks)
         }
     }
 
