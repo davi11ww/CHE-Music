@@ -41,7 +41,10 @@ final class LocalPlaybackHistory: ObservableObject {
         let task = Task { [file] in
             let saved = await Task.detached(priority: .userInitiated) { Self.read(file) }.value
             guard let saved else { return }
-            saved.forEach { PlatformCatalogStore.shared.restore($0.song) }
+            for (index, entry) in saved.enumerated() {
+                PlatformCatalogStore.shared.restore(entry.song)
+                if index % 100 == 99 { await Task.yield() }
+            }
             var result = saved
             for operation in pending {
                 switch operation {

@@ -43,6 +43,12 @@ extension ScriptPlatform: PlatformSongCatalog {
 
     func tracks(_ value: JSONValue?) throws -> [Track] { try store.tracks(PluginModels.songs(value, provider: provider)) }
 
+    /// Conversion + registration for replies that can hold thousands of
+    /// songs: neither half may run as one main-actor block.
+    func tracksAsync(_ value: JSONValue?) async throws -> [Track] {
+        try await store.tracksBatched(PluginModels.songsAsync(value, provider: provider))
+    }
+
     func summaries(_ value: JSONValue?) throws -> [PlaylistSummary] {
         try PluginModels.playlists(value, provider: provider).map {
             try store.playlist($0, owned: $0.isOwned ?? false, liked: store.isFavoritesPlaylist($0))
@@ -71,7 +77,7 @@ extension ScriptPlatform: PlatformSongCatalog {
                 }
             }
         }
-        return .init(songs: try store.tracks(songs), privileges: nil)
+        return .init(songs: try await store.tracksBatched(songs), privileges: nil)
     }
 }
 
@@ -91,7 +97,7 @@ extension ScriptPlatform: PlatformSearching, PlatformLikedSongs, PlatformRecentP
         switch kind {
         case .songs:
             let (value, total) = try await page("searchSongs")
-            return .init(songs: try tracks(value), albums: nil, artists: nil, playlists: nil,
+            return .init(songs: try await tracksAsync(value), albums: nil, artists: nil, playlists: nil,
                          songCount: total, albumCount: nil, artistCount: nil, playlistCount: nil)
         case .albums:
             let (value, total) = try await page("searchAlbums")
@@ -116,7 +122,14 @@ extension ScriptPlatform: PlatformSearching, PlatformLikedSongs, PlatformRecentP
     }
 
     func userPlaylists() async throws -> [PlaylistSummary] {
-        try summaries(try await checked("library@1", "getUserPlaylists"))
+        let items = await PluginModels.playlistsAsync(try await checked("library@1", "getUserPlaylists"), provider: provider)
+        var result: [PlaylistSummary] = []
+        result.reserveCapacity(items.count)
+        for (index, item) in items.enumerated() {
+            result.append(try store.playlist(item, owned: item.isOwned ?? false, liked: store.isFavoritesPlaylist(item)))
+            if index % 100 == 99 { await Task.yield() }
+        }
+        return result
     }
 
     func likedSongs() async throws -> [Track] {
@@ -124,7 +137,7 @@ extension ScriptPlatform: PlatformSearching, PlatformLikedSongs, PlatformRecentP
             guard let liked = try await userPlaylists().first(where: { $0.specialType == 5 }) else { return [] }
             return try await PlatformCatalogStore.shared.playlistDetail(id: liked.id).playlist.tracks
         }
-        return try tracks(try await checked("library@1", "getLikedSongs"))
+        return try await tracksAsync(try await checked("library@1", "getLikedSongs"))
     }
 
     func likedSongs(among playlists: [PlaylistSummary]) async throws -> [Track] { try await likedSongs() }
@@ -207,7 +220,7 @@ extension ScriptPlatform: PlatformPlaylistReading, PlatformToplists, PlatformRec
         playlist.isSubscribed = value["isSubscribed"]?.bool ?? AccountStore.shared.isSubscribed(playlistID: id)
         let isChart = item.reference.pluginData?[PluginModels.kindKey]?.string == "chart" || store.catalog.charts.contains(id)
         let qishuiFeed = Self.qishuiRadioFeed(from: value["qishuiFeed"])
-        return .init(playlist: playlist, songs: PluginModels.songs(value["songs"] ?? value, provider: provider),
+        return .init(playlist: playlist, songs: await PluginModels.songsAsync(value["songs"] ?? value, provider: provider),
                      qishuiFeed: qishuiFeed, isOwned: owned, isLiked: liked, isChart: isChart,
                      description: value["playlist"]?["description"]?.string)
     }
@@ -261,20 +274,20 @@ extension ScriptPlatform: PlatformPlaylistReading, PlatformToplists, PlatformRec
 
     func recommendedSongs() async throws -> [Track] {
         if has("recommendations@1", "getRecommendedSongs") {
-            return try tracks(try await checked("recommendations@1", "getRecommendedSongs"))
+            return try await tracksAsync(try await checked("recommendations@1", "getRecommendedSongs"))
         }
-        return try tracks(try await checked("recommendations@1", "getDailySongs"))
+        return try await tracksAsync(try await checked("recommendations@1", "getDailySongs"))
     }
 
     func dailySongs() async throws -> [Track] {
         if has("recommendations@1", "getDailySongs") {
-            return try tracks(try await checked("recommendations@1", "getDailySongs"))
+            return try await tracksAsync(try await checked("recommendations@1", "getDailySongs"))
         }
         return try await recommendedSongs()
     }
 
     func personalFM() async throws -> [Track] {
-        try tracks(try await checked("recommendations@1", "getPersonalFm"))
+        try await tracksAsync(try await checked("recommendations@1", "getPersonalFm"))
     }
 }
 
@@ -293,7 +306,7 @@ extension ScriptPlatform: PlatformRecommendationFeedback, PlatformSimilarSongs, 
 
     func similarSongs(id: Int, limit: Int) async throws -> [Track] {
         let song = try store.song(id)
-        return try tracks(try await checked("catalog@1", "getSimilarSongs", PluginModels.json(song), .number(Double(limit))))
+        return try await tracksAsync(try await checked("catalog@1", "getSimilarSongs", PluginModels.json(song), .number(Double(limit))))
     }
 
     func similarArtists(id: Int) async throws -> [ArtistSummary] {
@@ -305,7 +318,7 @@ extension ScriptPlatform: PlatformRecommendationFeedback, PlatformSimilarSongs, 
     func intelligenceList(songID: Int, playlistID: Int) async throws -> [Track] {
         let song = try store.song(songID)
         let playlist = (try? store.catalogPlaylist(playlistID)).map(PluginModels.json) ?? .null
-        return try tracks(try await checked("recommendations@1", "getIntelligenceList", PluginModels.json(song), playlist))
+        return try await tracksAsync(try await checked("recommendations@1", "getIntelligenceList", PluginModels.json(song), playlist))
     }
 }
 
@@ -333,7 +346,7 @@ extension ScriptPlatform: PlatformAlbumReading, PlatformArtistReading, PlatformA
             "description": info["description"]?.string ?? "", "company": info["company"]?.string ?? "",
             "publishTime": metadata?.releaseDateMS ?? 0, "subType": metadata?.releaseType ?? "",
         ]
-        let songs = try tracks(value["songs"])
+        let songs = try await tracksAsync(value["songs"])
         object["size"] = songs.count
         if let artist = PluginModels.artists(info["artists"] ?? (info["artist"].map { .array([$0]) } ?? nil), provider: provider).first {
             let artistID = PlatformCatalogStore.identifier(provider: provider, kind: "artist", value: artist.id)
@@ -361,7 +374,7 @@ extension ScriptPlatform: PlatformAlbumReading, PlatformArtistReading, PlatformA
             "alias": PluginModels.items(info["aliases"]).compactMap(\.string).filter { !$0.isEmpty },
             "musicSize": info["songCount"]?.int ?? 0, "albumSize": info["albumCount"]?.int ?? 0,
         ])
-        return .init(artist: summary, hotSongs: try tracks(value["songs"]))
+        return .init(artist: summary, hotSongs: try await tracksAsync(value["songs"]))
     }
 
     func artistAlbums(_ artist: ProviderArtist, limit: Int, offset: Int) async throws -> (albums: [ProviderAlbum], hasMore: Bool) {
@@ -564,7 +577,7 @@ extension ScriptPlatform: PlatformHomeFeed, PlatformExplore, PlatformQishuiFeed 
         for block in descriptor.homeFeed {
             guard let entry = value[block.slot.rawValue] else { continue }
             switch block.layout {
-            case .songs: content[block.slot] = .songs(try tracks(entry))
+            case .songs: content[block.slot] = .songs(try await tracksAsync(entry))
             case .playlists:
                 var seen = Set<Int>()
                 content[block.slot] = .playlists(try summaries(entry).filter { seen.insert($0.id).inserted })
@@ -575,7 +588,7 @@ extension ScriptPlatform: PlatformHomeFeed, PlatformExplore, PlatformQishuiFeed 
 
     func homeSongs(areaID: Int) async throws -> [Track] {
         if has("coda.home@1", "getHomeSongs") {
-            return try tracks(try await checked("coda.home@1", "getHomeSongs", .number(Double(areaID))))
+            return try await tracksAsync(try await checked("coda.home@1", "getHomeSongs", .number(Double(areaID))))
         }
         guard areaID == 0, has("recommendations@1", "getRecommendedSongs") || has("recommendations@1", "getDailySongs") else {
             throw MusicProviderError.unsupported
@@ -813,7 +826,7 @@ extension ScriptPlatform: PlatformArtistTracks, PlatformArtistFollowState, Platf
         }
         let item = try store.catalogArtist(id, on: provider)
         let value = try await checked("catalog@1", "getArtistTracks", PluginModels.json(item), .number(Double(limit)), .number(Double(offset)))
-        let songs = try tracks(value["items"] ?? value)
+        let songs = try await tracksAsync(value["items"] ?? value)
         return (value["name"]?.string ?? item.name, songs, value["hasMore"]?.bool ?? (songs.count >= limit))
     }
 

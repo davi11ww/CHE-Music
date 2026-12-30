@@ -52,6 +52,25 @@ enum PluginModels {
         items(value).compactMap { song($0, provider: provider) }
     }
 
+    /// Whole-list conversion off the main actor: a liked-songs reply is
+    /// thousands of items, and mapping them where the reply landed (the
+    /// main actor) blocked touch while animations kept running.
+    static func songsAsync(_ value: JSONValue?, provider: MusicProvider) async -> [ProviderSong] {
+        let list = items(value)
+        guard list.count > 200 else { return list.compactMap { song($0, provider: provider) } }
+        return await Task.detached(priority: .userInitiated) {
+            list.compactMap { song($0, provider: provider) }
+        }.value
+    }
+
+    static func playlistsAsync(_ value: JSONValue?, provider: MusicProvider) async -> [ProviderPlaylist] {
+        let list = items(value)
+        guard list.count > 200 else { return list.compactMap { playlist($0, provider: provider) } }
+        return await Task.detached(priority: .userInitiated) {
+            list.compactMap { playlist($0, provider: provider) }
+        }.value
+    }
+
     static func playlist(_ value: JSONValue, provider: MusicProvider) -> ProviderPlaylist? {
         guard let object = value.object, let id = object["id"]?.string, !id.isEmpty else { return nil }
         var data = object["data"]?.object ?? [:]

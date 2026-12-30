@@ -19,6 +19,22 @@ enum PlatformRegistry {
     /// Posted on the main actor whenever the set of platforms changes.
     static let didChange = Notification.Name("PlatformRegistry.didChange")
 
+    @MainActor private static var changePostPending = false
+
+    /// Eight plugins registering in the same second used to post (and
+    /// invalidate every observer) once per registration, several times
+    /// per source. Coalesce a burst into one post.
+    @MainActor
+    private static func postChange() {
+        guard !changePostPending else { return }
+        changePostPending = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(120))
+            changePostPending = false
+            NotificationCenter.default.post(name: didChange, object: nil)
+        }
+    }
+
     /// Every platform currently served by a plugin, in registration order.
     static var providers: [MusicProvider] {
         storage.lock.withLock { storage.order }
@@ -52,7 +68,7 @@ enum PlatformRegistry {
             if storage.registered[provider] == nil { storage.order.append(provider) }
             storage.registered[provider] = platform.descriptor
         }
-        NotificationCenter.default.post(name: didChange, object: nil)
+        postChange()
     }
 
     /// Re-reads a registered platform's descriptor after its capabilities changed.
@@ -61,7 +77,7 @@ enum PlatformRegistry {
         let provider = platform.provider
         guard instances[provider] === platform else { return }
         storage.lock.withLock { storage.registered[provider] = platform.descriptor }
-        NotificationCenter.default.post(name: didChange, object: nil)
+        postChange()
     }
 
     @MainActor
@@ -71,7 +87,7 @@ enum PlatformRegistry {
             storage.registered[provider] = nil
             storage.order.removeAll { $0 == provider }
         }
-        NotificationCenter.default.post(name: didChange, object: nil)
+        postChange()
     }
 }
 

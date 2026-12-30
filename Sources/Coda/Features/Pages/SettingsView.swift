@@ -325,14 +325,14 @@ private struct AboutSettingsPage: View {
 
 /// 二分诊断开关：默认全关新表面，逐个打开、杀后台冷启动定位卡死。
 private struct DiagSettingsSection: View {
-    @AppStorage("diag.aurora") private var aurora = false
-    @AppStorage("diag.coverWall") private var coverWall = false
-    @AppStorage("diag.autoScroll") private var autoScroll = false
-    @AppStorage("diag.picks") private var picks = false
-    @AppStorage("diag.listeningAnim") private var listeningAnim = false
-    @AppStorage("diag.homeLoad") private var homeLoad = false
-    @AppStorage("diag.libraryLoad") private var libraryLoad = false
-    @AppStorage("diag.exploreLoad") private var exploreLoad = false
+    @AppStorage("diag.aurora") private var aurora = true
+    @AppStorage("diag.coverWall") private var coverWall = true
+    @AppStorage("diag.autoScroll") private var autoScroll = true
+    @AppStorage("diag.picks") private var picks = true
+    @AppStorage("diag.listeningAnim") private var listeningAnim = true
+    @AppStorage("diag.homeLoad") private var homeLoad = true
+    @AppStorage("diag.libraryLoad") private var libraryLoad = true
+    @AppStorage("diag.exploreLoad") private var exploreLoad = true
 
     var body: some View {
         Section {

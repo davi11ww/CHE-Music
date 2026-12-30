@@ -24,22 +24,43 @@ final class PluginStorage: @unchecked Sendable {
     private let file: URL
     private let lock = NSLock()
     private let writeQueue = DispatchQueue(label: "wow.caicai.coda.plugin.storage.write", qos: .utility)
-    private var values: [String: JSONValue]
-    private var size: Int
+    private var values: [String: JSONValue] = [:]
+    private var size: Int = 0
     private var writeGeneration: UInt64 = 0
+    /// Loaded on a background queue; first access (on the plugin's own
+    /// queue, never the main actor) waits for it. Constructing eight
+    /// runtimes on the main actor used to read+decode eight files there.
+    private let loaded = DispatchSemaphore(value: 0)
 
     init(directory: URL) {
         file = directory.appendingPathComponent("storage.json")
-        let data = (try? Data(contentsOf: file)) ?? Data()
-        values = (try? JSONDecoder().decode([String: JSONValue].self, from: data)) ?? [:]
-        size = data.count
+        let file = self.file
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = (try? Data(contentsOf: file)) ?? Data()
+            let decoded = (try? JSONDecoder().decode([String: JSONValue].self, from: data)) ?? [:]
+            guard let self else { return }
+            self.lock.withLock {
+                // A set() that raced ahead of the load wins per key.
+                self.values = decoded.merging(self.values) { _, new in new }
+                self.size = max(self.size, data.count)
+            }
+            self.loaded.signal()
+        }
     }
 
-    func get(_ key: String) -> JSONValue? { lock.withLock { values[key] } }
+    private func ensureLoaded() {
+        // Every caller waits for the one load signal, then re-signals
+        // for the next caller.
+        loaded.wait()
+        loaded.signal()
+    }
 
-    var keys: [String] { lock.withLock { values.keys.sorted() } }
+    func get(_ key: String) -> JSONValue? { ensureLoaded(); return lock.withLock { values[key] } }
+
+    var keys: [String] { ensureLoaded(); return lock.withLock { values.keys.sorted() } }
 
     func set(_ key: String, _ value: JSONValue?) throws {
+        ensureLoaded()
         let (data, gen): (Data, UInt64) = try lock.withLock {
             var next = values
             next[key] = value
@@ -58,6 +79,7 @@ final class PluginStorage: @unchecked Sendable {
     }
 
     func clear() {
+        ensureLoaded()
         lock.withLock {
             values = [:]
             size = 0
@@ -151,12 +173,15 @@ final class PluginSecrets: @unchecked Sendable {
 final class PluginCookieJar: @unchecked Sendable {
     private let file: URL
     private let lock = NSLock()
-    private var cookies: [HTTPCookie]
+    private var cookies: [HTTPCookie] = []
+    private let loaded = DispatchSemaphore(value: 0)
 
     init(directory: URL) {
         file = directory.appendingPathComponent("cookies.json")
-        let saved = (try? Data(contentsOf: file)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] } ?? []
-        cookies = saved.compactMap { properties in
+        let file = self.file
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let saved = (try? Data(contentsOf: file)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [[String: Any]] } ?? []
+            let decoded = saved.compactMap { properties in
             var converted: [HTTPCookiePropertyKey: Any] = [:]
             for (key, value) in properties {
                 if key == HTTPCookiePropertyKey.expires.rawValue, let seconds = value as? Double {
@@ -165,8 +190,19 @@ final class PluginCookieJar: @unchecked Sendable {
                     converted[HTTPCookiePropertyKey(key)] = value
                 }
             }
-            return HTTPCookie(properties: converted)
-        }.filter { !Self.isExpired($0) }
+                return HTTPCookie(properties: converted)
+            }.filter { !Self.isExpired($0) }
+            guard let self else { return }
+            self.lock.withLock { self.cookies = decoded + self.cookies }
+            self.loaded.signal()
+        }
+    }
+
+    private func ensureLoaded() {
+        // Every caller waits for the one load signal, then re-signals
+        // for the next caller.
+        loaded.wait()
+        loaded.signal()
     }
 
     private static func isExpired(_ cookie: HTTPCookie) -> Bool {
@@ -175,12 +211,14 @@ final class PluginCookieJar: @unchecked Sendable {
 
     /// The `Cookie` header for a request to `url`.
     func header(for url: URL) -> String? {
+        ensureLoaded()
         let matching = lock.withLock { cookies.filter { Self.matches($0, url) && !Self.isExpired($0) } }
         guard !matching.isEmpty else { return nil }
         return matching.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
     }
 
     func store(from response: HTTPURLResponse, url: URL) {
+        ensureLoaded()
         let fields = response.allHeaderFields.reduce(into: [String: String]()) { $0[String(describing: $1.key)] = String(describing: $1.value) }
         let received = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
         guard !received.isEmpty else { return }
@@ -195,6 +233,7 @@ final class PluginCookieJar: @unchecked Sendable {
 
     /// Plain view for `coda.net.cookies.list(domain?)`.
     func list(domain: String?) -> [[String: Any]] {
+        ensureLoaded()
         lock.withLock {
             cookies.filter { cookie in
                 guard let domain = domain?.lowercased() else { return true }
@@ -209,6 +248,7 @@ final class PluginCookieJar: @unchecked Sendable {
     }
 
     func set(name: String, value: String, domain: String, path: String = "/", expires: Date? = nil) {
+        ensureLoaded()
         var properties: [HTTPCookiePropertyKey: Any] = [.name: name, .value: value, .domain: domain, .path: path]
         if let expires { properties[.expires] = expires }
         guard let cookie = HTTPCookie(properties: properties) else { return }
@@ -220,6 +260,7 @@ final class PluginCookieJar: @unchecked Sendable {
     }
 
     func remove(name: String?, domain: String?) {
+        ensureLoaded()
         lock.withLock {
             cookies.removeAll { cookie in
                 (name == nil || cookie.name == name) && (domain == nil || cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")) == domain?.trimmingCharacters(in: CharacterSet(charactersIn: ".")))
@@ -229,6 +270,7 @@ final class PluginCookieJar: @unchecked Sendable {
     }
 
     func clear() {
+        ensureLoaded()
         lock.withLock {
             cookies = []
             cookieSaveGeneration &+= 1

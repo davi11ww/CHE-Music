@@ -19,6 +19,9 @@ final class PlatformCatalogStore {
     }
     private let url = CodaPaths.applicationSupport.appendingPathComponent("platform-catalog.json")
     private var loadedCatalog: Catalog?
+    /// The on-disk catalog has been merged into `loadedCatalog`.
+    private var catalogMerged = false
+    private var persistDeferred = false
     private var catalogLoad: Task<Catalog, Never>?
     private let catalogWriter = DispatchQueue(label: "wow.caicai.coda.platform-catalog", qos: .utility)
     private var saveTask: Task<Void, Never>?
@@ -34,35 +37,79 @@ final class PlatformCatalogStore {
     }
 
     func prepareCatalog() async {
-        guard loadedCatalog == nil else { return }
+        guard !catalogMerged else { return }
         // Plugin results wait for this before registering, so it gates the
         // first page's content: load at the priority of the UI waiting on it.
         let load = catalogLoad ?? Task.detached(priority: .userInitiated) { [url] in Self.readCatalog(at: url) }
         catalogLoad = load
         let saved = await load.value
-        // Synchronous playback restoration may already have loaded and updated it.
-        if loadedCatalog == nil { loadedCatalog = saved }
         catalogLoad = nil
+        guard !catalogMerged else { return }
+        catalogMerged = true
+        // Anything registered/restored before the merge wins over the file.
+        var merged = saved
+        if let current = loadedCatalog {
+            for (id, song) in current.songs { merged.songs[id] = song }
+            for (id, playlist) in current.playlists { merged.playlists[id] = playlist }
+            for (id, artist) in current.artists { merged.artists[id] = artist }
+            for (id, album) in current.albums { merged.albums[id] = album }
+            merged.charts.formUnion(current.charts)
+            if let pending = current.pendingCreated { merged.pendingCreated = pending }
+            if let pending = current.pendingDeleted { merged.pendingDeleted = pending }
+            if let covers = current.likedCovers {
+                merged.likedCovers = (merged.likedCovers ?? [:]).merging(covers) { _, new in new }
+            }
+        }
+        loadedCatalog = merged
+        if persistDeferred { persistDeferred = false; persist() }
     }
 
     /// The platform adapters read and update it directly.
     var catalog: Catalog {
+        // NEVER decode synchronously here: this getter runs on the main
+        // actor from history restore / provider lookups ~1s after launch,
+        // and the file is tens of MB — that single decode froze touch
+        // while compositor animations kept running. Start empty, kick the
+        // background load, and merge the file under whatever registered
+        // meanwhile (see prepareCatalog).
         get {
-            if loadedCatalog == nil { loadedCatalog = Self.readCatalog(at: url) }
+            if loadedCatalog == nil {
+                loadedCatalog = Catalog()
+                Task { await prepareCatalog() }
+            }
             return loadedCatalog!
         }
         _modify {
-            if loadedCatalog == nil { loadedCatalog = Self.readCatalog(at: url) }
+            if loadedCatalog == nil {
+                loadedCatalog = Catalog()
+                Task { await prepareCatalog() }
+            }
             yield &loadedCatalog!
         }
     }
+    /// Artist/album/song ids repeat heavily inside one list; caching the
+    /// hash keeps a thousand-song registration from re-hashing the same
+    /// credits several times each on the main actor.
+    private final class IdentifierCache: @unchecked Sendable {
+        let lock = NSLock()
+        var values: [String: Int] = [:]
+    }
+    private nonisolated static let identifierCache = IdentifierCache()
+
     nonisolated static func identifier(provider: MusicProvider, kind: String, value: String) -> Int {
         // NetEase items kept their own positive numeric IDs before plugins, and
         // saved data (likes, history, downloads, pins) still refers to them.
         if provider == .netease, let number = Int(value), number > 0 { return number }
-        let digest = SHA256.hash(data: Data("\(provider.rawValue):\(kind):\(value)".utf8))
+        let key = "\(provider.rawValue):\(kind):\(value)"
+        if let cached = identifierCache.lock.withLock({ identifierCache.values[key] }) { return cached }
+        let digest = SHA256.hash(data: Data(key.utf8))
         let number = digest.prefix(7).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
-        return -Int(number + 1)
+        let id = -Int(number + 1)
+        identifierCache.lock.withLock {
+            if identifierCache.values.count > 50_000 { identifierCache.values.removeAll(keepingCapacity: true) }
+            identifierCache.values[key] = id
+        }
+        return id
     }
     var provider: MusicProvider { MusicProviderContext.shared.current }
     private func source(_ source: ProviderSongSource) -> MusicProvider { MusicProvider(rawValue: source.rawValue) ?? .netease }
@@ -87,6 +134,13 @@ final class PlatformCatalogStore {
     }
 
     func persist() {
+        // Writing before the on-disk catalog is merged would replace the
+        // whole file with this session's partial registrations.
+        guard catalogMerged else {
+            persistDeferred = true
+            Task { await prepareCatalog() }
+            return
+        }
         // Coalesce bursts of catalog registrations (e.g. library/home refreshes) so
         // capturing a snapshot of a multi-MB catalog doesn't trigger main-thread CoW
         // clones while a previous write is still encoding JSON in the background.
@@ -199,8 +253,12 @@ final class PlatformCatalogStore {
     /// Puts a saved track's song back in the catalog.
     func restore(_ track: Track) {
         guard let song = track.platformSong else { return }
+        // Whole-queue restores re-run this per song; skip the reference
+        // hashing and the dictionary write (CoW) when nothing changes.
+        let merged = Self.preferredPlaybackMetadata(cached: catalog.songs[track.id], incoming: song)
+        guard catalog.songs[track.id] != merged else { return }
         (source(song.source).platform as? any PlatformSongCatalog)?.registerReferences(of: song)
-        catalog.songs[track.id] = Self.preferredPlaybackMetadata(cached: catalog.songs[track.id], incoming: song)
+        catalog.songs[track.id] = merged
     }
 
     static func preferredPlaybackMetadata(cached: ProviderSong?, incoming: ProviderSong) -> ProviderSong {
@@ -241,6 +299,23 @@ final class PlatformCatalogStore {
                             coverURL: track.album.picUrl.flatMap { URL(string: $0) }, duration: track.duration, reference: .netease, fee: track.fee)
     }
     func tracks(_ songs: [ProviderSong]) throws -> [Track] { try songs.map(register) }
+
+    /// Registering a whole liked-songs list (thousands of SHA-256 ids +
+    /// catalog writes) in one main-actor run starves touch for seconds.
+    /// Chunk it and yield between chunks so input stays live.
+    func tracksBatched(_ songs: [ProviderSong]) async throws -> [Track] {
+        await prepareCatalog()
+        var result: [Track] = []
+        result.reserveCapacity(songs.count)
+        var index = 0
+        while index < songs.count {
+            let end = min(index + 100, songs.count)
+            for song in songs[index..<end] { result.append(try register(song)) }
+            index = end
+            if index < songs.count { await Task.yield() }
+        }
+        return result
+    }
     func playlist(_ item: ProviderPlaylist, owned: Bool = false, liked: Bool = false, chart: Bool = false) throws -> PlaylistSummary {
         let pluginKind = item.reference.pluginData?[PluginModels.kindKey]?.string
         let kind = item.qishui?.radio != nil || item.qq?.isRadio == true || pluginKind == "radio" ? "radio"
@@ -322,7 +397,7 @@ final class PlatformCatalogStore {
         let item = try catalogPlaylist(id)
         let content = try await MusicLibrary.capability((any PlatformPlaylistReading).self).loadPlaylist(item, id: id)
         try MusicProviderContext.shared.check(ticket)
-        let mapped = try tracks(content.songs)
+        let mapped = try await tracksBatched(content.songs)
         if isFavoritesPlaylist(content.playlist), !content.isChart { rememberLikedCover(id: id, firstTrack: mapped.first) }
         var detail = PlaylistDetail(summary: try playlist(content.playlist, owned: content.isOwned, liked: content.isLiked, chart: content.isChart))
         detail.qishuiFeed = content.qishuiFeed

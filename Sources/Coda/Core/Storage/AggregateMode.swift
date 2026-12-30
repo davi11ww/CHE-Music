@@ -45,7 +45,8 @@ final class AggregateMode: ObservableObject {
         registryObserver = NotificationCenter.default.addObserver(forName: PlatformRegistry.didChange, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated {
                 let shared = AggregateMode.shared
-                shared.order = Self.normalized(shared.defaults.stringArray(forKey: Self.orderKey) ?? shared.order.map(\.rawValue))
+                let next = Self.normalized(shared.defaults.stringArray(forKey: Self.orderKey) ?? shared.order.map(\.rawValue))
+                if next != shared.order { shared.order = next }
             }
         }
     }

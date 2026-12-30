@@ -8,7 +8,10 @@ import Foundation
 /// 开关状态与启动分步都写进运行日志（设置 → 运行日志可导出）。
 enum DiagFlags {
     private static func on(_ key: String) -> Bool {
-        UserDefaults.standard.bool(forKey: "diag.\(key)")
+        // Default ON: the diagnostic build shipped these off, which also
+        // switched the features themselves off. They remain kill switches
+        // for bisecting, not feature gates.
+        UserDefaults.standard.object(forKey: "diag.\(key)") as? Bool ?? true
     }
     static var aurora: Bool { on("aurora") }
     static var coverWall: Bool { on("coverWall") }

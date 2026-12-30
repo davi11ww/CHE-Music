@@ -186,7 +186,12 @@ final class PluginRuntime: @unchecked Sendable {
     func start() async throws {
         let script: String
         do {
-            script = try String(contentsOf: directory.appendingPathComponent(manifest.main), encoding: .utf8)
+            // start() is called from a MainActor task; reading eight plugin
+            // scripts there was part of the launch main-thread block.
+            let scriptURL = directory.appendingPathComponent(manifest.main)
+            script = try await Task.detached(priority: .userInitiated) {
+                try String(contentsOf: scriptURL, encoding: .utf8)
+            }.value
         } catch {
             throw PluginError.host("script", String(localized: "读不到插件脚本：\(error.localizedDescription)"))
         }
@@ -240,9 +245,11 @@ final class PluginRuntime: @unchecked Sendable {
     /// `timeout` is the host's own choice; a plugin's wish goes through `streamTimeout`.
     func invoke(source: String, capability: String, member: String, _ arguments: [JSONValue] = [],
                 timeout: TimeInterval? = nil) async throws -> JSONValue {
-        let argumentsJSON = String(decoding: (try? JSONEncoder().encode(arguments)) ?? Data("[]".utf8), as: UTF8.self)
         return try await run(timeout: timeout ?? Self.callTimeout) { [self] id in
             guard let context, !isClosed else { throw PluginError.notRunning }
+            // Encode on the plugin queue, not the caller's (main) actor:
+            // batch calls carry hundreds of song objects.
+            let argumentsJSON = String(decoding: (try? JSONEncoder().encode(arguments)) ?? Data("[]".utf8), as: UTF8.self)
             context.objectForKeyedSubscript("__coda_invoke__")?.call(withArguments: [id, source, capability, member, argumentsJSON])
             if let error = takeException(context) { throw PluginError.host("script", error) }
         }

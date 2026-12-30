@@ -164,6 +164,7 @@ final class PluginManager: ObservableObject {
     /// Stream sources of source-only plugins, by source id.
     private var foreignSources: [String: ScriptAudioSource] = [:]
     private var bootstrapTask: Task<Void, Never>?
+    private var startingMarked: Set<String> = []
     private var isBootstrapped = false
 
     /// Synced plugins waiting for the user's one confirmation: id → digest.
@@ -175,7 +176,7 @@ final class PluginManager: ObservableObject {
     private static let trustsSyncedKey = "plugins.trustsSynced"
     private static let startingKey = "plugins.startingPlugin"
 
-    private struct Registry: Codable {
+    private struct Registry: Codable, Sendable {
         var plugins: [InstalledPlugin] = []
         var states: [String: PluginSourceState] = [:]
         var indexes: [PluginIndex] = []
@@ -192,7 +193,7 @@ final class PluginManager: ObservableObject {
         if let bootstrapTask { return await bootstrapTask.value }
         let task = Task { @MainActor in
             PluginInterface.shared.install()
-            load()
+            await load()
             #if DEBUG
             loadDevelopmentPlugins()
             #endif
@@ -210,17 +211,32 @@ final class PluginManager: ObservableObject {
             // appear as they land. Awaiting them here — even capped —
             // kept bootstrap, and everything sequenced after it,
             // waiting on the slowest plugin.
-            _ = plugins.filter { $0.isApproved && !crashed.contains($0.id) && isInUse($0) }.compactMap { start($0.id) }
+            let toStart = plugins.filter { $0.isApproved && !crashed.contains($0.id) && isInUse($0) }
+            // One UserDefaults write for the whole batch, not one
+            // read-modify-write per plugin on the main actor.
+            startingMarked = Set(toStart.map(\.id))
+            UserDefaults.standard.set(startingMarked.sorted(), forKey: Self.startingKey)
+            _ = toStart.compactMap { start($0.id) }
             isBootstrapped = true
         }
         bootstrapTask = task
         await task.value
     }
 
-    private func load() {
+    private func load() async {
         let url = PluginDirectories.packages.appendingPathComponent(Self.registryFile)
-        guard let data = try? Data(contentsOf: url), let registry = try? JSONDecoder().decode(Registry.self, from: data) else { return }
-        plugins = registry.plugins.filter { FileManager.default.fileExists(atPath: PluginDirectories.package($0.id).path) }
+        // Registry read+decode and per-plugin existence checks off the
+        // main actor; only the assignment publishes there.
+        let registry = await Task.detached(priority: .userInitiated) { () -> Registry? in
+            guard let data = try? Data(contentsOf: url),
+                  var decoded = try? JSONDecoder().decode(Registry.self, from: data) else { return nil }
+            decoded.plugins = decoded.plugins.filter {
+                FileManager.default.fileExists(atPath: PluginDirectories.package($0.id).path)
+            }
+            return decoded
+        }.value
+        guard let registry else { return }
+        plugins = registry.plugins
         states = registry.states
         indexes = registry.indexes
     }
@@ -228,8 +244,11 @@ final class PluginManager: ObservableObject {
     private func save() {
         publishSourceNames()
         let registry = Registry(plugins: plugins.filter { !$0.isDevelopment }, states: states, indexes: indexes)
-        guard let data = try? JSONEncoder().encode(registry) else { return }
-        try? data.write(to: PluginDirectories.packages.appendingPathComponent(Self.registryFile), options: .atomic)
+        let url = PluginDirectories.packages.appendingPathComponent(Self.registryFile)
+        Task.detached(priority: .utility) {
+            guard let data = try? JSONEncoder().encode(registry) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
     }
 
     func plugin(_ id: String) -> InstalledPlugin? { plugins.first { $0.id == id } }
@@ -337,19 +356,22 @@ final class PluginManager: ObservableObject {
             Task { @MainActor in self?.record(id, level, message) }
         }
         runtimes[id] = runtime
-        statuses[id] = .starting
+        if statuses[id] != .starting { statuses[id] = .starting }
         crashedPlugins.remove(id)
-        Self.markStarting(id, true)
+        if !startingMarked.contains(id) {
+            startingMarked.insert(id)
+            Self.markStarting(id, true)
+        }
         return Task {
             do {
                 try await runtime.start()
-                Self.markStarting(id, false)
+                startingMarked.remove(id); Self.markStarting(id, false)
                 guard runtimes[id] === runtime else { return }
                 statuses[id] = .running
                 // Registrations made during activation arrive before this.
                 for (source, registration) in runtime.sourceRegistrations { registered(source, registration, plugin: id) }
             } catch {
-                Self.markStarting(id, false)
+                startingMarked.remove(id); Self.markStarting(id, false)
                 let message = (error as? PluginError)?.message ?? error.localizedDescription
                 record(id, "error", message)
                 stop(id)
@@ -401,7 +423,9 @@ final class PluginManager: ObservableObject {
             return
         }
         if let existing = platforms[source], existing.runtime === runtime {
-            existing.update(registration)
+            // onRegistration and the post-start sweep both deliver the same
+            // registration; re-applying it republishes the whole UI.
+            if existing.registration != registration { existing.update(registration) }
         } else {
             platforms[source] = ScriptPlatform(runtime: runtime, source: manifestSource, registration: registration)
         }
