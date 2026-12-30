@@ -205,11 +205,11 @@ private struct LoopingFeaturedScroll: View {
             // design: no @State writes, a coarse tick, and it stops
             // while the app is not active or the row is off screen.
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(120))
+                try? await Task.sleep(for: .milliseconds(240))
                 guard centered, entered, scroll.visible, scenePhase == .active,
                       !scroll.touching,
                       Date().timeIntervalSince(scroll.lastTouch) > 3 else { continue }
-                position.scrollTo(x: scroll.offset + 2.04)
+                position.scrollTo(x: scroll.offset + 4.08)
             }
         }
         .onChange(of: slots.count) { _, _ in

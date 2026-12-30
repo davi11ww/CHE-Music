@@ -128,13 +128,17 @@ struct AuroraBackdropView: View {
         let drifts: [(CGFloat, CGFloat)] = [(0.34, 0.20), (-0.38, 0.26), (0.40, -0.18), (-0.30, -0.24)]
         let center = centers[index]
         let drift = drifts[index]
+        // Offset, not position: position is a layout property, and
+        // animating it repeat-forever re-lays-out the page every frame
+        // on every mounted tab — a main-thread tax that never stops.
+        // Offset + scale are render transforms the compositor owns.
         return Circle()
             .fill(RadialGradient(
                 colors: [color.opacity(vivid ? (isDark ? 0.78 : 0.55) : (isDark ? 0.62 : 0.42)), color.opacity(0)],
                 center: .center, startRadius: 0, endRadius: diameter / 2))
             .frame(width: diameter, height: diameter)
-            .position(x: size.width * (center.0 + (drifting ? drift.0 : 0)),
-                      y: size.height * (center.1 + (drifting ? drift.1 : 0)))
+            .offset(x: size.width * (center.0 - 0.5 + (drifting ? drift.0 : 0)),
+                    y: size.height * (center.1 - 0.5 + (drifting ? drift.1 : 0)))
             .scaleEffect(drifting ? 1.18 : 0.92)
     }
 
@@ -234,12 +238,31 @@ struct HomeCoverWall: View {
                 base.opacity(isDark ? 0.28 : 0.34)
             }
             .overlay {
+                // The wash itself thins out toward the bottom; it must
+                // never end in solid base colour, or the wall's lower
+                // edge reads as a hard horizontal line against the
+                // aurora underneath.
                 LinearGradient(
                     stops: [
                         .init(color: base.opacity(isDark ? 0.30 : 0.35), location: 0),
                         .init(color: base.opacity(0.02), location: 0.35),
-                        .init(color: base.opacity(0.55), location: 0.78),
-                        .init(color: base, location: 1),
+                        .init(color: base.opacity(0.20), location: 0.70),
+                        .init(color: base.opacity(0), location: 1),
+                    ],
+                    startPoint: .top, endPoint: .bottom
+                )
+            }
+            // Dissolve the whole wall (tiles + veils) into the aurora:
+            // fully present through the upper half, then a long alpha
+            // ramp to nothing at the lower edge — 渐隐渐显, no seam
+            // where the wall's frame ends.
+            .mask {
+                LinearGradient(
+                    stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black, location: 0.48),
+                        .init(color: .black.opacity(0.55), location: 0.74),
+                        .init(color: .clear, location: 1),
                     ],
                     startPoint: .top, endPoint: .bottom
                 )

@@ -131,20 +131,20 @@ private struct ModeCardMotion: View {
         let palette = ListeningModeMood(mode: mode).palette
         ZStack {
             Circle()
-                .fill(palette[1].opacity(0.55))
+                .fill(RadialGradient(colors: [palette[1].opacity(0.55), palette[1].opacity(0)],
+                                     center: .center, startRadius: 0, endRadius: side * 0.36))
                 .frame(width: side * 0.72, height: side * 0.72)
-                .blur(radius: 16)
                 .offset(x: side * (phase ? 0.34 : 0.08), y: side * (phase ? -0.30 : -0.44))
             RoundedRectangle(cornerRadius: side * 0.18, style: .continuous)
-                .fill(palette[3].opacity(0.50))
+                .fill(RadialGradient(colors: [palette[3].opacity(0.50), palette[3].opacity(0)],
+                                     center: .center, startRadius: 0, endRadius: side * 0.31))
                 .frame(width: side * 0.62, height: side * 0.62)
-                .blur(radius: 18)
                 .rotationEffect(.degrees(phase ? 38 + seed * 30 : 8 + seed * 30))
                 .offset(x: side * (phase ? -0.30 : -0.44), y: side * (phase ? 0.34 : 0.18))
             Capsule()
-                .fill(Color.white.opacity(0.22))
+                .fill(RadialGradient(colors: [Color.white.opacity(0.22), Color.white.opacity(0)],
+                                     center: .center, startRadius: 0, endRadius: side * 0.42))
                 .frame(width: side * 0.85, height: side * 0.30)
-                .blur(radius: 20)
                 .rotationEffect(.degrees(-24 + seed * 20))
                 .offset(x: side * (phase ? -0.18 : 0.22), y: side * 0.42)
         }

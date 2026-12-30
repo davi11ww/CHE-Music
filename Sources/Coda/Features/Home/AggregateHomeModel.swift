@@ -67,13 +67,18 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         // Every request below reads this platform as the current one.
         await MusicProviderContext.scope(provider) {
             await Task {
+                // Featured-row data first, the rest after: firing every
+                // module of every platform at once floods the main actor
+                // with plugin replies and image work until taps stop
+                // landing and the featured cards sit blank.
                 async let songs: Void = loadDaily(force: force)
                 async let shelves: Void = discovery.load(loggedIn: isSignedIn, force: force)
-                async let similar: Void = loadSuggestions(force: force)
                 async let radar: Void = loadRadars(force: force)
+                _ = await (songs, shelves, radar)
                 async let catalog: Void = loadCatalog(force: force)
                 async let modes: Void = loadScenes(force: force)
-                _ = await (songs, shelves, similar, radar, catalog, modes)
+                _ = await (catalog, modes)
+                await loadSuggestions(force: force)
             }.value
         }
     }
@@ -89,10 +94,27 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         featuredSlots.contains { discovery.contents[$0] == nil && discovery.loadingSlots.contains($0) }
     }
 
+    /// A featured placeholder must never outlive its request by much:
+    /// a plugin call that hangs (or a gate that turned the load away)
+    /// left a blank card in the row forever. After the deadline the
+    /// part counts as settled and the placeholder leaves; if the data
+    /// still arrives later, the card simply appears.
+    private func settleWatchdog(_ part: FeaturedPart) {
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(20))
+            guard let self, !Task.isCancelled else { return }
+            settledParts.insert(part)
+        }
+    }
+
     private func loadDaily(force: Bool) async {
         guard isSignedIn, provider.supports(.dailySongs) else { return }
         let key = "\(MusicProviderContext.shared.authenticationKey ?? ""):\(SidebarResources.dailyPeriod())"
-        guard let ticket = dailyGate.begin(key: key, lifetime: 1800, force: force) else { return }
+        guard let ticket = dailyGate.begin(key: key, lifetime: 1800, force: force) else {
+            if !dailyGate.isBusy { settledParts.insert(.daily) }
+            return
+        }
+        settleWatchdog(.daily)
         isLoadingDaily = true
         var success = false
         defer {
@@ -183,7 +205,13 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
 
     private func loadRadars(force: Bool) async {
         guard isSignedIn, provider.supports(.radarPlaylists),
-              let ticket = radarGate.begin(key: MusicProviderContext.shared.authenticationKey ?? "", lifetime: 900, force: force) else { return }
+              let ticket = radarGate.begin(key: MusicProviderContext.shared.authenticationKey ?? "", lifetime: 900, force: force) else {
+            if isSignedIn, provider.supports(.radarPlaylists), !radarGate.isBusy {
+                settledParts.insert(.radars)
+            }
+            return
+        }
+        settleWatchdog(.radars)
         var success = false
         defer {
             if radarGate.isCurrent(ticket) { settledParts.insert(.radars) }
@@ -311,8 +339,8 @@ final class AggregateHomeModel: ObservableObject {
         // A few platforms at a time: plugin JavaScript runs on the main
         // actor, and eight platforms loading every module at once
         // saturates it — the page freezes and covers never land.
-        for batch in stride(from: 0, to: homes.count, by: 3) {
-            let slice = Array(homes[batch..<min(batch + 3, homes.count)])
+        for batch in stride(from: 0, to: homes.count, by: 2) {
+            let slice = Array(homes[batch..<min(batch + 2, homes.count)])
             await withTaskGroup(of: Void.self) { group in
                 for home in slice { group.addTask { await home.load(force: force) } }
             }
