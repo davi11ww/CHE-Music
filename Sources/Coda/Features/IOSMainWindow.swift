@@ -899,7 +899,7 @@ public struct IOSMainWindow: View {
             // 自定义 pager 里同挂，onAppear 分不清真进入，用 tab 切换。
             .onChange(of: selectedTab) { tab in
                 guard tab != .home else { return }
-                PluginManager.shared.kickStaggeredActivation(reason: "进入\(tab)", initialDelay: 0, interval: 2.5)
+                PluginManager.shared.kickStaggeredActivation(reason: "进入\(tab)", initialDelay: 6, interval: 6)
             }
             .onChange(of: settings.appearance) { Self.applyWindowStyle($0) }
             .environment(\.openLogin, loginRouter.action { showLogin = true })

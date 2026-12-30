@@ -108,7 +108,7 @@ final class AggregateCollections: ObservableObject {
             return
         }
         if force {
-            PluginManager.shared.kickStaggeredActivation(reason: "手动刷新", initialDelay: 0, interval: 1.5)
+            PluginManager.shared.kickStaggeredActivation(reason: "手动刷新", initialDelay: 1, interval: 4)
         }
         MusicAccountManager.shared.restoreInactiveSessions()
         let active = mode.providers

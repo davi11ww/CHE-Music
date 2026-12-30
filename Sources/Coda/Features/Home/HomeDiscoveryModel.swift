@@ -70,37 +70,35 @@ final class HomeDiscoveryModel: ObservableObject {
         contents = merged
         loadingSlots = stillLoading
         let provider = MusicProviderContext.shared.current
-        await withTaskGroup(of: (Slot, Content?).self) { group in
-            for slot in slots where server[slot] == nil {
-                group.addTask {
-                    let content: Content?
-                    switch slot {
-                    case .playlists: content = await self.fallbackPlaylists(needed: true, loggedIn: loggedIn)
-                    case .trending: content = await self.fallbackSongs(needed: true)
-                    case .regional: content = await self.fallbackRegional(needed: true)
-                    default:
-                        // A platform that lists its blocks per account left this one out: it is empty.
-                        if let block = provider.homeFeedBlock(slot), block.isOptional {
-                            content = block.layout == .songs ? .songs([]) : .playlists([])
-                        } else {
-                            content = nil
-                        }
-                    }
-                    return (slot, content)
-                }
-            }
-            var failures = Set<Slot>()
-            for await (slot, fresh) in group {
-                guard !Task.isCancelled, request == token,
-                      binding == MusicProviderContext.shared.authenticationKey else { continue }
-                if let fresh { contents[slot] = fresh.firstBatch }
-                else { failures.insert(slot) }
-                loadingSlots.remove(slot)
-            }
+        // Fallback slots one at a time: parallel fallbacks (regional
+        // alone fanned out to four requests) stacked their replies'
+        // conversion/registration on the main actor in one burst.
+        var failures = Set<Slot>()
+        for slot in slots where server[slot] == nil {
             guard !Task.isCancelled, request == token,
                   binding == MusicProviderContext.shared.authenticationKey else { return }
-            failedSlots = failures
+            let content: Content?
+            switch slot {
+            case .playlists: content = await fallbackPlaylists(needed: true, loggedIn: loggedIn)
+            case .trending: content = await fallbackSongs(needed: true)
+            case .regional: content = await fallbackRegional(needed: true)
+            default:
+                // A platform that lists its blocks per account left this one out: it is empty.
+                if let block = provider.homeFeedBlock(slot), block.isOptional {
+                    content = block.layout == .songs ? .songs([]) : .playlists([])
+                } else {
+                    content = nil
+                }
+            }
+            if let content { contents[slot] = content.firstBatch }
+            else { failures.insert(slot) }
+            loadingSlots.remove(slot)
+            // Yield between modules so touches/scrolling interleave.
+            try? await Task.sleep(for: .milliseconds(150))
         }
+        guard !Task.isCancelled, request == token,
+              binding == MusicProviderContext.shared.authenticationKey else { return }
+        failedSlots = failures
         guard !Task.isCancelled, request == token, binding == MusicProviderContext.shared.authenticationKey else { return }
         fetchedAt = now
     }
@@ -108,27 +106,25 @@ final class HomeDiscoveryModel: ObservableObject {
     private func fallbackPlaylists(needed: Bool, loggedIn: Bool) async -> Content? {
         guard needed else { return nil }
         guard let playlists = try? await fetchPlaylists(loggedIn) else { return nil }
-        return .playlists(playlists)
+        return .playlists(Array(playlists.prefix(24)))
     }
 
     private func fallbackSongs(needed: Bool) async -> Content? {
         guard needed else { return nil }
         guard let songs = try? await fetchSongs(0) else { return nil }
-        return .songs(Self.mergeSongs([songs], limit: 100))
+        return .songs(Self.mergeSongs([songs], limit: 60))
     }
 
     private func fallbackRegional(needed: Bool) async -> Content? {
         guard needed else { return nil }
         let fetch = fetchSongs
-        return await withTaskGroup(of: (Int, [Track]?).self) { group in
-            for (index, area) in [7, 96, 8, 16].enumerated() {
-                group.addTask { (index, try? await fetch(area)) }
-            }
-            var batches: [Int: [Track]] = [:]
-            for await (index, songs) in group { if let songs { batches[index] = songs } }
-            guard !batches.isEmpty else { return nil }
-            return .songs(Self.mergeSongs((0..<4).compactMap { batches[$0] }, limit: 100))
+        var batches: [Int: [Track]] = [:]
+        for (index, area) in [7, 96, 8, 16].enumerated() {
+            if Task.isCancelled { break }
+            if let songs = try? await fetch(area) { batches[index] = songs }
         }
+        guard !batches.isEmpty else { return nil }
+        return .songs(Self.mergeSongs((0..<4).compactMap { batches[$0] }, limit: 60))
     }
 
     /// Interleave regions so a full first page represents every available region.

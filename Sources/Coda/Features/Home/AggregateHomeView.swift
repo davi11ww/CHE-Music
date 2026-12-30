@@ -6,6 +6,26 @@ private struct HomeScrollOffsetKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
+@MainActor
+private final class HomeScrollBox: ObservableObject {
+    @Published var offset: CGFloat = 0
+}
+
+/// Aurora + cover wall, observing scroll offset alone so scrolling
+/// never invalidates the page body above it.
+private struct HomeBackdropLayer: View {
+    @ObservedObject var model: AggregateHomeModel
+    @ObservedObject var scrollBox: HomeScrollBox
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            let urls = model.ambientCoverURLs
+            AuroraBackdropView(coverURLs: urls)
+            HomeCoverWall(coverURLs: urls, scrollOffset: scrollBox.offset)
+        }
+    }
+}
+
 /// Recommendations of every enabled platform on one page.
 struct AggregateHomeView: View {
     private var phoneLayout = PhonePageLayout()
@@ -14,7 +34,10 @@ struct AggregateHomeView: View {
     @StateObject private var model = AggregateHomeModel.shared
     @ObservedObject private var accounts = MusicAccountManager.shared
     /// Scroll position for the ambient backdrop's parallax/fade only.
-    @State private var scrollOffset: CGFloat = 0
+    /// Kept in a box observed solely by the backdrop: as @State on
+    /// this view, every quantized step rebuilt the whole page
+    /// (section list included) mid-scroll — 划快了就卡。
+    @StateObject private var scrollBox = HomeScrollBox()
     /// Launch entrance: aurora and cover wall fade in, cards fly in.
     @State private var backdropShown = false
 
@@ -70,26 +93,19 @@ struct AggregateHomeView: View {
         }
         .coordinateSpace(name: "aggregateHomeScroll")
         .onPreferenceChange(HomeScrollOffsetKey.self) { value in
-            // Only the backdrop reads this, and only coarsely (fade /
-            // parallax): quantize hard so scrolling does not rebuild
-            // the whole page every few points.
-            let quantized = (value / 60).rounded() * 60
-            if quantized != scrollOffset { scrollOffset = quantized }
+            let quantized = (value / 120).rounded() * 120
+            if quantized != scrollBox.offset { scrollBox.offset = quantized }
         }
         .environment(\.denseTrackRows, true)
         .background {
             // Cover wall across the top, aurora behind everything below
             // it. The aurora lives in this page's own background: behind
             // the iOS 26 TabView it was covered by the opaque tab pages.
-            ZStack(alignment: .top) {
-                let urls = model.ambientCoverURLs
-                AuroraBackdropView(coverURLs: urls)
-                HomeCoverWall(coverURLs: urls, scrollOffset: scrollOffset)
-            }
-            .opacity(backdropShown ? 1 : 0)
-            .onAppear {
-                withAnimation(.easeOut(duration: 0.9)) { backdropShown = true }
-            }
+            HomeBackdropLayer(model: model, scrollBox: scrollBox)
+                .opacity(backdropShown ? 1 : 0)
+                .onAppear {
+                    withAnimation(.easeOut(duration: 0.9)) { backdropShown = true }
+                }
         }
         .onAppear { DiagFlags.mark("推荐页 appear") }
         .appTabRootNavigationTitle(String(localized: "推荐"))
@@ -213,7 +229,7 @@ private struct LoopingFeaturedScroll: View {
             // design: no @State writes, a coarse tick, and it stops
             // while the app is not active or the row is off screen.
             while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(240))
+                try? await Task.sleep(for: .milliseconds(450))
                 guard DiagFlags.autoScroll, centered, entered, scroll.visible, scenePhase == .active,
                       slots.count >= 3, slots.allSatisfy({ $0.feature != nil }),
                       !scroll.touching,

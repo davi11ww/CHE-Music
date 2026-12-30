@@ -301,9 +301,9 @@ final class PluginManager: ObservableObject {
     /// 至少间隔 2s，快速切页也不会变成齐发。
     func kickStaggeredActivation(reason: String, initialDelay: TimeInterval, interval: TimeInterval) {
         guard !deferredPluginIDs.isEmpty else { return }
-        staggerInterval = min(staggerInterval, interval)
+        staggerInterval = max(4, interval) // 任何路径都不许把错峰压到 4s 以下
         var wake = Date().addingTimeInterval(initialDelay)
-        if let lastStaggerStart { wake = max(wake, lastStaggerStart.addingTimeInterval(2)) }
+        if let lastStaggerStart { wake = max(wake, lastStaggerStart.addingTimeInterval(4)) }
         staggerWakeAt = staggerTask == nil ? wake : min(staggerWakeAt, wake)
         DiagFlags.mark("错峰激活排程 原因=\(reason) 待激活=\(deferredPluginIDs.count) 间隔=\(staggerInterval)s")
         guard staggerTask == nil else { return }

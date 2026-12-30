@@ -122,20 +122,26 @@ enum DiagFlags {
     }
 }
 
-/// 全局平台加载限并发：任一时刻最多 2 个平台在加载（首页/音乐库/
-/// 收藏/到达补齐共用）。各聚合加载内部已有窗口 2，但几条路径叠加
-/// 时仍可能 4-6 个平台同时回主 actor 转换/发布；这道闸把总量压住。
+/// 全局加载预算：任一时刻只许 1 个平台在加载（首页/音乐库/收藏/
+/// 精选/到达补齐共用），且相邻两个平台之间留冷却，让主线程在
+/// 两波回复转换/发布之间有喘息处理触摸与滚动。用户实测 4 个平台
+/// 齐发即触摸死、加载多了就卡——总量与到达密度都要压。
 /// 等待用轮询而非 continuation，超时取消时不会留下悬挂的等待者。
 @MainActor
 final class PlatformLoadGate {
-    static let shared = PlatformLoadGate(limit: 2)
+    static let shared = PlatformLoadGate(limit: 1, cooldown: 0.4)
     private let limit: Int
+    private let cooldown: TimeInterval
     private var running = 0
+    private var lastFinished = Date.distantPast
 
-    init(limit: Int) { self.limit = limit }
+    init(limit: Int, cooldown: TimeInterval = 0) {
+        self.limit = limit
+        self.cooldown = cooldown
+    }
 
     func withSlot(_ body: @MainActor () async -> Void) async {
-        while running >= limit {
+        while running >= limit || Date().timeIntervalSince(lastFinished) < cooldown {
             if Task.isCancelled { return }
             try? await Task.sleep(for: .milliseconds(100))
         }
@@ -143,6 +149,7 @@ final class PlatformLoadGate {
         running += 1
         await body()
         running -= 1
+        lastFinished = Date()
     }
 }
 

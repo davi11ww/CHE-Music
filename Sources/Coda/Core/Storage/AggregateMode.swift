@@ -244,7 +244,7 @@ final class AggregateMode: ObservableObject {
     func refresh(force: Bool = false) async {
         // 手动刷新是明确需要其他平台的信号：把错峰排程提前（仍逐个）。
         if force {
-            PluginManager.shared.kickStaggeredActivation(reason: "手动刷新", initialDelay: 0, interval: 1.5)
+            PluginManager.shared.kickStaggeredActivation(reason: "手动刷新", initialDelay: 1, interval: 4)
         }
         if let refreshTask {
             if !force || refreshTaskIsForce { await refreshTask.value; return }

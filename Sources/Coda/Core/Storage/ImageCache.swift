@@ -32,6 +32,11 @@ actor ImageCache {
         var preview: PlatformImage?
     }
     private var inflight: [String: Request] = [:]
+    /// 图片加载预算：快速滚动时几百个 cell 同时请求封面，磁盘探测/
+    /// 解码/网络齐发会挤爆 CPU 与主线程发布。内存命中不占预算；
+    /// 其余最多 6 路并发，其余排队（cell 滑走取消即退出队列）。
+    private var activeLoads = 0
+    private let maxConcurrentLoads = 6
 
     init(directory: URL = CodaPaths.imageCache, session: URLSession = .shared,
          lifetime: TimeInterval = 30 * 86_400, maximumDiskBytes: Int64 = 256 * 1_024 * 1_024,
@@ -76,6 +81,13 @@ actor ImageCache {
         // Register the complete load before its first actor hop. Recycled rows
         // requesting the same cover share disk I/O and decoding as well as HTTP.
         let task = Task<PlatformImage?, Never> { [self] in
+            while activeLoads >= maxConcurrentLoads {
+                if Task.isCancelled { return nil }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            if Task.isCancelled { return nil }
+            activeLoads += 1
+            defer { activeLoads -= 1 }
             if diskBytes == nil { try? trimDisk() }
             let resident = memory.object(forKey: url.absoluteString as NSString)
             let diskKey = Self.cacheKey(for: sourceURL)
@@ -485,7 +497,7 @@ struct DefaultCachedImagePlaceholder: View {
 
 extension CachedAsyncImage where Placeholder == DefaultCachedImagePlaceholder {
     /// Default placeholder: a quiet neutral fill with a music note.
-    init(url: URL?, animated: Bool = true) {
+    init(url: URL?, animated: Bool = false) {
         self.init(url: url, animated: animated) {
             DefaultCachedImagePlaceholder()
         }

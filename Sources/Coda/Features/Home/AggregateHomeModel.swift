@@ -66,11 +66,12 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
     func load(force: Bool, forPicks: Bool = false) async {
         DiagFlags.mark("home.load 开始 \(provider.rawValue) force=\(force) 首页开关=\(DiagFlags.homeLoad) 精选开关=\(DiagFlags.picks)")
         guard DiagFlags.homeLoad || (forPicks && DiagFlags.picks) else { return }
-        // 全局限并发 2（与音乐库/收藏共用），单平台内部模块顺序加载。
-        await PlatformLoadGate.shared.withSlot { await loadUngated(force: force) }
+        // 全局加载预算（1 平台 + 冷却，与音乐库/收藏共用），单平台
+        // 内部模块顺序加载。精选触发只跑精选需要的模块。
+        await PlatformLoadGate.shared.withSlot { await loadUngated(force: force, picksOnly: forPicks) }
     }
 
-    private func loadUngated(force: Bool) async {
+    private func loadUngated(force: Bool, picksOnly: Bool = false) async {
         // Every request below reads this platform as the current one.
         // No unstructured wrapper: a force refresh cancels the in-flight
         // load for real, and the gates keep cancelled work from
@@ -85,9 +86,11 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
             // one unresponsive burst (touch dead, animations alive).
             await loadDaily(force: force)
             await discovery.load(loggedIn: isSignedIn, force: force)
-            await loadRadars(force: force)
+            // 精选页只要歌曲/专辑/歌单：雷达与听歌模式是首页模块，
+            // 打开精选不顺带全量加载（首页加载时再补，闸门独立）。
+            if !picksOnly { await loadRadars(force: force) }
             await loadCatalog(force: force)
-            await loadScenes(force: force)
+            if !picksOnly { await loadScenes(force: force) }
             await loadSuggestions(force: force)
         }
     }
@@ -378,16 +381,15 @@ final class AggregateHomeModel: ObservableObject {
         defer { signpost.endInterval("aggregate-home-load", interval) }
         sync()
         if force {
-            PluginManager.shared.kickStaggeredActivation(reason: "首页手动刷新", initialDelay: 0, interval: 1.5)
+            PluginManager.shared.kickStaggeredActivation(reason: "首页手动刷新", initialDelay: 1, interval: 4)
         }
-        // Sliding window, not batches: at most two platforms loading,
-        // and a finished one is replaced at once instead of the whole
-        // batch waiting on its slowest member.
+        // One platform at a time (global budget in PlatformLoadGate
+        // enforces it across paths too); arrivals never stack.
         let homes = homes
         DiagFlags.mark("首页聚合加载 平台=\(homes.map(\.provider.rawValue)) force=\(force) 开关=\(DiagFlags.homeLoad)")
         await withTaskGroup(of: Void.self) { group in
             var index = 0
-            while index < min(2, homes.count) {
+            while index < min(1, homes.count) {
                 let home = homes[index]; index += 1
                 group.addTask {
                     await PlatformTimeout.run(seconds: 40, label: "\(home.provider.rawValue) 首页") {

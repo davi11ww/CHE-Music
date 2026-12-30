@@ -24,7 +24,7 @@ struct FeaturedPicksView: View {
                 let key = "\(track.artistNames)|\(track.name)".lowercased()
                 guard seen.insert(key).inserted else { continue }
                 result.append(track)
-                if result.count >= 8 { return result }
+                if result.count >= 6 { return result }
             }
         }
         return result
@@ -57,8 +57,13 @@ struct FeaturedPicksView: View {
 
     private var picksBody: some View {
         ScrollView {
+            // Lazy sections: a plain VStack built every platform's
+            // songs/albums/playlists/MV cells (and image tasks) the
+            // moment the page opened — 打开精选就卡。Sections now
+            // build as they approach the viewport.
             VStack(alignment: .leading, spacing: HomeLayout.sectionSpacing) {
                 AppTabRootTitleHeader(pageGapBelow: HomeLayout.sectionSpacing + 8)
+                PageSectionStack(spacing: HomeLayout.sectionSpacing) {
                 if !hasAnyContent {
                     // 明确的加载中/空状态，不空白。
                     VStack(spacing: 12) {
@@ -78,16 +83,16 @@ struct FeaturedPicksView: View {
                     // 歌曲 → 专辑 → MV → 歌单混合，每区标注来源平台；
                     // 每平台分区独立观察自己的 home，只重建自己区块。
                     ForEach(model.homes) { home in
-                        PicksSongsSection(home: home).equatable()
+                        PicksSongsSection(home: home).equatable().pageSection(kind: "picks-songs", estimatedHeight: 260)
                     }
                     ForEach(model.homes) { home in
-                        PicksAlbumsSection(home: home).equatable()
+                        PicksAlbumsSection(home: home).equatable().pageSection(kind: "picks-albums", estimatedHeight: 260)
                     }
                     #if os(iOS)
                     if !mvTracks.isEmpty { mvSection }
                     #endif
                     ForEach(model.homes) { home in
-                        PicksPlaylistsSection(home: home).equatable()
+                        PicksPlaylistsSection(home: home).equatable().pageSection(kind: "picks-playlists", estimatedHeight: 260)
                     }
                     if isLoadingPicks {
                         HStack(spacing: 8) {
@@ -99,6 +104,7 @@ struct FeaturedPicksView: View {
                     }
                 }
                 PlayerClearanceSpacer()
+                }
             }
             .pageHeaderTopPadding(phoneLayout.contentInset - 8)
             .appTabRootTitleLift(pageTopPadding: phoneLayout.contentInset - 8)
@@ -118,8 +124,12 @@ struct FeaturedPicksView: View {
         // 注意：自定义 pager 里四页同挂，本 panelRefresh 启动即跑，
         // 所以这里不 kick 错峰激活（进入精选的提前由 tab 切换负责）；
         // 加载只含已激活的基准平台且与首页加载合并，不拖启动。
-        .panelRefresh(key: "featured-picks:\(model.homes.map(\.id).joined(separator: "|"))") { force in
+        .panelRefresh(key: "featured-picks") { force in
+            // 打开精选不触发全平台加载：已有内容就直接展示，平台
+            // 到达后分区渐进补齐；只有没内容或下拉刷新才轻量加载
+            // 已激活平台（key 稳定，平台到达不再重跑整页加载）。
             model.sync()
+            guard force || !hasAnyContent else { return }
             await model.load(force: force, forPicks: true)
         }
         #if os(iOS)
@@ -151,12 +161,11 @@ struct FeaturedPicksView: View {
                     Button { playMV(track) } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             ZStack {
-                                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(512))
+                                CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(256), animated: false)
                                     .aspectRatio(16 / 9, contentMode: .fill)
                                     .frame(maxWidth: .infinity)
                                     .clipped()
                                 Color.black.opacity(0.18)
-                                MVCardShine()
                                 if resolvingMV == mvKey(track) {
                                     ProgressView().tint(.white)
                                 } else {
@@ -245,26 +254,6 @@ private struct SystemVideoPlayer: UIViewControllerRepresentable {
 #endif
 
 
-/// Slow light sweep across MV cards so the picks page feels alive.
-private struct MVCardShine: View {
-    @State private var swept = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        LinearGradient(colors: [.clear, .white.opacity(0.16), .clear],
-                       startPoint: .topLeading, endPoint: .bottomTrailing)
-            .offset(x: swept ? 220 : -220)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.easeInOut(duration: 4.5).repeatForever(autoreverses: true)) {
-                    swept = true
-                }
-            }
-    }
-}
-
 // MARK: - 精选分区（每平台独立观察，只发布自己区块）
 
 /// 个性化歌曲分区：日推优先，没有日推时用猜你喜欢。
@@ -283,7 +272,7 @@ private struct PicksSongsSection: View, Equatable {
             VStack(alignment: .leading, spacing: HomeLayout.songHeaderSpacing) {
                 AggregateSectionHeader(provider: home.provider,
                                        title: home.daily.isEmpty ? String(localized: "猜你喜欢") : home.dailyTitle)
-                MusicTrackPanel(tracks: Array(tracks.prefix(18)), scrollsHorizontally: true,
+                MusicTrackPanel(tracks: Array(tracks.prefix(12)), scrollsHorizontally: true,
                                 horizontalRowLimit: 3, horizontalInset: Theme.Layout.trackListInset,
                                 showsHorizontalPanel: false, showsRowSeparators: false)
             }
@@ -304,10 +293,10 @@ private struct PicksAlbumsSection: View, Equatable {
             VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
                 AggregateSectionHeader(provider: home.provider,
                                        title: String(localized: "新碟上架"))
-                HomeCoverShelf(items: Array(home.albums.prefix(12)),
+                HomeCoverShelf(items: Array(home.albums.prefix(8)),
                                cardWidth: HomeLayout.coverSize) { album in
                     NavigationLink(value: Destination.album(album.id)) {
-                        CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384), title: album.name,
+                        CoverCardBody(coverURL: album.picUrl?.resizedImageURL(256), title: album.name,
                                       subtitle: album.artistName, size: HomeLayout.coverSize,
                                       cornerRadius: HomeLayout.coverCornerRadius, reservesTitleSpace: true)
                     }
@@ -332,7 +321,7 @@ private struct PicksPlaylistsSection: View, Equatable {
             VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
                 AggregateSectionHeader(provider: home.provider,
                                        title: String(localized: "为你精选的歌单"))
-                HomeCoverShelf(items: Array(home.featuredPlaylists.prefix(12)),
+                HomeCoverShelf(items: Array(home.featuredPlaylists.prefix(8)),
                                cardWidth: HomeLayout.coverSize) { playlist in
                     NavigationLink(value: Destination.playlist(playlist.id)) {
                         PlaylistCoverCard(playlist: playlist, size: HomeLayout.coverSize,
