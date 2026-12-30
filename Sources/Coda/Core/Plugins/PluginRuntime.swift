@@ -135,7 +135,11 @@ final class PluginRuntime: @unchecked Sendable {
     private let queue: DispatchQueue
     private let session: URLSession
     private var context: JSContext?
+    /// Guarded by `callsLock`, not the plugin queue: timeouts and
+    /// cancellation must settle a call even when the queue itself is
+    /// blocked inside synchronous JavaScript.
     private var calls: [Int: (Result<JSONValue, PluginError>) -> Void] = [:]
+    private let callsLock = OSAllocatedUnfairLock()
     private var nextCall = 1
     private let registrationsLock = OSAllocatedUnfairLock<[String: PluginSourceRegistration]>(initialState: [:])
     private var files: [String: URL] = [:]
@@ -212,13 +216,14 @@ final class PluginRuntime: @unchecked Sendable {
 
     /// Runs the plugin's clean-up and releases the context.
     func stop() {
+        // Settle pending calls first, off-queue: if the queue is stuck
+        // in JavaScript, callers still get their failure at once.
+        let pending = callsLock.withLock { let all = calls; calls.removeAll(); return all }
+        for (_, finish) in pending { finish(.failure(.notRunning)) }
         queue.async { [self] in
             guard !isClosed else { return }
             if let context { context.objectForKeyedSubscript("__coda_deactivate__")?.call(withArguments: []) }
             isClosed = true
-            let pending = calls
-            calls.removeAll()
-            for (_, finish) in pending { finish(.failure(.notRunning)) }
             context = nil
             for url in files.values { url.stopAccessingSecurityScopedResource() }
             files.removeAll()
@@ -250,33 +255,59 @@ final class PluginRuntime: @unchecked Sendable {
     }
 
     /// Starts a call on the queue and waits for the plugin to settle it.
+    /// The timeout races from a global queue, never the plugin's serial
+    /// queue: a synchronous JS hang blocks that queue, so a timeout
+    /// scheduled on it would fire only after the hang ended — i.e.
+    /// never, from the caller's point of view. Cancellation likewise
+    /// settles off-queue. A late JS settle after either is a no-op.
     private func run(timeout: TimeInterval, _ start: @escaping (Int) throws -> Void) async throws -> JSONValue {
         let box = CallBox()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<JSONValue, Error>) in
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) { [weak self] in
+                    if let id = box.expire() { self?.finish(id, .failure(.timedOut)) }
+                }
                 queue.async { [self] in
                     let id = nextCall
                     nextCall += 1
-                    box.id = id
-                    calls[id] = { result in continuation.resume(with: result.mapError { $0 as Error }) }
+                    callsLock.withLock {
+                        calls[id] = { result in continuation.resume(with: result.mapError { $0 as Error }) }
+                    }
+                    switch box.register(id) {
+                    case .cancelled:
+                        finish(id, .failure(.host("cancelled", "cancelled"))); return
+                    case .expired:
+                        finish(id, .failure(.timedOut)); return
+                    case .live: break
+                    }
                     do { try start(id) } catch {
                         finish(id, .failure(error as? PluginError ?? .host("script", error.localizedDescription)))
-                        return
                     }
-                    queue.asyncAfter(deadline: .now() + timeout) { [weak self] in self?.finish(id, .failure(.timedOut)) }
                 }
             }
         } onCancel: {
-            queue.async { [weak self] in
-                if let id = box.id { self?.finish(id, .failure(.host("cancelled", "cancelled"))) }
-            }
+            if let id = box.cancel() { finish(id, .failure(.host("cancelled", "cancelled"))) }
         }
     }
 
-    private final class CallBox: @unchecked Sendable { var id: Int? }
+    /// Call identity shared between the plugin queue (registers it),
+    /// the timeout queue and cancellation (may arrive before the call
+    /// even reaches the head of a blocked queue).
+    private final class CallBox: @unchecked Sendable {
+        enum State { case live, cancelled, expired }
+        private let lock = OSAllocatedUnfairLock()
+        private var _id: Int?
+        private var state: State = .live
+        func register(_ id: Int) -> State { lock.withLock { _id = id; return state } }
+        /// Returns the id to settle now, or nil if registration will.
+        func cancel() -> Int? { lock.withLock { if state == .live { state = .cancelled }; return _id } }
+        /// Returns the id to settle now, or nil if registration will.
+        func expire() -> Int? { lock.withLock { if state == .live { state = .expired }; return _id } }
+    }
 
     private func finish(_ id: Int, _ result: Result<JSONValue, PluginError>) {
-        calls.removeValue(forKey: id)?(result)
+        let callback = callsLock.withLock { calls.removeValue(forKey: id) }
+        callback?(result)
     }
 
     private func takeException(_ context: JSContext) -> String? {
@@ -330,7 +361,8 @@ final class PluginRuntime: @unchecked Sendable {
             guard let self else { return }
             if ok {
                 let text = value.toString() ?? "null"
-                guard let callback = self.calls.removeValue(forKey: id) else { return }
+                let callback = self.callsLock.withLock { self.calls.removeValue(forKey: id) }
+                guard let callback else { return }
                 DispatchQueue.global(qos: .userInitiated).async {
                     let decoded = (try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))) ?? .null
                     callback(.success(decoded))

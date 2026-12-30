@@ -97,14 +97,28 @@ private struct PanelRefreshModifier: ViewModifier {
     /// the new pass is skipped and the cancelled one discards its results.
     @MainActor private final class Inflight {
         var task: Task<Void, Never>?
+        var isForce = false
+        var generation = 0
     }
 
-    private func run() async {
-        if let previous = inflight.task { await previous.value }
+    /// Plain passes join the work in flight; a force pass (pull to
+    /// refresh) joins an in-flight force pass and cancels a plain one
+    /// instead of running a second copy beside it.
+    @MainActor
+    private func run(force: Bool = false) async {
+        if let previous = inflight.task {
+            if !force || inflight.isForce { await previous.value; return }
+            previous.cancel()
+            await previous.value
+        }
         guard !Task.isCancelled else { return }
-        let work = Task { await action(false) }
+        inflight.generation += 1
+        let generation = inflight.generation
+        let work = Task { await action(force) }
         inflight.task = work
+        inflight.isForce = force
         await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+        if inflight.generation == generation { inflight.task = nil; inflight.isForce = false }
     }
     let action: (Bool) async -> Void
 
@@ -114,7 +128,7 @@ private struct PanelRefreshModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .refreshable { await action(true) }
+            .refreshable { await run(force: true) }
             .onReceive(NotificationCenter.default.publisher(for: .panelDataChanged)) { _ in revision += 1 }
             .task(id: context) {
                 guard phase == .active else { return }

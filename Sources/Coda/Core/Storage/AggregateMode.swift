@@ -26,6 +26,9 @@ final class AggregateMode: ObservableObject {
     /// platforms for playback, home shelves, the library and search results.
     @Published private(set) var order: [MusicProvider]
     private var gates: [MusicProvider: PanelRefreshGate] = [:]
+    private var refreshTask: Task<Void, Never>?
+    private var refreshTaskIsForce = false
+    private var refreshGeneration = 0
     private var pendingLikes: Set<Int> = []
     private var account: AccountStore { .shared }
     private var manager: MusicAccountManager { .shared }
@@ -214,14 +217,39 @@ final class AggregateMode: ObservableObject {
     /// back the rest. Plugin platforms run their JavaScript on the main
     /// actor, so firing all eight at once saturates the main thread and
     /// the whole page freezes while they answer.
+    /// Coalesced like the home load: plain joins in-flight, force
+    /// joins an in-flight force and cancels a plain one.
     func refresh(force: Bool = false) async {
+        if let refreshTask {
+            if !force || refreshTaskIsForce { await refreshTask.value; return }
+            refreshTask.cancel()
+            await refreshTask.value
+        }
+        refreshGeneration += 1
+        let generation = refreshGeneration
+        let task = Task { await performRefresh(force: force) }
+        refreshTask = task
+        refreshTaskIsForce = force
+        await task.value
+        if refreshGeneration == generation { refreshTask = nil; refreshTaskIsForce = false }
+    }
+
+    private func performRefresh(force: Bool) async {
         manager.restoreInactiveSessions()
         let active = providers.filter { $0 != account.provider }
         for provider in libraries.keys where !active.contains(provider) { libraries[provider] = nil }
-        for batch in stride(from: 0, to: active.count, by: 3) {
-            let slice = Array(active[batch..<min(batch + 3, active.count)])
-            await withTaskGroup(of: Void.self) { group in
-                for provider in slice { group.addTask { await self.load(provider, force: force) } }
+        // Sliding window of three; a slow platform never holds back
+        // the ones behind it.
+        await withTaskGroup(of: Void.self) { group in
+            var index = 0
+            while index < min(3, active.count) {
+                let provider = active[index]; index += 1
+                group.addTask { await self.load(provider, force: force) }
+            }
+            while await group.next() != nil {
+                guard index < active.count, !Task.isCancelled else { continue }
+                let provider = active[index]; index += 1
+                group.addTask { await self.load(provider, force: force) }
             }
         }
     }

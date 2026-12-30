@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// A tall editorial card: a cover whose lower edge melts into a text area.
@@ -16,7 +17,10 @@ struct FeaturedCard: View {
     /// Apple Music editorial-card style. The rest stay still.
     var animated = false
     @State private var flowing = false
+    @State private var tabVisible = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.tabVisibility) private var tabVisibility
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
@@ -27,11 +31,13 @@ struct FeaturedCard: View {
         }
         .frame(width: Self.width, height: Self.height)
         .modifier(FeaturedCardSurface(animated: animated))
-        .onAppear {
-            guard animated, !reduceMotion else { return }
-            withAnimation(.easeInOut(duration: 9).repeatForever(autoreverses: true)) {
-                flowing = true
-            }
+        .onAppear { startFlowing() }
+        .onDisappear { stopFlowing() }
+        .onChange(of: scenePhase) { _ in startFlowing() }
+        .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { visible in
+            guard tabVisible != visible else { return }
+            tabVisible = visible
+            if visible { startFlowing() } else { stopFlowing() }
         }
         // Kept outside the flattened card surface so hover fade never re-rasterizes the card bitmap.
         .overlay(alignment: .topTrailing) {
@@ -51,6 +57,23 @@ struct FeaturedCard: View {
         .contentShape(RoundedRectangle(cornerRadius: Theme.Radius.cover, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(provider.name)，\(headline)，\(detail)")
+    }
+
+    private func startFlowing() {
+        guard animated, !reduceMotion, tabVisible, scenePhase == .active, !flowing else { return }
+        withAnimation(.easeInOut(duration: 9).repeatForever(autoreverses: true)) {
+            flowing = true
+        }
+    }
+
+    /// Actually end the repeat-forever animation: resetting the state
+    /// inside a no-animation transaction removes the layer animation
+    /// instead of leaving it running on a mounted-but-hidden tab.
+    private func stopFlowing() {
+        guard flowing else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { flowing = false }
     }
 
     private var flowShapes: some View {

@@ -61,26 +61,24 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         provider.homeDiscoverySlots.filter { !provider.showsSongRows($0) && $0 != .radios }
     }
 
-    /// Not cancelled by the page that asked for it: a page that restarts its load
-    /// while the accounts settle would otherwise drop requests already under way,
-    /// and the gates would turn the second attempt away.
     func load(force: Bool) async {
         // Every request below reads this platform as the current one.
+        // No unstructured wrapper: a force refresh cancels the in-flight
+        // load for real, and the gates keep cancelled work from
+        // committing or marking itself fresh.
         await MusicProviderContext.scope(provider) {
-            await Task {
-                // Featured-row data first, the rest after: firing every
+            // Featured-row data first, the rest after: firing every
                 // module of every platform at once floods the main actor
                 // with plugin replies and image work until taps stop
                 // landing and the featured cards sit blank.
-                async let songs: Void = loadDaily(force: force)
-                async let shelves: Void = discovery.load(loggedIn: isSignedIn, force: force)
-                async let radar: Void = loadRadars(force: force)
-                _ = await (songs, shelves, radar)
-                async let catalog: Void = loadCatalog(force: force)
-                async let modes: Void = loadScenes(force: force)
-                _ = await (catalog, modes)
-                await loadSuggestions(force: force)
-            }.value
+            async let songs: Void = loadDaily(force: force)
+            async let shelves: Void = discovery.load(loggedIn: isSignedIn, force: force)
+            async let radar: Void = loadRadars(force: force)
+            _ = await (songs, shelves, radar)
+            async let catalog: Void = loadCatalog(force: force)
+            async let modes: Void = loadScenes(force: force)
+            _ = await (catalog, modes)
+            await loadSuggestions(force: force)
         }
     }
 
@@ -292,6 +290,9 @@ final class AggregateHomeModel: ObservableObject {
     private var cachedFeatureSlots: [AggregateFeatureSlot]?
     var cachedAmbientCoverURLs: [URL]?
     private var libraryObservation: AnyCancellable?
+    private var loadTask: Task<Void, Never>?
+    private var loadTaskIsForce = false
+    private var loadGeneration = 0
 
     private init() {
         // A card may borrow its cover from the account's playlists, which arrive after the page.
@@ -336,18 +337,44 @@ final class AggregateHomeModel: ObservableObject {
 
     func home(of provider: MusicProvider) -> AggregateProviderHome? { homes.first { $0.provider == provider } }
 
+    /// Coalesced: a plain load joins the one in flight, a force load
+    /// joins an in-flight force load and cancels a plain one. Without
+    /// this, pull-to-refresh during the launch load doubled every
+    /// platform request.
     func load(force: Bool) async {
+        if let loadTask {
+            if !force || loadTaskIsForce { await loadTask.value; return }
+            loadTask.cancel()
+            await loadTask.value
+        }
+        loadGeneration += 1
+        let generation = loadGeneration
+        let task = Task { await performLoad(force: force) }
+        loadTask = task
+        loadTaskIsForce = force
+        await task.value
+        if loadGeneration == generation { loadTask = nil; loadTaskIsForce = false }
+    }
+
+    private func performLoad(force: Bool) async {
         let signpost = OSSignposter(subsystem: "wow.caicai.coda", category: "home-load")
         let interval = signpost.beginInterval("aggregate-home-load")
         defer { signpost.endInterval("aggregate-home-load", interval) }
         sync()
-        // A few platforms at a time: plugin JavaScript runs on the main
-        // actor, and eight platforms loading every module at once
-        // saturates it — the page freezes and covers never land.
-        for batch in stride(from: 0, to: homes.count, by: 2) {
-            let slice = Array(homes[batch..<min(batch + 2, homes.count)])
-            await withTaskGroup(of: Void.self) { group in
-                for home in slice { group.addTask { await home.load(force: force) } }
+        // Sliding window, not batches: at most two platforms loading,
+        // and a finished one is replaced at once instead of the whole
+        // batch waiting on its slowest member.
+        let homes = homes
+        await withTaskGroup(of: Void.self) { group in
+            var index = 0
+            while index < min(2, homes.count) {
+                let home = homes[index]; index += 1
+                group.addTask { await home.load(force: force) }
+            }
+            while await group.next() != nil {
+                guard index < homes.count, !Task.isCancelled else { continue }
+                let home = homes[index]; index += 1
+                group.addTask { await home.load(force: force) }
             }
         }
     }
