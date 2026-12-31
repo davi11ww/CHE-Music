@@ -789,7 +789,7 @@ final class LyricsFrameRateProbe {
 
     private static var isScreenCaptured: Bool {
         #if os(iOS)
-        return ScreenCaptureMonitor.shared.isCaptured
+        return MainActor.assumeIsolated { ScreenCaptureMonitor.shared.isCaptured }
         #else
         return false
         #endif

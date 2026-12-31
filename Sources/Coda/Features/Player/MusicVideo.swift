@@ -243,7 +243,7 @@ final class MusicVideoModel: ObservableObject {
                 return
             }
             let full = await MusicVideoLookup.fullLengthOnlyLookup(for: track)
-            guard let self, !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return }
             self.secondChanceTasks[trackKey] = nil
             self.secondChanceInFlightFor = nil
             guard self.currentTrack.map(Self.key) == trackKey else { return }
