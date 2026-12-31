@@ -491,7 +491,7 @@ struct LyricsVocalControl: View {
     /// `resetToken` and cancels the adjustment). Declared before
     /// `onInteraction` so existing trailing-closure call sites keep binding
     /// to `onInteraction`.
-    var onAdjustingChange: (Bool) -> Void = {}
+    var onAdjustingChange: (Bool) -> Void = { _ in }
     var onInteraction: () -> Void = {}
 
     // 0.40 s sits in the requested 0.35–0.45 s window.
