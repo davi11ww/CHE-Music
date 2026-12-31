@@ -30,6 +30,9 @@ struct KTVFluidBackdrop: View {
     let colors: ArtworkColors
     let artworkKey: String?
     let active: Bool
+    /// Playback state drives the pause decay: pausing eases the glow drift
+    /// to rest over ~2 s instead of freezing mid-orbit or drifting on.
+    var playing: Bool = true
     let reduceMotion: Bool
     @ObservedObject private var capture = ScreenCaptureMonitor.shared
 
@@ -38,6 +41,7 @@ struct KTVFluidBackdrop: View {
         KTVFluidLayerRepresentable(
             palette: palette,
             active: active,
+            playing: playing,
             captureActive: capture.isCaptured,
             reduceMotion: reduceMotion
         )
@@ -112,17 +116,20 @@ struct KTVFluidPalette {
 private struct KTVFluidLayerRepresentable: UIViewRepresentable {
     let palette: KTVFluidPalette
     let active: Bool
+    let playing: Bool
     let captureActive: Bool
     let reduceMotion: Bool
 
     func makeUIView(context: Context) -> KTVFluidLayerView {
         let view = KTVFluidLayerView()
-        view.apply(palette: palette, active: active, captureActive: captureActive, reduceMotion: reduceMotion)
+        view.apply(palette: palette, active: active, playing: playing,
+                   captureActive: captureActive, reduceMotion: reduceMotion)
         return view
     }
 
     func updateUIView(_ uiView: KTVFluidLayerView, context: Context) {
-        uiView.apply(palette: palette, active: active, captureActive: captureActive, reduceMotion: reduceMotion)
+        uiView.apply(palette: palette, active: active, playing: playing,
+                     captureActive: captureActive, reduceMotion: reduceMotion)
     }
 
     static func dismantleUIView(_ uiView: KTVFluidLayerView, coordinator: ()) {
@@ -140,7 +147,14 @@ private final class KTVFluidLayerView: UIView {
     private var lastActive: Bool?
     private var lastPalette: KTVFluidPalette?
     private var lastActiveFlag = true
+    private var lastPlayingFlag = true
     private var lastCaptureFlag = false
+    /// Current drift speed (0...1) and its decay/ramp driver. The timer
+    /// exists only during the ~2 s pause exhale or ~1 s resume ramp.
+    private var driftSpeed: Float = 1
+    private var driftTimer: Timer?
+    private var driftTarget: Float = 1
+    private var lastDriftTick: CFTimeInterval = 0
     private var lastReduceMotionFlag = false
     private var needsAnimationRebuild = false
 
@@ -257,9 +271,11 @@ private final class KTVFluidLayerView: UIView {
 
     // MARK: Apply
 
-    func apply(palette: KTVFluidPalette, active: Bool, captureActive: Bool, reduceMotion: Bool) {
+    func apply(palette: KTVFluidPalette, active: Bool, playing: Bool,
+               captureActive: Bool, reduceMotion: Bool) {
         lastPalette = palette
         lastActiveFlag = active
+        lastPlayingFlag = playing
         lastCaptureFlag = captureActive
         lastReduceMotionFlag = reduceMotion
         isHidden = !active
@@ -305,10 +321,21 @@ private final class KTVFluidLayerView: UIView {
 
         // Freeze (not delete) when capture is active or Reduce Motion is on;
         // this keeps the glow composition visible but stops all CA motion.
-        let shouldAnimate = active && !reduceMotion
-        let speed: Float = shouldAnimate ? (captureActive ? 0 : 1) : 0
-        for blob in blobs {
-            CALayerPhaseSpeed.setSpeed(speed, on: blob)
+        // A plain pause instead decays: drift speed eases exponentially to
+        // rest (tau 0.7 s, settled in ~2 s) and ramps back on resume, so
+        // the background exhales with the music rather than snapping.
+        let hardStop = !active || reduceMotion || captureActive
+        let target: Float = hardStop ? 0 : (lastPlayingFlag ? 1 : 0)
+        if hardStop {
+            stopDriftTimer()
+            driftSpeed = 0
+            driftTarget = 0
+            for blob in blobs {
+                CALayerPhaseSpeed.setSpeed(0, on: blob)
+            }
+        } else if abs(driftSpeed - target) > 0.001 || driftTarget != target {
+            driftTarget = target
+            startDriftTimer()
         }
 
         if lastCaptureApplied != captureActive {
@@ -373,7 +400,42 @@ private final class KTVFluidLayerView: UIView {
         CATransaction.commit()
     }
 
+    private func startDriftTimer() {
+        guard driftTimer == nil else { return }
+        lastDriftTick = CACurrentMediaTime()
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.driftTick() }
+        }
+        timer.tolerance = 0.004
+        RunLoop.main.add(timer, forMode: .common)
+        driftTimer = timer
+    }
+
+    private func stopDriftTimer() {
+        driftTimer?.invalidate()
+        driftTimer = nil
+    }
+
+    private func driftTick() {
+        let now = CACurrentMediaTime()
+        let dt = min(max(now - lastDriftTick, 0), 0.1)
+        lastDriftTick = now
+        // Pause: exponential decay (tau 0.7 s). Resume: faster ease-in
+        // (tau 0.35 s) so the backdrop feels awake with the first beat.
+        let tau = driftTarget > driftSpeed ? 0.35 : 0.7
+        let blend = Float(1 - exp(-dt / tau))
+        driftSpeed += (driftTarget - driftSpeed) * blend
+        if abs(driftSpeed - driftTarget) < 0.01 {
+            driftSpeed = driftTarget
+            stopDriftTimer()
+        }
+        for blob in blobs {
+            CALayerPhaseSpeed.setSpeed(driftSpeed, on: blob)
+        }
+    }
+
     func teardown() {
+        stopDriftTimer()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for blob in blobs {

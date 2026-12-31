@@ -426,6 +426,7 @@ struct NowPlayingView: View {
                     colors: colors,
                     artworkKey: currentArtworkURL?.absoluteString,
                     active: player.showNowPlaying && scenePhase == .active,
+                    playing: player.isPlaying,
                     reduceMotion: reducePlayerMotion
                 )
                 .frame(width: size.width, height: size.height)
@@ -483,10 +484,15 @@ struct NowPlayingView: View {
             // flows instead of sitting static — gentle, never beat-led.
             // Scale only, no offset: translating the layer uncovered
             // a strip at the opposite edge.
-            .scaleEffect(ambientDrift && !reducePlayerMotion ? 1.06 : 1)
+            // Pause decay: the breathing drift eases back to rest over
+            // ~2.4 s instead of snapping or drifting on while paused;
+            // resuming restarts the slow repeat-forever breathing.
+            .scaleEffect(ambientDrift && player.isPlaying && !reducePlayerMotion ? 1.06 : 1)
             .animation(reducePlayerMotion ? nil
-                : .easeInOut(duration: 9).repeatForever(autoreverses: true),
-                       value: ambientDrift)
+                : player.isPlaying
+                    ? .easeInOut(duration: 9).repeatForever(autoreverses: true)
+                    : .easeOut(duration: 2.4),
+                       value: ambientDrift && player.isPlaying)
             .onAppear { ambientDrift = true }
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -736,7 +742,7 @@ struct NowPlayingView: View {
         return VStack(spacing: 0) {
             controlLayer(animated: animated, offset: 180, showDelay: 0.025, hideDelay: 0.075) {
                 NowPlayingScrubber(showsRemainingTime: true, rowHeight: metrics.progressHeight,
-                                   trackHeight: metrics.trackHeight)
+                                   trackHeight: metrics.trackHeight, accentColors: colors)
             }
             Color.clear.frame(height: metrics.progressGap)
             // KTV moves transport to the right-hand rail; the bottom
@@ -1136,7 +1142,8 @@ struct NowPlayingView: View {
             let pausedInset = expanded && !player.isPlaying ? frame.width * (1 - 0.74) / 2 : 0
             let displayedFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
             let motionReady = motionCover.isReady(for: player.currentTrack)
-            NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: player.isPlaying)
+            NowPlayingPortraitArtwork(image: artworkImage, artworkID: player.currentTrack?.album.picUrl,
+                                      isArtworkPage: expanded, isPlaying: player.isPlaying)
                 .frame(width: displayedFrame.width, height: displayedFrame.height)
                 .position(x: displayedFrame.midX, y: displayedFrame.midY)
                 .animation(PortraitPageMotion.artwork(reduced: reducePlayerMotion), value: expanded)
@@ -1976,7 +1983,7 @@ struct NowPlayingView: View {
                     .frame(height: plan.metadataHeight)
                     .padding(.bottom, plan.metadataGap)
                 NowPlayingScrubber(showsRemainingTime: true, rowHeight: plan.progressHeight,
-                                   trackHeight: trackHeight)
+                                   trackHeight: trackHeight, accentColors: colors)
                     .padding(.bottom, plan.progressGap)
                 PlayerTransportControls(width: controlsWidth, height: plan.transportHeight,
                                         maxGlyphScale: plan.scale)
@@ -2047,7 +2054,7 @@ struct NowPlayingView: View {
                                        onAddToPlaylist: togglePlaylistPanel)
             }
             NowPlayingScrubber(showsRemainingTime: true, rowHeight: metrics.progressHeight,
-                               trackHeight: metrics.trackHeight)
+                               trackHeight: metrics.trackHeight, accentColors: colors)
                 .frame(width: width)
             PlayerTransportControls(width: width)
             volumeControl(rowHeight: metrics.volumeHeight, trackHeight: metrics.trackHeight)
@@ -2130,14 +2137,24 @@ struct NowPlayingView: View {
                         .foregroundStyle(.white.opacity(0.3))
                 )
             if let artworkImage {
+                // Track-change morph: the incoming cover springs in from a
+                // slightly larger, softer state while the outgoing one
+                // shrinks and fades, so a skip reads as one cover morphing
+                // into the next instead of a hard swap.
                 Image(platformImage: artworkImage)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
-                    .transition(.opacity)
+                    .id(player.currentTrack?.album.picUrl ?? "no-artwork")
+                    .transition(.asymmetric(
+                        insertion: .scale(scale: 1.07).combined(with: .opacity),
+                        removal: .scale(scale: 0.94).combined(with: .opacity)))
             }
         }
         .modifier(PlayerArtworkFrame(size: size, style: .detail, cornerRadius: cornerRadius))
         .shadow(color: .black.opacity(0.45), radius: 36, y: 18)
+        .animation(reducePlayerMotion ? nil
+                   : .spring(response: 0.55, dampingFraction: 0.82),
+                   value: player.currentTrack?.album.picUrl)
         .animation(.easeIn(duration: 0.25), value: artworkImage != nil)
         .scaleEffect(player.isPlaying ? 1 : 0.95)
         .animation(AppAnimation.bouncy, value: player.isPlaying)
@@ -2893,6 +2910,8 @@ struct NowPlayingScrubber: View {
     var rowHeight: CGFloat = 44
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
     var tint: Color = .white
+    /// Cover-derived colours for the progress fill; nil keeps the white fill.
+    var accentColors: ArtworkColors? = nil
     var showsQualityControl = true
     var alignsWithTrackSummary = false
     @EnvironmentObject private var player: PlayerService
@@ -2975,7 +2994,11 @@ struct NowPlayingScrubber: View {
 
     private func scrubber(fraction: Double, elapsed: TimeInterval, size: CGSize) -> some View {
         VStack(spacing: 5) {
-            PlayerSlider(fraction: fraction, fillColor: tint,
+            PlayerSlider(fraction: fraction, fillColor: accentColors?.accent ?? tint,
+                         fillGradient: accentColors.map {
+                             LinearGradient(colors: [$0.accent, $0.accentSecondary],
+                                            startPoint: .leading, endPoint: .trailing)
+                         },
                          trackColor: tint.opacity(NowPlayingSliderStyle.trackOpacity),
                          trackHeight: trackHeight, onChanged: { value in
                 guard !cancelledDuringGesture else { return }
@@ -3003,6 +3026,7 @@ struct NowPlayingScrubber: View {
                 cancelledDuringGesture = false
             })
             .frame(height: 24)
+            .animation(.easeInOut(duration: 0.6), value: accentColors)
             // The dock title is centered 9.5pt above the summary's midpoint.
             .offset(y: alignsWithTrackSummary ? -(16 + 3) / 2 : 0)
 

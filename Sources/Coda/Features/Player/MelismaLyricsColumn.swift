@@ -156,6 +156,14 @@ struct MelismaLyricsColumn: View {
             config.effects.topEdgeFadeFraction = 0.10
             config.effects.bottomEdgeFadeFraction = 0.16
         }
+        if !overlayStyle {
+            // Current-line glow: lift MelismaKit's long-syllable emphasis
+            // glow to its exposure cap with a wider reach so the sung line
+            // carries a visible halo on the fluid backdrop. The KTV overlay
+            // keeps the gentler values above (bright MV footage saturates).
+            config.effects.glowExposure = 6
+            config.effects.glowRadiusScale = 1.25
+        }
         config.effects.wordFadeWidth = 0.8
         config.effects.inactiveRowScale = 0.985
         config.layout.interludeDotScale = 1.2

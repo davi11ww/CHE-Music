@@ -9,6 +9,8 @@ struct NowPlayingPortraitArtwork: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let image: PlatformImage?
+    /// Cover identity for the track-change morph; nil disables it.
+    var artworkID: String? = nil
     let isArtworkPage: Bool
     let isPlaying: Bool
 
@@ -21,9 +23,16 @@ struct NowPlayingPortraitArtwork: View {
         Rectangle().fill(.white.opacity(0.06))
             .overlay {
                 if let image {
+                    // Track-change morph, matching the split-layout artwork:
+                    // incoming cover springs down from slightly oversized
+                    // while the outgoing shrinks away under it.
                     Image(platformImage: image)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
+                        .id(artworkID ?? "no-artwork")
+                        .transition(.asymmetric(
+                            insertion: .scale(scale: 1.07).combined(with: .opacity),
+                            removal: .scale(scale: 0.94).combined(with: .opacity)))
                 } else {
                     Image(systemName: "music.note")
                         .font(.system(size: 48, weight: .light))
@@ -32,6 +41,9 @@ struct NowPlayingPortraitArtwork: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .animation(reduceMotion ? nil
+                   : .spring(response: 0.55, dampingFraction: 0.82),
+                   value: artworkID)
         .scaleEffect(bounceScale)
         .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowOffset)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isPlaying)

@@ -1,11 +1,45 @@
 import CoreGraphics
 import SwiftUI
+#if os(iOS)
+import UIKit
+#else
+import AppKit
+#endif
 
 /// Dominant-color extraction for artwork-driven backgrounds
 /// (kaset's ColorExtractor approach: tiny bitmap, saturation-weighted averages).
 struct ArtworkColors: Equatable {
     var primary: Color
     var secondary: Color
+
+    /// Cover-derived accent bright enough to read as a progress fill on the
+    /// dark player backdrop. The extracted primaries are clamped dark
+    /// (brightness <= 0.5) for backgrounds; lift brightness while keeping
+    /// hue, and fall back toward white for near-grey covers so the fill
+    /// never turns muddy.
+    var accent: Color { Self.lifted(primary) }
+    var accentSecondary: Color { Self.lifted(secondary, hueShift: 0.04) }
+
+    private static func lifted(_ color: Color, hueShift: CGFloat = 0) -> Color {
+        var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        #if os(iOS)
+        let ok = UIColor(color).getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+        #else
+        let ok: Bool
+        if let rgb = NSColor(color).usingColorSpace(.sRGB) {
+            rgb.getHue(&h, saturation: &s, brightness: &b, alpha: &a)
+            ok = true
+        } else {
+            ok = false
+        }
+        #endif
+        guard ok, h.isFinite, s.isFinite, b.isFinite else { return .white }
+        if s < 0.10 { return Color(white: 0.96) }
+        let hue = (h + hueShift).truncatingRemainder(dividingBy: 1)
+        return Color(hue: hue < 0 ? hue + 1 : hue,
+                     saturation: min(max(s, 0.42), 0.82),
+                     brightness: min(max(b * 1.9, 0.82), 1.0))
+    }
 
     static let fallback = ArtworkColors(
         primary: Color(red: 0.16, green: 0.16, blue: 0.20),
