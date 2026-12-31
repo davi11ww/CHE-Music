@@ -98,7 +98,10 @@ final class HomeDiscoveryModel: ObservableObject {
         // alone fanned out to four requests) stacked their replies'
         // conversion/registration on the main actor in one burst.
         var failures = Set<Slot>()
-        for slot in slots where server[slot] == nil {
+        // 专属精选只依赖 playlists slot：fallback 时它排第一，不等
+        // trending/regional 等歌曲模块串行跑完（每块还有 150ms 让位）。
+        let fallbackOrder = slots.filter { $0 == .playlists } + slots.filter { $0 != .playlists }
+        for slot in fallbackOrder where server[slot] == nil {
             guard !Task.isCancelled, request == token,
                   binding == MusicProviderContext.shared.authenticationKey else { return }
             let content: Content?

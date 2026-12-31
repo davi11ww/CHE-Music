@@ -247,19 +247,28 @@ private struct LoopingFeaturedScroll: View {
     /// the viewport so card bodies never decode images mid-scroll. Runs only
     /// while the card row is actually visible in the foreground.
     private func preloadCovers() async {
-        let urls = Array(slots.compactMap { $0.feature?.coverURL }.prefix(18))
+        // 去重 + 上限 12（首屏约 2 张 + 循环邻近几张足够）：旧版 18 张
+        // 4 并发与可见卡片、封面墙、极光共抢 ImageCache 的 4 个解码名额，
+        // 首屏封面反而排在屏外预取后面。首批 4 张（可见区）全速，
+        // 其余 2 并发 + 60ms 错峰，不堵首屏解码与数据加载。
+        var seen = Set<String>()
+        let urls = Array(slots.compactMap { $0.feature?.coverURL }
+            .filter { seen.insert($0.absoluteString).inserted }
+            .prefix(12))
         guard !urls.isEmpty else { return }
-        // Four at a time: serial preloading left later cards decoding
-        // on screen; unbounded would fight the home data load.
         var index = 0
         while index < urls.count {
             if Task.isCancelled { return }
-            let batch = Array(urls[index..<min(index + 4, urls.count)])
+            let batchSize = index == 0 ? 4 : 2
+            let batch = Array(urls[index..<min(index + batchSize, urls.count)])
             index += batch.count
             await withTaskGroup(of: Void.self) { group in
                 for url in batch where ImageCache.shared.cachedImage(for: url) == nil {
                     group.addTask { _ = await ImageCache.shared.image(for: url) }
                 }
+            }
+            if index < urls.count {
+                try? await Task.sleep(for: .milliseconds(60))
             }
         }
     }
@@ -358,6 +367,10 @@ private struct LoopingFeaturedCarousel: UIViewRepresentable {
         private var captureActiveNow = false
         private var allReady = false
         private var lastSlotContentKey = ""
+        /// 每槽位上次渲染的内容签名：平台逐个到达时只重绘变化槽位的
+        /// 三份副本，不再整排 36 个 hosting controller 一起换 rootView
+        /// （每次换 root 都触发卡片 body + 封面任务重建，堵首屏帧）。
+        private var lastTileKeys: [String] = []
         private var lastInset: CGFloat = -1
         private var lastLoggedCapture: Bool?
         private var fadePlayed = false
@@ -421,6 +434,8 @@ private struct LoopingFeaturedCarousel: UIViewRepresentable {
             if slotCountInControllers != perSequence * 3 {
                 tearDownControllers()
                 enteredIndices = []
+                lastTileKeys = []
+                lastSlotContentKey = ""
                 slotCountInControllers = perSequence * 3
                 didCenterInitial = false
                 guard let parent = parentVC ?? container.codaParentViewController else { return }
@@ -436,16 +451,25 @@ private struct LoopingFeaturedCarousel: UIViewRepresentable {
                 }
             }
 
-            // Re-render SwiftUI card roots ONLY when content signature changes,
-            // never on CADisplayLink ticks or contentOffset changes.
-            let contentKey = slots.map { slot -> String in
+            // Re-render SwiftUI card roots ONLY for tiles whose signature
+            // changed, never on CADisplayLink ticks or contentOffset
+            // changes. 冷启动平台逐个到达时，旧版任一卡变化就整排
+            // 3×perSequence 个 rootView 全换；现在只换变化槽位的三份副本。
+            let tileKeys = (0..<perSequence).map { i -> String in
+                guard !slots.isEmpty else { return "empty" }
+                let slot = slots[i % slots.count]
                 if let f = slot.feature { return "\(slot.id)#\(f.coverURL?.absoluteString ?? "")#\(f.headline)" }
                 return "\(slot.id)#placeholder"
-            }.joined(separator: "|") + "|\(String(describing: slotCountInControllers))"
+            }
+            let contentKey = tileKeys.joined(separator: "|") + "|\(String(describing: slotCountInControllers))"
             if contentKey != lastSlotContentKey {
                 lastSlotContentKey = contentKey
+                let changedTiles = (0..<perSequence).filter {
+                    !lastTileKeys.indices.contains($0) || lastTileKeys[$0] != tileKeys[$0]
+                }
+                lastTileKeys = tileKeys
                 for copy in 0..<3 {
-                    for i in 0..<perSequence {
+                    for i in changedTiles {
                         let index = copy * perSequence + i
                         guard controllers.indices.contains(index), !slots.isEmpty else { continue }
                         let slot = slots[i % slots.count]
@@ -469,8 +493,10 @@ private struct LoopingFeaturedCarousel: UIViewRepresentable {
                             let view = controllers[index].view!
                             view.alpha = 0
                             view.transform = CGAffineTransform(translationX: 72, y: 0)
-                            UIView.animate(withDuration: 0.55,
-                                           delay: Double(i) * 0.07,
+                            // 错峰封顶：旧版第 12 张延迟 0.77s 才开始入场，
+                            // 缓存卡明明已就绪也显得「加载慢」。最多错 4 档。
+                            UIView.animate(withDuration: 0.45,
+                                           delay: Double(min(i, 4)) * 0.05,
                                            usingSpringWithDamping: 0.82,
                                            initialSpringVelocity: 0.4,
                                            options: [.allowUserInteraction, .beginFromCurrentState]) {

@@ -1511,9 +1511,36 @@ struct NowPlayingView: View {
                         ktvMVCard(width: coverSize, height: coverSize * 9 / 16)
                             .transition(.opacity.combined(with: .scale(scale: 0.92)))
                     } else {
-                        artworkView(size: coverSize, swipesTracks: true)
-                            .accessibilityIdentifier("landscapePlayerArtwork")
-                            .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                        // AM landscape: dynamic artwork loads into the
+                        // same left square (song row below, controls
+                        // right — layout untouched, nothing else moves
+                        // or hides). Still cover stays underneath until
+                        // the video's first frame; pause shrinks both.
+                        ZStack {
+                            artworkView(size: coverSize, swipesTracks: true)
+                            if let cover = motionCover.cover,
+                               motionCover.isFor(player.currentTrack) {
+                                LoopingVideo(
+                                    url: cover.url,
+                                    playing: player.isPlaying && player.showNowPlaying
+                                        && scenePhase != .background,
+                                    onReady: { motionCover.markReady(cover) },
+                                    onFailure: { Task { @MainActor in
+                                        motionCover.advanceCandidate() } })
+                                    .frame(width: coverSize, height: coverSize)
+                                    .clipShape(RoundedRectangle(
+                                        cornerRadius: min(18, max(6, coverSize * 18 / 340)),
+                                        style: .continuous))
+                                    .scaleEffect(player.isPlaying ? 1 : 0.95)
+                                    .animation(AppAnimation.bouncy, value: player.isPlaying)
+                                    .allowsHitTesting(false)
+                                    .accessibilityHidden(true)
+                                    .id(cover.url)
+                                    .transition(.opacity)
+                            }
+                        }
+                        .accessibilityIdentifier("landscapePlayerArtwork")
+                        .transition(.opacity.combined(with: .scale(scale: 0.92)))
                     }
                 }
                 .frame(width: coverSize, height: coverSize)
@@ -2873,14 +2900,29 @@ struct LyricsMoreMenuRowStyle: ButtonStyle {
 final class NowPlayingScrubPreviewBus: ObservableObject {
     static let shared = NowPlayingScrubPreviewBus()
     @Published private(set) var mediaTime: TimeInterval?
+    private var pendingTime: TimeInterval?
+    private var publishScheduled = false
     private init() {}
     var publisher: AnyPublisher<TimeInterval?, Never> { $mediaTime.eraseToAnyPublisher() }
     func update(mediaTime time: TimeInterval) {
         guard time.isFinite else { return }
-        if let mediaTime, abs(mediaTime - time) < 0.0005 { return }
-        mediaTime = time
+        // Coalesce a fast scrub's burst to the latest value per runloop
+        // turn: lyrics get one seek per frame, never a queue of stale
+        // positions to step through.
+        pendingTime = time
+        guard !publishScheduled else { return }
+        publishScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.publishScheduled = false
+            guard let pending = self.pendingTime else { return }
+            self.pendingTime = nil
+            if let mediaTime = self.mediaTime, abs(mediaTime - pending) < 0.0005 { return }
+            self.mediaTime = pending
+        }
     }
     func clear() {
+        pendingTime = nil
         guard mediaTime != nil else { return }
         mediaTime = nil
     }

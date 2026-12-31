@@ -130,21 +130,44 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
     }
 
     /// 首页与精选数据加载是正式功能，不受诊断开关影响。
-    func load(force: Bool, forPicks: Bool = false) async {
+    /// `featuredOnly`：只跑专属精选依赖的 daily/discovery/radars 就释放
+    /// 全局闸门，让下一个平台的卡片先上；catalog/scenes/suggestions 由
+    /// 聚合模型在全部平台精选跑完后走 `loadRestModules` 错峰补齐。旧路径
+    /// 单平台把非首屏模块也串在闸门里（AM 还含 2×900ms+2×1200ms 睡眠），
+    /// 后面平台的精选卡要等前面平台的专辑/歌手/场景全部结束。
+    func load(force: Bool, forPicks: Bool = false, featuredOnly: Bool = false) async {
         // 缓存 home：实时账号/插件就绪前只展示快照，不发请求、不占全局名额。
         guard isLiveBrowsingHome else { return }
-        DiagFlags.mark("home.load 开始 \(provider.rawValue) force=\(force) picksOnly=\(forPicks)")
-        // 全局加载预算（1 平台 + 冷却，与音乐库/收藏共用），单平台
-        // 内部模块顺序加载。精选触发只跑精选需要的模块。
+        DiagFlags.mark("home.load 开始 \(provider.rawValue) force=\(force) picksOnly=\(forPicks) featuredOnly=\(featuredOnly)")
+        // 全局加载预算（1 平台 + 冷却，与音乐库/收藏共用）。
         // 22s 闸门内硬超时：即使某模块插件调用忽略取消，也不能永久占住
         // 全局唯一加载名额让所有平台一直转菊花。
         await PlatformLoadGate.shared.withSlot(timeout: 22, label: "首页:\(provider.rawValue)") {
             guard !Task.isCancelled else { return }
-            await self.loadUngated(force: force, picksOnly: forPicks)
+            await self.loadUngated(force: force, picksOnly: forPicks, featuredOnly: featuredOnly)
         }
     }
 
-    private func loadUngated(force: Bool, picksOnly: Bool = false) async {
+    /// 非首屏模块（新碟/歌手/场景/猜你喜欢）：精选全部上屏后才跑，
+    /// 仍走全局闸门串行，不与首屏抢名额。各模块自带 freshness gate，
+    /// 重复调用不会重复请求。
+    func loadRestModules(force: Bool) async {
+        guard isLiveBrowsingHome else { return }
+        await PlatformLoadGate.shared.withSlot(timeout: 22, label: "首页补齐:\(provider.rawValue)") {
+            guard !Task.isCancelled else { return }
+            await MusicProviderContext.scope(self.provider) {
+                if self.isAppleMusic { try? await Task.sleep(for: .milliseconds(1200)) }
+                await self.loadCatalog(force: force)
+                guard !Task.isCancelled else { return }
+                await self.loadScenes(force: force)
+                guard !Task.isCancelled else { return }
+                if self.isAppleMusic { try? await Task.sleep(for: .milliseconds(1200)) }
+                await self.loadSuggestions(force: force)
+            }
+        }
+    }
+
+    private func loadUngated(force: Bool, picksOnly: Bool = false, featuredOnly: Bool = false) async {
         // Every request below reads this platform as the current one.
         // No unstructured wrapper: a force refresh cancels the in-flight
         // load for real, and the gates keep cancelled work from
@@ -155,9 +178,22 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         let totalBegan = ContinuousClock.now
         await MusicProviderContext.scope(provider) {
             if picksOnly {
-                await loadDaily(force: force)
-                guard !Task.isCancelled else { return }
-                await discovery.load(loggedIn: isSignedIn, force: force)
+                // 精选页同样并行（AM 除外，理由同下）：旧路径 daily 与
+                // discovery 串行，歌单卡要等日推整包回来才开始请求。
+                let signedIn = isSignedIn
+                let discoveryModel = discovery
+                if isAppleMusic {
+                    await loadDaily(force: force)
+                    guard !Task.isCancelled else { return }
+                    try? await Task.sleep(for: .milliseconds(900))
+                    await discoveryModel.load(loggedIn: signedIn, force: force)
+                } else {
+                    await withTaskGroup(of: Void.self) { group in
+                        group.addTask { await self.loadDaily(force: force) }
+                        group.addTask { await discoveryModel.load(loggedIn: signedIn, force: force) }
+                        await group.waitForAll()
+                    }
+                }
                 guard !Task.isCancelled else { return }
                 saveFeatureCache()
             } else {
@@ -197,6 +233,12 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
                 let featuredMs = Self.milliseconds(since: totalBegan)
                 let playlistCount = featuredPlaylists.count
                 DiagFlags.mark("home.featured.loaded \(provider.rawValue) elapsed=\(featuredMs)ms daily=\(daily.count) radars=\(radars.count) playlists=\(playlistCount)")
+            }
+            // featuredOnly：精选一落地就释放闸门给下一个平台，非首屏模块
+            // 由聚合模型第二阶段错峰补齐（loadRestModules），不堵首屏。
+            if featuredOnly {
+                DiagFlags.mark("home.load.featuredOnly \(provider.rawValue) total=\(Self.milliseconds(since: totalBegan))ms")
+                return
             }
             if isAppleMusic { try? await Task.sleep(for: .milliseconds(1200)) }
             await loadCatalog(force: force)
@@ -452,6 +494,9 @@ final class AggregateHomeModel: ObservableObject {
     var ambientCoverRebuild: Task<Void, Never>?
     private var libraryObservation: AnyCancellable?
     private var loadTask: Task<Void, Never>?
+    /// 非首屏模块补齐任务：不阻塞 loadTask（新平台到达时精选补载不等它），
+    /// 新一轮 performLoad 开始时取消让路，靠各模块 freshness gate 续跑不重发。
+    private var restModulesTask: Task<Void, Never>?
     private var loadTaskIsForce = false
     private var loadGeneration = 0
     /// 已完整跑过一轮加载的 home id（用于平台集合变化/加载合并后补载新 home）。
@@ -460,7 +505,10 @@ final class AggregateHomeModel: ObservableObject {
     private var didLogAllFeatureCards = false
 
     private init() {
-        HomeFeatureCache.preload()
+        // 冷启动首帧：同步读有界快照并立刻 sync() 播种，首页 body 第一次
+        // 求值时 homes 里已经是上次的真卡片，不再先画空页/占位等异步预加载。
+        HomeFeatureCache.loadSynchronouslyIfNeeded()
+        sync()
         // A card may borrow its cover from the account's playlists, which arrive after the page.
         libraryObservation = AggregateMode.shared.$libraries.dropFirst()
             .map { $0.mapValues { $0.playlists.lazy.compactMap(\.coverURL).first } }
@@ -498,7 +546,20 @@ final class AggregateHomeModel: ObservableObject {
             let rank = Dictionary(uniqueKeysWithValues: mode.order.enumerated().map { ($0.element, $0.offset) })
             next.sort { (rank[$0.provider] ?? Int.max) < (rank[$1.provider] ?? Int.max) }
         }
-        guard next.map(\.id) != homes.map(\.id) else { return }
+        guard next.map(\.id) != homes.map(\.id) else {
+            // 集合没变也要补播种：home 可能在快照读完前就建好（空字段），
+            // 旧逻辑直接 return 后只能等异步预加载回调；同步读/晚到时
+            // 这里立刻把缓存卡片摆上。seed 自带一次性守卫，重复 sync 无开销。
+            var seeded = false
+            for home in homes where home.seedCachedFeatureDataIfNeeded() { seeded = true }
+            if seeded {
+                cachedFeatureSlots = nil
+                sectionRevision &+= 1
+                scheduleAmbientCoverRebuild()
+                objectWillChange.send()
+            }
+            return
+        }
         loadedHomeIDs.formIntersection(Set(next.map(\.id)))
         cachedFeatureSlots = nil
         sectionRevision &+= 1
@@ -612,28 +673,35 @@ final class AggregateHomeModel: ObservableObject {
         }
         guard !liveHomes.isEmpty else { return }
         DiagFlags.mark("首页聚合加载 平台=\(liveHomes.map(\.provider.rawValue)) force=\(force) selected=\(liveHomes.count) total=\(self.homes.count)")
-        await withTaskGroup(of: Void.self) { group in
-            var index = 0
-            while index < min(1, liveHomes.count) {
-                let home = liveHomes[index]; index += 1
-                group.addTask {
-                    await PlatformTimeout.run(seconds: 40, label: "\(home.provider.rawValue) 首页") {
-                        await home.load(force: force, forPicks: forPicks)
-                    }
-                }
-            }
-            while await group.next() != nil {
-                guard index < liveHomes.count, !Task.isCancelled else { continue }
-                let home = liveHomes[index]; index += 1
-                group.addTask {
-                    await PlatformTimeout.run(seconds: 40, label: "\(home.provider.rawValue) 首页") {
-                        await home.load(force: force, forPicks: forPicks)
-                    }
-                }
+        // 第一阶段（首屏）：逐平台只跑专属精选三模块。平台间仍串行走
+        // 全局闸门（不回到多平台齐发），但单个平台不再把 catalog/scenes/
+        // suggestions 串在闸门里堵后面平台的卡片；平台内三模块并行
+        // （AM 串行保配额，排最后）。
+        if !forPicks {
+            restModulesTask?.cancel()
+            restModulesTask = nil
+        }
+        for home in liveHomes {
+            if Task.isCancelled { break }
+            await PlatformTimeout.run(seconds: 40, label: "\(home.provider.rawValue) 首页") {
+                await home.load(force: force, forPicks: forPicks, featuredOnly: !forPicks)
             }
         }
         if !Task.isCancelled {
             loadedHomeIDs.formUnion(liveHomes.map(\.id))
+        }
+        // 第二阶段（非首屏）：全部平台精选上屏后错峰补齐专辑/歌手/场景/
+        // 猜你喜欢。独立任务不阻塞 loadTask——插件错峰到达的新平台精选
+        // 补载不必等它；新一轮 performLoad 会取消它让路。
+        guard !forPicks, !Task.isCancelled else { return }
+        let restHomes = liveHomes
+        restModulesTask = Task { @MainActor in
+            for home in restHomes {
+                if Task.isCancelled { return }
+                await PlatformTimeout.run(seconds: 40, label: "\(home.provider.rawValue) 首页补齐") {
+                    await home.loadRestModules(force: force)
+                }
+            }
         }
     }
 

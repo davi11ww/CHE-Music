@@ -35,16 +35,39 @@ enum HomeFeatureCache {
         "\(provider.rawValue):\(userID)"
     }
 
+    /// 冷启动同步读盘（首帧渲染用）：快照文件有界（≤16 个账号、每账号
+    /// daily 15 + 雷达 12 + 每 slot 歌单 15），正常只有几十到几百 KB，
+    /// 一次读 + 解码在主线程是毫秒级。旧路径只在 utility 队列异步预加载，
+    /// 冷启动与插件激活/账号恢复抢调度，首帧 `snapshot()` 恒为 nil，
+    /// 首页先画「无内容」/占位卡，等异步回调才把真卡片补上——这就是
+    /// 「专属精选冷启动慢」的第一段。文件异常膨胀（>1.5MB）时不阻塞
+    /// 首帧，退回异步预加载。只读一次，之后全走内存。
+    @discardableResult
+    static func loadSynchronouslyIfNeeded() -> Int {
+        if let existing = lock.withLock({ memory }) { return existing.count }
+        let attributes = try? FileManager.default.attributesOfItem(atPath: file.path)
+        let size = (attributes?[.size] as? NSNumber)?.intValue ?? 0
+        guard size <= 1_500_000 else {
+            preload()
+            return 0
+        }
+        lock.withLock { preloadStarted = true }
+        let loaded = readOnce()
+        DiagFlags.mark("home.cache.syncLoad snapshots=\(loaded.count) bytes=\(size)")
+        return loaded.count
+    }
+
     /// 启动异步读盘 + 解码；完成后在主线程通知首页模型把快照播种进已有/新建的
-    /// 平台 home。和 LibraryPlaylistCache 一样，调用方主线程绝不读盘解码。
+    /// 平台 home。同步首帧路径已读过时直接返回。QoS 用 userInitiated：
+    /// utility 队列在冷启动会被插件激活等工作饿死，快照迟迟不上屏。
     static func preload() {
         let shouldStart = lock.withLock { () -> Bool in
-            guard !preloadStarted else { return false }
+            guard !preloadStarted, memory == nil else { return false }
             preloadStarted = true
             return true
         }
         guard shouldStart else { return }
-        saveQueue.async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let loaded = readOnce()
             let count = loaded.count
             Task { @MainActor in

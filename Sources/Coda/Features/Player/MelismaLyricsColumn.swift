@@ -80,6 +80,9 @@ struct MelismaLyricsColumn: View {
     /// link is added: it rides `scenePhase` and the 10 Hz sample loop.
     @State private var needsForegroundResync = false
     @State private var lastMediaDuration: TimeInterval?
+    @State private var lastScrubSyncAt: CFTimeInterval = 0
+    @State private var pendingScrubTime: TimeInterval?
+    @State private var scrubTrailingTask: Task<Void, Never>?
     /// Opt-in (`设置 → 诊断 → 帧率浮层`, `diag.fpsOverlay`) probe of the
     /// **actual MelismaKit render cadence**. Zero work when the switch is off:
     /// `onFrame` is not even attached. See `LyricsFrameRateProbe`.
@@ -542,10 +545,35 @@ struct MelismaLyricsColumn: View {
     private func handleScrubPreview(_ mediaTime: TimeInterval?) {
         guard surfacePresented else { return }
         if let mediaTime {
+            // Fast scrub: cap lyric seeks at 60 Hz with a trailing
+            // latest-value sync. 120 Hz touch events each forcing a
+            // seek/re-anchor made the column step and drop frames;
+            // the bar itself still tracks the finger 1:1.
+            let now = CACurrentMediaTime()
+            if now - lastScrubSyncAt < 1.0 / 60 {
+                pendingScrubTime = mediaTime
+                if scrubTrailingTask == nil {
+                    let delay = 1.0 / 60 - (now - lastScrubSyncAt)
+                    scrubTrailingTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000))
+                        scrubTrailingTask = nil
+                        if let pending = pendingScrubTime {
+                            pendingScrubTime = nil
+                            handleScrubPreview(pending)
+                        }
+                    }
+                }
+                return
+            }
+            lastScrubSyncAt = now
+            pendingScrubTime = nil
             controller.synchronize(time: mediaTime + player.lyricsTimeOffset,
                                    playing: false, rate: 1, seek: true, motion: .immediate)
             needsSeekOnNextSample = false
         } else {
+            scrubTrailingTask?.cancel()
+            scrubTrailingTask = nil
+            pendingScrubTime = nil
             let live = player.livePlaybackTime + player.lyricsTimeOffset
             controller.synchronize(time: live, playing: player.lyricsClockIsAdvancing,
                                    rate: 1, seek: true, motion: .immediate)
