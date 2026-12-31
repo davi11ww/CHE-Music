@@ -449,7 +449,7 @@ struct NewDiscoverView: View {
 
     private var liveTracksRow: some View {
         VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
-            DiscoverSubHeader(String(localized: "现场录音"))
+            DiscoverSubHeader(title: String(localized: "现场录音"))
             HomeCoverShelf(items: Array(model.liveTracks.prefix(NewDiscoverModel.liveTracksCap)), cardWidth: 168, rows: 1) { card in
                 Button { playLiveTrack(card) } label: {
                     DiscoverSquareCard(coverURL: coverURL(card.track.album.picUrl),
@@ -468,7 +468,7 @@ struct NewDiscoverView: View {
 
     private var liveAlbumsRow: some View {
         VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
-            DiscoverSubHeader(String(localized: "现场专辑"))
+            DiscoverSubHeader(title: String(localized: "现场专辑"))
             HomeCoverShelf(items: Array(model.liveAlbums.prefix(NewDiscoverModel.liveAlbumsCap)), cardWidth: 168, rows: 1) { card in
                 NavigationLink(value: Destination.album(card.album.id)) {
                     DiscoverSquareCard(coverURL: coverURL(card.album.picUrl),
@@ -486,7 +486,7 @@ struct NewDiscoverView: View {
 
     private var livePlaylistsRow: some View {
         VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
-            DiscoverSubHeader(String(localized: "现场歌单"))
+            DiscoverSubHeader(title: String(localized: "现场歌单"))
             HomeCoverShelf(items: Array(model.livePlaylists.prefix(NewDiscoverModel.livePlaylistsCap)), cardWidth: 168, rows: 1) { card in
                 NavigationLink(value: Destination.playlist(card.playlist.id)) {
                     DiscoverSquareCard(coverURL: coverURL(card.playlist.coverURL),
@@ -504,7 +504,7 @@ struct NewDiscoverView: View {
 
     private var liveTracksLoadingRow: some View {
         VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
-            DiscoverSubHeader(String(localized: "现场录音"))
+            DiscoverSubHeader(title: String(localized: "现场录音"))
             loadingSquareRow()
         }
     }
@@ -532,14 +532,14 @@ struct NewDiscoverView: View {
     private var mvConcertRow: some View {
         if !mvFeed.items.isEmpty {
             VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
-                DiscoverSubHeader(String(localized: "音乐视频"))
+                DiscoverSubHeader(title: String(localized: "音乐视频"))
                 HomeCoverShelf(items: Array(mvFeed.items.prefix(10)), cardWidth: 280, rows: 1) { item in
                     mvCard(item)
                 }
             }
         } else if mvFeed.isLoading {
             VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
-                DiscoverSubHeader(String(localized: "音乐视频"))
+                DiscoverSubHeader(title: String(localized: "音乐视频"))
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: Theme.Spacing.component) {
                         ForEach(0..<2, id: \.self) { _ in
@@ -747,9 +747,9 @@ private extension DiscoverSectionHeader where Trailing == EmptyView {
     }
 }
 
-private struct DiscoverSubHeader: View {
+struct DiscoverSubHeader: View {
     let title: String
-    private var phoneLayout = PhonePageLayout()
+    var phoneLayout = PhonePageLayout()
 
     var body: some View {
         Text(title)
@@ -759,11 +759,11 @@ private struct DiscoverSubHeader: View {
     }
 }
 
-private struct DiscoverLoadMoreButton: View {
+struct DiscoverLoadMoreButton: View {
     let title: String
     let loading: Bool
     let action: () -> Void
-    private var phoneLayout = PhonePageLayout()
+    var phoneLayout = PhonePageLayout()
 
     var body: some View {
         Button(action: action) {
