@@ -14,9 +14,9 @@ struct VocalLevelCapsule: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             Capsule()
-                .fill(.white.opacity(0.28))
+                .fill(.white.opacity(0.10))
             Capsule()
-                .fill(.white.opacity(isDragging ? 0.92 : 0.80))
+                .fill(.white.opacity(isDragging ? 0.78 : 0.68))
                 .frame(height: max(52, height * CGFloat(player.vocalLevel)))
                 .animation(.spring(response: 0.3, dampingFraction: 0.85),
                            value: player.vocalLevel)
@@ -29,6 +29,8 @@ struct VocalLevelCapsule: View {
                 .padding(.bottom, 13)
         }
         .frame(width: 54, height: height)
+        .clipShape(Capsule(style: .continuous))
+        .compatClearGlass(interactive: true, in: Capsule(style: .continuous))
         .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
         // The capsule swells slightly under the finger and springs back
         // on release; the fill itself already springs to the level.
@@ -44,9 +46,13 @@ struct VocalLevelCapsule: View {
                     if dragStartLevel == nil { dragStartLevel = player.vocalLevel }
                     guard abs(value.translation.height) > 6 else { return }
                     isDragging = true
-                    let travel = max(height - 44, 40)
+                    // 1:1 with the finger: the fill edge moves exactly
+                    // as far as the finger does (dead zone subtracted
+                    // so crossing the threshold does not jump).
+                    let dy = value.translation.height
+                    let effective = dy - (dy > 0 ? 6 : -6)
                     let level = (dragStartLevel ?? 1)
-                        - Float(value.translation.height / travel)
+                        - Float(effective / height)
                     player.vocalLevel = min(1, max(0, level))
                 }
                 .onEnded { _ in
@@ -81,8 +87,8 @@ struct VocalMorphControl: View {
     @State private var collapseTask: Task<Void, Never>?
 
     private var level: CGFloat { CGFloat(min(1, max(0, player.vocalLevel))) }
-    private var width: CGFloat { expanded ? (isDragging ? 52 : 46) : 44 }
-    private var height: CGFloat { expanded ? 184 + (isDragging ? 6 : 0) : 44 }
+    private var width: CGFloat { expanded ? 46 : 44 }
+    private var height: CGFloat { expanded ? 184 : 44 }
     private var spring: Animation? {
         reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.78)
     }
@@ -92,16 +98,16 @@ struct VocalMorphControl: View {
         let stretch = min(abs(overscroll) / 14, 1)
         ZStack(alignment: .bottom) {
             if expanded {
-                Color.white.opacity(0.08)
+                Color.white.opacity(0.04)
                 Rectangle()
-                    .fill(Color.white.opacity(isDragging ? 0.92 : 0.80))
+                    .fill(Color.white.opacity(isDragging ? 0.78 : 0.68))
                     .frame(height: max(0, height * level))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             } else if level < 0.999 {
                 // Collapsed but reduced: AM keeps the level visible as a
                 // white fill inside the small pill/circle.
                 Rectangle()
-                    .fill(Color.white.opacity(0.80))
+                    .fill(Color.white.opacity(0.68))
                     .frame(height: max(0, height * level))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             }
@@ -109,12 +115,18 @@ struct VocalMorphControl: View {
         }
         .frame(width: width, height: height, alignment: .bottom)
         .clipShape(shape)
-        .compatGlass(interactive: true, in: shape)
+        .overlay {
+            shape.stroke(LinearGradient(
+                colors: [.white.opacity(0.55), .white.opacity(0.08), .white.opacity(0.28)],
+                startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .compatClearGlass(interactive: true, in: shape)
         .compatGlassEffectID("lyrics.quick.sing", in: glassNamespace)
         .shadow(color: .black.opacity(0.30), radius: 10, y: 3)
-        .scaleEffect(x: expanded && !reduceMotion ? 1 - stretch * 0.055 : 1,
-                     y: expanded && !reduceMotion ? 1 + stretch * 0.085 : 1,
-                     anchor: overscroll >= 0 ? .bottom : .top)
+        .scaleEffect(x: expanded && !reduceMotion ? 1 - stretch * 0.03 : 1,
+                     y: expanded && !reduceMotion ? 1 + stretch * 0.045 : 1,
+                     anchor: .bottom)
         .scaleEffect(isPressing && !expanded && !reduceMotion ? 0.92 : 1)
         .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.72),
                    value: isPressing)
@@ -207,8 +219,14 @@ struct VocalMorphControl: View {
                 onInteract()
                 isPressing = false
                 if moved < 10 {
-                    // Pure tap: toggle only, level untouched.
-                    withAnimation(spring) { expanded.toggle() }
+                    // Pure tap: level untouched. Collapsed expands;
+                    // expanded collapses only from the mic zone at the
+                    // bottom (AM), tapping the track does nothing.
+                    if !expanded {
+                        withAnimation(spring) { expanded = true }
+                    } else if value.startLocation.y > height - 56 {
+                        withAnimation(spring) { expanded = false }
+                    }
                 } else if expanded {
                     applyDrag(translationHeight: value.translation.height)
                 }
@@ -220,9 +238,14 @@ struct VocalMorphControl: View {
     }
 
     private func applyDrag(translationHeight: CGFloat) {
-        let travel: CGFloat = 140  // expanded height minus mic foot
+        // 1:1 with the finger: fill height is level * 184, so dividing
+        // by the full expanded height makes the fill edge track the
+        // finger exactly. The 6pt tap dead zone is subtracted so the
+        // level does not jump when the drag engages.
+        let dy = translationHeight
+        let effective = dy - (dy > 0 ? 6 : -6)
         let unclamped = CGFloat(dragStartLevel ?? player.vocalLevel)
-            - translationHeight / travel
+            - effective / 184
         player.vocalLevel = Float(min(1, max(0, unclamped)))
         // Jelly overscroll past either end, damped like Primuse's.
         if unclamped > 1 {
@@ -286,7 +309,7 @@ struct AMSingMicGlyph: View {
                 CGPoint(x: x * u, y: y * u)
             }
             // Sparkles: four-point stars, upper-left and lower-right.
-            for (cx, cy, r) in [(7.5, 9.0, 3.4), (19.5, 21.5, 2.8)] {
+            for (cx, cy, r) in [(6.5, 8.0, 3.2), (20.5, 22.0, 2.6)] {
                 var star = Path()
                 star.move(to: pt(cx, cy - r))
                 star.addQuadCurve(to: pt(cx + r, cy), control: pt(cx, cy))
@@ -295,37 +318,28 @@ struct AMSingMicGlyph: View {
                 star.addQuadCurve(to: pt(cx, cy - r), control: pt(cx, cy))
                 context.fill(star, with: .foreground)
             }
-            // Handle: tapered shaft from lower-left up to the head.
-            var handle = Path()
-            handle.move(to: pt(5.2, 24.6))
-            handle.addLine(to: pt(15.4, 14.4))
-            handle.addLine(to: pt(18.0, 17.0))
-            handle.addLine(to: pt(7.8, 27.2))
-            handle.closeSubpath()
-            context.fill(handle, with: .foreground)
-            // Hollow core line down the handle, as in AM's glyph.
-            var core = Path()
-            core.move(to: pt(7.6, 24.2))
-            core.addLine(to: pt(16.2, 15.6))
-            context.stroke(core, with: .foreground,
-                           style: StrokeStyle(lineWidth: 1.1 * u, lineCap: .round))
-            // Head: tilted capsule at the upper right.
-            let headRect = CGRect(x: 14.6 * u, y: 2.2 * u,
-                                  width: 9.6 * u, height: 13.2 * u)
-            var head = Path(roundedRect: headRect, cornerRadius: 4.8 * u)
-            head = head.applying(CGAffineTransform(translationX: -19.4 * u, y: -8.8 * u)
+            // Mic as ONE union path so head, neck and handle can never
+            // separate: the handle shaft runs deep INTO the head capsule
+            // (its top end is buried at the head's centre), and both are
+            // filled in a single pass with no groove/core strokes cutting
+            // across the joint.
+            var mic = Path()
+            // Handle: tapered shaft from lower-left up into the head.
+            mic.move(to: pt(5.4, 22.6))
+            mic.addLine(to: pt(17.8, 10.2))
+            mic.addLine(to: pt(20.1, 12.5))
+            mic.addLine(to: pt(7.7, 24.9))
+            mic.closeSubpath()
+            // Head: tilted capsule at the upper right, long axis along
+            // the handle direction (NE-SW), overlapping the shaft top.
+            let headRect = CGRect(x: 15.8 * u, y: 2.6 * u,
+                                  width: 7.6 * u, height: 11.6 * u)
+            var head = Path(roundedRect: headRect, cornerRadius: 3.8 * u)
+            head = head.applying(CGAffineTransform(translationX: -19.6 * u, y: -8.4 * u)
                 .concatenating(CGAffineTransform(rotationAngle: .pi / 4))
-                .concatenating(CGAffineTransform(translationX: 19.4 * u, y: 8.8 * u)))
-            context.fill(head, with: .foreground)
-            // Band across the head, knocked out in the paper colour by
-            // stroking with the background-blend trick: a thin line in
-            // the current foreground at reduced opacity reads as the
-            // groove on both white fill and glass.
-            var band = Path()
-            band.move(to: pt(16.8, 6.4))
-            band.addLine(to: pt(23.2, 12.8))
-            context.stroke(band, with: .color(.black.opacity(0.28)),
-                           style: StrokeStyle(lineWidth: 1.6 * u, lineCap: .round))
+                .concatenating(CGAffineTransform(translationX: 19.6 * u, y: 8.4 * u)))
+            mic.addPath(head)
+            context.fill(mic, with: .foreground)
         }
     }
 }

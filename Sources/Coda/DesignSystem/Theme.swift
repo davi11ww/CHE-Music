@@ -286,6 +286,14 @@ extension View {
         modifier(CompatibleGlassSurface(shape: shape, interactive: interactive))
     }
 
+    /// Clear Liquid Glass for controls whose own fill must stay visible
+    /// through the glass (the AM Sing capsule): `.regular` frosts over
+    /// the fill and reads as flat plastic. Older systems keep the
+    /// legacy material, which is already translucent.
+    func compatClearGlass(interactive: Bool = false, in shape: some Shape) -> some View {
+        modifier(CompatibleGlassSurface(shape: shape, interactive: interactive, clear: true))
+    }
+
     /// Associates a glass control with a morphing identity on OS 26+.
     @ViewBuilder
     func compatGlassEffectID<ID: Hashable & Sendable>(_ id: ID, in namespace: Namespace.ID) -> some View {
@@ -325,6 +333,7 @@ struct CompatGlassGroup<Content: View>: View {
 private struct CompatibleGlassSurface<S: Shape>: ViewModifier {
     let shape: S
     let interactive: Bool
+    var clear: Bool = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     @ViewBuilder
@@ -342,13 +351,13 @@ private struct CompatibleGlassSurface<S: Shape>: ViewModifier {
         content.modifier(LegacyGlassSurface(shape: shape, interactive: interactive))
         #elseif os(macOS)
         if #available(macOS 26.0, *) {
-            content.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+            content.glassEffect(clear ? (interactive ? .clear.interactive() : .clear) : (interactive ? .regular.interactive() : .regular), in: shape)
         } else {
             content.modifier(LegacyGlassSurface(shape: shape, interactive: interactive))
         }
         #elseif os(iOS)
         if #available(iOS 26.0, *) {
-            content.glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+            content.glassEffect(clear ? (interactive ? .clear.interactive() : .clear) : (interactive ? .regular.interactive() : .regular), in: shape)
         } else {
             content.modifier(LegacyGlassSurface(shape: shape, interactive: interactive))
         }
