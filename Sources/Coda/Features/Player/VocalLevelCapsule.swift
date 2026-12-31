@@ -87,8 +87,8 @@ struct VocalMorphControl: View {
     @State private var collapseTask: Task<Void, Never>?
 
     private var level: CGFloat { CGFloat(min(1, max(0, player.vocalLevel))) }
-    private var width: CGFloat { expanded ? 46 : 44 }
-    private var height: CGFloat { expanded ? 184 : 44 }
+    private var width: CGFloat { expanded ? (isDragging ? 52 : 46) : 44 }
+    private var height: CGFloat { expanded ? (isDragging ? 190 : 184) : 44 }
     private var spring: Animation? {
         reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.78)
     }

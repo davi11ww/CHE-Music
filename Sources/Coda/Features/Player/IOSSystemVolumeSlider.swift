@@ -7,13 +7,21 @@ import SwiftUI
 struct IOSSystemVolumeSlider: View {
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
     var showsLevelIcon = false
+    /// False while playback controls are hidden: MPVolumeView must leave
+    /// the hierarchy so hardware buttons show the system volume HUD (AM).
+    /// Re-showing re-mounts it at the current system value, no write.
+    var controlsVisible = true
     @StateObject private var volume = SystemVolume()
 
     var body: some View {
         HStack(spacing: Theme.Spacing.control) {
-            SystemVolumeBridge(trackHeight: trackHeight)
-                .frame(maxWidth: .infinity)
-                .layoutPriority(1)
+            if controlsVisible {
+                SystemVolumeBridge(trackHeight: trackHeight)
+                    .frame(maxWidth: .infinity)
+                    .layoutPriority(1)
+            } else {
+                Color.clear.frame(maxWidth: .infinity).layoutPriority(1)
+            }
             if showsLevelIcon {
                 PlayerVolumeIcon(volume: volume.fraction)
             }
@@ -72,6 +80,7 @@ struct IOSSystemVolumeSlider: View {
         private weak var trackedSlider: UISlider?
         private var volumeObservation: NSKeyValueObservation?
         private var lastSliderChange = Date.distantPast
+        private var isDragging = false
 
         init(trackHeight: CGFloat) {
             self.trackHeight = trackHeight
@@ -90,7 +99,7 @@ struct IOSSystemVolumeSlider: View {
             applyStyle(trackHeight: trackHeight)
             volumeObservation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.new]) {
                 [weak self] _, _ in
-                DispatchQueue.main.async { self?.updateRail() }
+                DispatchQueue.main.async { self?.updateRail(animated: true) }
             }
         }
 
@@ -107,6 +116,9 @@ struct IOSSystemVolumeSlider: View {
             if let slider = volumeSlider, slider !== trackedSlider {
                 trackedSlider = slider
                 slider.addTarget(self, action: #selector(sliderValueChanged), for: .valueChanged)
+                slider.addTarget(self, action: #selector(sliderTouchDown), for: .touchDown)
+                slider.addTarget(self, action: #selector(sliderTouchEnded),
+                                 for: [.touchUpInside, .touchUpOutside, .touchCancel])
                 slider.accessibilityLabel = "音量"
             }
             updateRail()
@@ -139,9 +151,22 @@ struct IOSSystemVolumeSlider: View {
             updateRail()
         }
 
-        private func updateRail() {
+        @objc private func sliderTouchDown() {
+            isDragging = true
+            updateRail(animated: true)
+        }
+
+        @objc private func sliderTouchEnded() {
+            isDragging = false
+            lastSliderChange = Date()
+            updateRail(animated: true)
+        }
+
+        private func updateRail(animated: Bool = false) {
             let width = bounds.width
-            let height = min(trackHeight, bounds.height)
+            // AM: the rail swells under the finger for readability.
+            let height = min(isDragging ? max(trackHeight * 1.9, 11) : trackHeight,
+                             bounds.height)
             let y = (bounds.height - height) / 2
             // While dragging (and briefly after, until the session catches up) the
             // slider leads the system volume; otherwise follow the session so
@@ -157,7 +182,16 @@ struct IOSSystemVolumeSlider: View {
             let fraction = CGFloat(value.isFinite ? min(max(value, 0), 1) : 0)
             let filled = fillEnd(fraction: fraction, width: width)
             CATransaction.begin()
-            CATransaction.setDisableActions(true)
+            if animated && !isDragging {
+                // Hardware-button steps glide; drag tracking never lags.
+                CATransaction.setAnimationDuration(0.18)
+                CATransaction.setAnimationTimingFunction(
+                    CAMediaTimingFunction(name: .easeOut))
+            } else if animated {
+                CATransaction.setAnimationDuration(0.22)
+            } else {
+                CATransaction.setDisableActions(true)
+            }
             trackLayer.frame = CGRect(x: 0, y: y, width: width, height: height)
             trackLayer.cornerRadius = height / 2
             fillLayer.frame = CGRect(x: 0, y: y, width: filled, height: height)

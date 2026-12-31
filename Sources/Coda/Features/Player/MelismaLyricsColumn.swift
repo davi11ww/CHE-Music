@@ -2,6 +2,7 @@
 // Apple Music-style lyrics rendered by MelismaKit
 // (https://github.com/kmgcc/melismakit, AGPL-3.0).
 // See ThirdPartyNotices/MelismaKit.md.
+import Combine
 import Foundation
 import MelismaKit
 import MelismaModel
@@ -342,6 +343,9 @@ struct MelismaLyricsColumn: View {
                 }
             }
             #endif
+            .onReceive(NowPlayingScrubPreviewBus.shared.publisher) { preview in
+                handleScrubPreview(preview)
+            }
             .task(id: surfacePresented) {
                 guard surfacePresented else {
                     pauseIfHidden()
@@ -359,6 +363,10 @@ struct MelismaLyricsColumn: View {
     /// live playback position is plenty and keeps SwiftUI out of the loop.
     private func sampleClock() async {
         while !Task.isCancelled {
+            if NowPlayingScrubPreviewBus.shared.mediaTime != nil {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                continue
+            }
             let time = player.livePlaybackTime + player.lyricsTimeOffset
             // Only extrapolate while audio is really advancing. After an
             // external interruption `isPlaying` can stay true with the
@@ -383,6 +391,21 @@ struct MelismaLyricsColumn: View {
             )
             lastSyncedTime = time
             try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+    }
+
+    private func handleScrubPreview(_ mediaTime: TimeInterval?) {
+        guard surfacePresented else { return }
+        if let mediaTime {
+            controller.synchronize(time: mediaTime + player.lyricsTimeOffset,
+                                   playing: false, rate: 1, seek: true, motion: .immediate)
+            needsSeekOnNextSample = false
+        } else {
+            let live = player.livePlaybackTime + player.lyricsTimeOffset
+            controller.synchronize(time: live, playing: player.lyricsClockIsAdvancing,
+                                   rate: 1, seek: true, motion: .immediate)
+            lastSyncedTime = live
+            needsSeekOnNextSample = false
         }
     }
 

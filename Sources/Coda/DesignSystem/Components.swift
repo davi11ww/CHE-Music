@@ -332,12 +332,13 @@ struct PlayerSlider: View {
         GeometryReader { geometry in
             PlayerSliderRail(
                 fraction: fraction, axis: axis, fillColor: fillColor, trackColor: trackColor,
-                trackHeight: trackHeight,
-                thumbDiameter: isDragging ? NowPlayingSliderStyle.draggingThumbDiameter
+                trackHeight: isDragging ? max(trackHeight * 1.9, 11) : trackHeight,
+                thumbDiameter: isDragging ? 15
                     : NowPlayingSliderStyle.hoveringThumbDiameter,
                 showsThumb: isDragging || isHovering
             )
             .contentShape(Rectangle())
+            .animation(.spring(response: 0.30, dampingFraction: 0.78), value: isDragging)
             #if os(macOS)
             .overlay {
                 PlayerSliderMouseInput(

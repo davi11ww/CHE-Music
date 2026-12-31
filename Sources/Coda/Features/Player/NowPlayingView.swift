@@ -2,6 +2,7 @@ import MelismaBackground
 #if os(iOS)
 import MelismaControls
 #endif
+import Combine
 import SwiftUI
 
 #if os(iOS)
@@ -754,7 +755,12 @@ struct NowPlayingView: View {
                 Color.clear.frame(height: metrics.transportGap)
             }
             controlLayer(animated: animated, offset: 148, showDelay: 0.075, hideDelay: 0.025) {
+                #if os(iOS)
+                volumeControl(rowHeight: metrics.volumeHeight, trackHeight: metrics.trackHeight,
+                              controlsVisible: !animated || !portraitControlsCollapsed)
+                #else
                 volumeControl(rowHeight: metrics.volumeHeight, trackHeight: metrics.trackHeight)
+                #endif
             }
             Color.clear.frame(height: metrics.utilityGap)
             controlLayer(animated: animated, offset: 128, showDelay: 0.10, hideDelay: 0) {
@@ -1807,14 +1813,14 @@ struct NowPlayingView: View {
                 if showTranslationMenu {
                     translationGlassMenu
                         .offset(y: -54)
-                        .transition(.scale(scale: 0.55, anchor: .bottomLeading)
+                        .transition(.scale(scale: 0.35, anchor: .bottomLeading)
                             .combined(with: .opacity)
                             .combined(with: .offset(y: 10)))
                         .zIndex(1)
                 }
                 Button {
                     withAnimation(reducePlayerMotion ? nil
-                        : .spring(response: 0.34, dampingFraction: 0.78)) {
+                        : .spring(response: 0.44, dampingFraction: 0.78)) {
                         showTranslationMenu.toggle()
                     }
                     registerPortraitControlsActivity()
@@ -1828,11 +1834,12 @@ struct NowPlayingView: View {
                         paper: active ? .white : Color.black.opacity(0.55))
                         .frame(width: 44, height: 44)
                         .background {
-                            Circle().fill(active
-                                ? Color.white.opacity(0.88)
-                                : Color.white.opacity(0.16))
-                                .shadow(color: .black.opacity(0.22), radius: 8, y: 2)
+                            if active {
+                                Circle().fill(Color.white.opacity(0.88))
+                                    .shadow(color: .black.opacity(0.22), radius: 8, y: 2)
+                            }
                         }
+                        .compatClearGlass(interactive: true, in: Circle())
                         .contentShape(Circle())
                 }
                 .buttonStyle(.pressable)
@@ -1844,7 +1851,7 @@ struct NowPlayingView: View {
                 .accessibilityHint("展开翻译菜单")
                 .accessibilityIdentifier("iPadLyricsTranslationButton")
             }
-            .animation(reducePlayerMotion ? nil : .spring(response: 0.34, dampingFraction: 0.78),
+            .animation(reducePlayerMotion ? nil : .spring(response: 0.44, dampingFraction: 0.78),
                        value: showTranslationMenu)
         }
     }
@@ -2009,11 +2016,12 @@ struct NowPlayingView: View {
     }
 
     private func volumeControl(rowHeight: CGFloat,
-                               trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight) -> some View {
+                               trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight,
+                               controlsVisible: Bool = true) -> some View {
         HStack(spacing: Theme.Spacing.control) {
             Image(systemName: "speaker.fill").font(.system(size: 13))
             #if os(iOS) && !targetEnvironment(simulator)
-            IOSSystemVolumeSlider(trackHeight: trackHeight, showsLevelIcon: true).frame(height: rowHeight)
+            IOSSystemVolumeSlider(trackHeight: trackHeight, showsLevelIcon: true, controlsVisible: controlsVisible).frame(height: rowHeight)
             #else
             // The simulator has no system volume route (MPVolumeView shows
             // "No Volume Available"), so drive the in-app gain there instead.
@@ -2897,6 +2905,24 @@ struct LyricsMoreMenuRowStyle: ButtonStyle {
 }
 #endif
 
+/// Gesture-driven scrub preview: lyrics follow the progress finger
+/// reversibly; release seeks once, then clears. No timer/polling.
+final class NowPlayingScrubPreviewBus: ObservableObject {
+    static let shared = NowPlayingScrubPreviewBus()
+    @Published private(set) var mediaTime: TimeInterval?
+    private init() {}
+    var publisher: AnyPublisher<TimeInterval?, Never> { $mediaTime.eraseToAnyPublisher() }
+    func update(mediaTime time: TimeInterval) {
+        guard time.isFinite else { return }
+        if let mediaTime, abs(mediaTime - time) < 0.0005 { return }
+        mediaTime = time
+    }
+    func clear() {
+        guard mediaTime != nil else { return }
+        mediaTime = nil
+    }
+}
+
 // MARK: - Scrubber (white-on-dark variant)
 
 /// What the scrubber's refresh task depends on; a change restarts it.
@@ -3009,6 +3035,7 @@ struct NowPlayingScrubber: View {
                     return
                 }
                 dragProgress = value * dragDuration
+                NowPlayingScrubPreviewBus.shared.update(mediaTime: dragProgress)
             }, onEnded: { value in
                 if isDragging, dragTrackID == player.currentTrack?.id {
                     player.seek(to: value * dragDuration)
@@ -3059,11 +3086,13 @@ struct NowPlayingScrubber: View {
                 Text(Formatters.duration(player.duration))
             }
         }
-        .font(Theme.Typography.caption.monospacedDigit())
-        .foregroundStyle(tint.opacity(0.55))
+        .font(Theme.Typography.caption.monospacedDigit().weight(isDragging ? .semibold : .regular))
+        .foregroundStyle(tint.opacity(isDragging ? 0.95 : 0.55))
+        .animation(.spring(response: 0.30, dampingFraction: 0.78), value: isDragging)
     }
 
     private func cancelScrubbing() {
+        NowPlayingScrubPreviewBus.shared.clear()
         guard isDragging else { return }
         isDragging = false
         dragTrackID = nil
