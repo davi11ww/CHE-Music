@@ -21,7 +21,16 @@ import UIKit
 ///    readability veil/vignette in `NowPlayingView`.
 /// 4. **Smooth song/artwork transition** — palette changes crossfade all blob
 ///    textures and the depth gradient over 0.9 s (`CATransition.fade`).
-/// 5. **Performance / capture** — when the page is not visible the animations
+/// 5. **Resilience (never black)** — `active` is page visibility only and is
+///    decoupled from `scenePhase`: going inactive/background (control layer,
+///    app switcher, another app) freezes the glow field in place
+///    (`speed = 0`) instead of hiding it, so the switcher snapshot and the
+///    first foreground frame always show the aurora, never the black base.
+///    The depth gradient bottom is a cover-derived dark tint (never pure
+///    black) and doubles as the view background colour, so even a missing
+///    blob texture cannot fall through to black. Returning to foreground
+///    restores any missing contents and flushes one frame immediately.
+/// 6. **Performance / capture** — when the page is not visible the animations
 ///    are paused in place (`speed = 0`); Reduce Motion freezes them too; under
 ///    screen capture (`ScreenCaptureMonitor.isCaptured`) the glows freeze
 ///    (`speed = 0`) and a `[录屏降级] 已生效 组件=KTV流体背景` log line is
@@ -33,7 +42,15 @@ struct KTVFluidBackdrop: View {
     /// Playback state drives the pause decay: pausing eases the glow drift
     /// to rest over ~2 s instead of freezing mid-orbit or drifting on.
     var playing: Bool = true
+    /// Foreground = the scene may animate. False (inactive/background)
+    /// freezes the layer in place, still visible. Defaults true; the
+    /// internal `scenePhase` gate below applies either way, so callers
+    /// that still fold scenePhase into `active` are also covered: the
+    /// layer view remembers it was presented and refuses to hide merely
+    /// because the scene left `.active`.
+    var foreground: Bool = true
     let reduceMotion: Bool
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var capture = ScreenCaptureMonitor.shared
 
     var body: some View {
@@ -41,6 +58,7 @@ struct KTVFluidBackdrop: View {
         KTVFluidLayerRepresentable(
             palette: palette,
             active: active,
+            foreground: foreground && scenePhase == .active,
             playing: playing,
             captureActive: capture.isCaptured,
             reduceMotion: reduceMotion
@@ -75,8 +93,11 @@ struct KTVFluidPalette {
             ]
             let glow = fallback.map { UIColor(hue: $0.0, saturation: $0.1, brightness: $0.2, alpha: 1) }
             let top = UIColor(hue: 0.70, saturation: 0.55, brightness: 0.20, alpha: 1)
-            return KTVFluidPalette(glow: glow, depthTop: top, depthBottom: .black,
-                                   key: "fallback|\(glowKey(glow))")
+            // Never pure black: deep indigo bottom keeps a non-black
+            // cover-coloured fallback even if every glow blob is missing.
+            let bottom = UIColor(hue: 0.68, saturation: 0.58, brightness: 0.10, alpha: 1)
+            return KTVFluidPalette(glow: glow, depthTop: top, depthBottom: bottom,
+                                   key: "fallback|\(glowKey(glow))|\(colorKey(bottom))")
         }
 
         func wrap(_ value: CGFloat) -> CGFloat {
@@ -96,8 +117,10 @@ struct KTVFluidPalette {
         let glow = specs.map { UIColor(hue: $0.0, saturation: $0.1, brightness: $0.2, alpha: 1) }
         let depthTop = UIColor(hue: wrap(h), saturation: min(1, sat * 0.85),
                                brightness: max(0.14, min(0.24, bri * 0.42)), alpha: 1)
-        return KTVFluidPalette(glow: glow, depthTop: depthTop, depthBottom: .black,
-                               key: "\(glowKey(glow))|\(colorKey(depthTop))")
+        let depthBottom = UIColor(hue: wrap(h), saturation: min(1, sat * 0.70),
+                                  brightness: 0.085, alpha: 1)
+        return KTVFluidPalette(glow: glow, depthTop: depthTop, depthBottom: depthBottom,
+                               key: "\(glowKey(glow))|\(colorKey(depthTop))|\(colorKey(depthBottom))")
     }
 
     private static func colorKey(_ color: UIColor) -> String {
@@ -116,19 +139,20 @@ struct KTVFluidPalette {
 private struct KTVFluidLayerRepresentable: UIViewRepresentable {
     let palette: KTVFluidPalette
     let active: Bool
+    let foreground: Bool
     let playing: Bool
     let captureActive: Bool
     let reduceMotion: Bool
 
     func makeUIView(context: Context) -> KTVFluidLayerView {
         let view = KTVFluidLayerView()
-        view.apply(palette: palette, active: active, playing: playing,
+        view.apply(palette: palette, active: active, foreground: foreground, playing: playing,
                    captureActive: captureActive, reduceMotion: reduceMotion)
         return view
     }
 
     func updateUIView(_ uiView: KTVFluidLayerView, context: Context) {
-        uiView.apply(palette: palette, active: active, playing: playing,
+        uiView.apply(palette: palette, active: active, foreground: foreground, playing: playing,
                      captureActive: captureActive, reduceMotion: reduceMotion)
     }
 
@@ -146,7 +170,21 @@ private final class KTVFluidLayerView: UIView {
     private var lastInstalledSize: CGSize = .zero
     private var lastActive: Bool?
     private var lastPalette: KTVFluidPalette?
-    private var lastActiveFlag = true
+    private var lastActiveFlag = false
+    private var lastForegroundFlag = true
+    /// True once the page has actually been presented. While presented, a
+    /// scene leaving `.active` (which legacy callers fold into
+    /// `active == false`) must freeze, not hide; only an explicit
+    /// not-presented apply in the active scene hides the layer.
+    private var hasBeenPresented = false
+    /// Set only by a not-presented apply in the active scene (page really
+    /// closed); backgrounding afterwards must not resurrect the layer.
+    private var dismissed = false
+    private var presented: Bool {
+        !dismissed && (lastActiveFlag || (hasBeenPresented && !lastForegroundFlag))
+    }
+    private var resignObserver: NSObjectProtocol?
+    private var becomeActiveObserver: NSObjectProtocol?
     private var lastPlayingFlag = true
     private var lastCaptureFlag = false
     /// Current drift speed (0...1) and its decay/ramp driver. The timer
@@ -167,11 +205,17 @@ private final class KTVFluidLayerView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         isUserInteractionEnabled = false
-        backgroundColor = .clear
+        // Cover-colour fallback base from the very first frame: even before
+        // the first palette apply / blob texture, the surface is the aurora
+        // palette's dark indigo, never clear-over-black.
+        let fallback = KTVFluidPalette.make(from: .fallback)
+        backgroundColor = fallback.depthBottom
+        layer.backgroundColor = fallback.depthBottom.cgColor
         layer.masksToBounds = true
-        layer.isOpaque = false
+        layer.isOpaque = true
 
         depthLayer.startPoint = CGPoint(x: 0.5, y: 0)
+        depthLayer.colors = [fallback.depthTop.cgColor, fallback.depthBottom.cgColor]
         depthLayer.endPoint = CGPoint(x: 0.5, y: 1)
         depthLayer.locations = [0, 1]
         layer.addSublayer(depthLayer)
@@ -183,6 +227,61 @@ private final class KTVFluidLayerView: UIView {
             blob.opacity = opacities[i]
             layer.addSublayer(blob)
         }
+
+        // Freeze in place the moment the scene resigns active (control
+        // layer / app switcher / background) without hiding, and put one
+        // frame back on screen immediately when it becomes active again,
+        // even if the SwiftUI update lands a turn later.
+        let center = NotificationCenter.default
+        resignObserver = center.addObserver(
+            forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sceneWillResignActive() }
+        }
+        becomeActiveObserver = center.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sceneDidBecomeActive() }
+        }
+    }
+
+    deinit {
+        if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
+        if let becomeActiveObserver { NotificationCenter.default.removeObserver(becomeActiveObserver) }
+    }
+
+    private func sceneWillResignActive() {
+        guard presented else { return }
+        isHidden = false
+        stopDriftTimer()
+        driftSpeed = 0
+        driftTarget = 0
+        for blob in blobs { CALayerPhaseSpeed.setSpeed(0, on: blob) }
+    }
+
+    private func sceneDidBecomeActive() {
+        guard presented else { return }
+        isHidden = false
+        restoreMissingContents()
+        setNeedsLayout()
+        layoutIfNeeded()
+        layer.setNeedsDisplay()
+        CATransaction.flush()
+    }
+
+    /// Re-install any blob texture / depth colours the system dropped
+    /// while backgrounded, so the first foreground frame is complete.
+    private func restoreMissingContents() {
+        guard let palette = lastPalette else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if depthLayer.colors == nil {
+            depthLayer.colors = [palette.depthTop.cgColor, palette.depthBottom.cgColor]
+        }
+        for (i, blob) in blobs.enumerated() where blob.contents == nil {
+            blob.contents = Self.blobTexture(color: palette.glow[i % palette.glow.count])
+        }
+        CATransaction.commit()
     }
 
     @available(*, unavailable)
@@ -271,21 +370,38 @@ private final class KTVFluidLayerView: UIView {
 
     // MARK: Apply
 
-    func apply(palette: KTVFluidPalette, active: Bool, playing: Bool,
+    func apply(palette: KTVFluidPalette, active: Bool, foreground: Bool, playing: Bool,
                captureActive: Bool, reduceMotion: Bool) {
+        let wasForeground = lastForegroundFlag
         lastPalette = palette
         lastActiveFlag = active
+        lastForegroundFlag = foreground
         lastPlayingFlag = playing
         lastCaptureFlag = captureActive
         lastReduceMotionFlag = reduceMotion
-        isHidden = !active
+        if active {
+            hasBeenPresented = true
+            dismissed = false
+        } else if foreground {
+            dismissed = true
+        }
+        // Decoupled from scenePhase: inactive/background freezes (below)
+        // but never hides a presented page.
+        isHidden = !presented
         layoutIfNeeded()
         applyCurrentState()
+        if foreground && !wasForeground && presented {
+            // Foreground return: one complete frame immediately, before
+            // the drift ramp resumes.
+            restoreMissingContents()
+            layer.setNeedsDisplay()
+            CATransaction.flush()
+        }
     }
 
     private func applyCurrentState() {
         guard let palette = lastPalette else { return }
-        let active = lastActiveFlag
+        let active = presented
         let captureActive = lastCaptureFlag
         let reduceMotion = lastReduceMotionFlag
         let size = bounds.size
@@ -301,6 +417,8 @@ private final class KTVFluidLayerView: UIView {
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
+            backgroundColor = palette.depthBottom
+            layer.backgroundColor = palette.depthBottom.cgColor
             depthLayer.colors = [palette.depthTop.cgColor, palette.depthBottom.cgColor]
             if !firstTime { depthLayer.add(fade, forKey: "ktv.fluid.depthFade") }
             for (i, blob) in blobs.enumerated() {
@@ -324,7 +442,10 @@ private final class KTVFluidLayerView: UIView {
         // A plain pause instead decays: drift speed eases exponentially to
         // rest (tau 0.7 s, settled in ~2 s) and ramps back on resume, so
         // the background exhales with the music rather than snapping.
-        let hardStop = !active || reduceMotion || captureActive
+        // Background/inactive is a hard freeze, not a hide: composition
+        // stays on screen at speed 0 (zero wakeups) for the switcher
+        // snapshot and the first foreground frame.
+        let hardStop = !active || !lastForegroundFlag || reduceMotion || captureActive
         let target: Float = hardStop ? 0 : (lastPlayingFlag ? 1 : 0)
         if hardStop {
             stopDriftTimer()

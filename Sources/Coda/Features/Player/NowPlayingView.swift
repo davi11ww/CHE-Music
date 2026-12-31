@@ -341,11 +341,13 @@ struct NowPlayingView: View {
         if let artworkImage {
             backdropArtwork = LyricFluidBackdropView(
                 artwork: artworkImage, configuration: backdropConfiguration,
-                isPlaying: backdropPlaying, settleOnPause: backdropSettleOnPause)
+                isPlaying: backdropPlaying, foreground: scenePhase != .background,
+                fallbackColors: colors, settleOnPause: backdropSettleOnPause)
         } else {
             backdropArtwork = LyricFluidBackdropView(
                 artwork: nil, configuration: backdropConfiguration,
-                isPlaying: backdropPlaying, settleOnPause: backdropSettleOnPause)
+                isPlaying: backdropPlaying, foreground: scenePhase != .background,
+                fallbackColors: colors, settleOnPause: backdropSettleOnPause)
         }
         #else
         let backdropPlaying = player.isPlaying && !immersive && !isKTVLyrics
@@ -362,9 +364,12 @@ struct NowPlayingView: View {
             if isKTVLyrics {
                 // KTV: never mount the hidden MelismaBackdrop Metal pipeline;
                 // the shared-player blurred ambient layer + veil is sufficient.
-                Color.black
+                NowPlayingFallbackGradient(colors: colors).opacity(0.88)
             } else {
-                backdropArtwork
+                ZStack {
+                    NowPlayingFallbackGradient(colors: colors).opacity(0.38)
+                    backdropArtwork
+                }
             }
         }
             .ignoresSafeArea()
@@ -421,6 +426,7 @@ struct NowPlayingView: View {
             // transparent at its layer's bounds, so a screen-sized
             // layer left a visible boundary where the blur ran out.
             ZStack {
+                NowPlayingFallbackGradient(colors: colors).opacity(0.88)
                 // 1) Fluid gradient base: cover-derived 5-colour glow field
                 //    that drifts slowly (CA keyframes), crossfades on song /
                 //    cover change, and freezes under screen capture / Reduce
@@ -428,8 +434,9 @@ struct NowPlayingView: View {
                 KTVFluidBackdrop(
                     colors: colors,
                     artworkKey: currentArtworkURL?.absoluteString,
-                    active: player.showNowPlaying && scenePhase == .active,
+                    active: player.showNowPlaying,
                     playing: player.isPlaying,
+                    foreground: scenePhase == .active,
                     reduceMotion: reducePlayerMotion
                 )
                 .frame(width: size.width, height: size.height)
@@ -1007,6 +1014,7 @@ struct NowPlayingView: View {
                     .animation(reducePlayerMotion ? nil
                         : .spring(response: 0.45, dampingFraction: 0.85), value: showsArtwork)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .zIndex(2)
                 iPadLyricsAnnotationButtons
                     .padding(.trailing, max(0, (width - contentWidth) / 2))
                     .padding(.bottom, portraitControlsHeight + 18)
@@ -1022,6 +1030,7 @@ struct NowPlayingView: View {
                     .animation(reducePlayerMotion ? nil
                         : .spring(response: 0.45, dampingFraction: 0.85), value: showsArtwork)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .zIndex(3)
             }
         }
         .frame(width: width)
@@ -1674,7 +1683,12 @@ struct NowPlayingView: View {
                 // enlarges it for adjustment (LyricsVocalControl).
                 LyricsVocalControl(isOpen: $showVocalCapsule,
                                    resetToken: vocalInteractionResetToken,
-                                   isSingingActive: player.vocalLevel < 0.999) {
+                                   isSingingActive: player.vocalLevel < 0.999,
+                                   onAdjustingChange: { adjusting in
+                                       portraitControlsInteractionActive = adjusting
+                                       if !adjusting { registerPortraitControlsActivity() }
+                                   }) {
+                    showTranslationMenu = false
                     registerPortraitControlsActivity()
                 }
                 .environmentObject(player)
@@ -1693,8 +1707,6 @@ struct NowPlayingView: View {
                 .accessibilityIdentifier("iPadLyricsRomajiButton")
             }
         }
-        .animation(reducePlayerMotion ? nil : .spring(response: 0.46, dampingFraction: 0.82),
-                   value: showVocalCapsule)
         #if os(iOS)
         .onChange(of: portraitControlsCollapsed) { collapsed in
             if collapsed {
@@ -1806,7 +1818,7 @@ struct NowPlayingView: View {
         }
         if hasLyricsTranslation {
             Button {
-                settings.showLyricsTranslation.toggle()
+                showTranslationMenu = true
             } label: {
                 AMTranslationGlyph(ink: .white.opacity(settings.showLyricsTranslation ? 1 : 0.72))
                     .frame(width: 26, height: 24)
@@ -1834,49 +1846,19 @@ struct NowPlayingView: View {
     /// Hidden when the song has no translation.
     @ViewBuilder
     private var lyricsTranslationCircleButton: some View {
-        if hasLyricsTranslation {
-            ZStack(alignment: .bottomLeading) {
-                if showTranslationMenu {
-                    translationGlassMenu
-                        .transition(.scale(scale: 0.18, anchor: .bottomLeading)
-                            .combined(with: .opacity))
-                } else {
-                    let active = settings.showLyricsTranslation
-                    Button {
-                        withAnimation(reducePlayerMotion ? nil
-                            : .spring(response: 0.42, dampingFraction: 0.82)) {
-                            showTranslationMenu = true
-                        }
-                        registerPortraitControlsActivity()
-                    } label: {
-                        ZStack {
-                            Circle()
-                                .fill(.white.opacity(active ? 0.92 : 0.20))
-                            AMTranslationGlyph(
-                                ink: active ? .black.opacity(0.82) : .white.opacity(0.92))
-                                .frame(width: 24, height: 24)
-                        }
-                        .frame(width: 38, height: 38)
-                        .contentShape(Circle())
-                        .frame(width: 44, height: 44)
-                        .contentShape(Circle())
-                    }
-                    .buttonStyle(.pressable)
-                    .transition(.scale(scale: 0.6, anchor: .bottomLeading)
-                        .combined(with: .opacity))
-                    .accessibilityLabel("歌词翻译")
-                    .accessibilityValue(active ? "已显示" : "已隐藏")
-                    .accessibilityHint("展开翻译菜单")
-                    .accessibilityAddTraits(active ? [.isSelected] : [])
-                    .accessibilityIdentifier("iPadLyricsTranslationButton")
-                }
-            }
-            .animation(reducePlayerMotion ? nil
-                : .spring(response: 0.42, dampingFraction: 0.82),
-                       value: showTranslationMenu)
-            .animation(reducePlayerMotion ? nil
-                : .spring(response: 0.34, dampingFraction: 0.82),
-                       value: settings.showLyricsTranslation)
+        if hasLyricsTranslation || hasLyricsRomaji {
+            AMTranslationControl(
+                isMenuOpen: $showTranslationMenu,
+                hasTranslation: hasLyricsTranslation,
+                translationOn: settings.showLyricsTranslation,
+                hasPronunciation: hasLyricsRomaji,
+                pronunciationOn: settings.lyricsAnnotation == .romaji,
+                onTogglePronunciation: {
+                    settings.lyricsAnnotation =
+                        settings.lyricsAnnotation == .romaji ? .off : .romaji
+                },
+                onToggleTranslation: { settings.showLyricsTranslation.toggle() },
+                onInteraction: { registerPortraitControlsActivity() })
         }
     }
 
@@ -1886,59 +1868,6 @@ struct NowPlayingView: View {
             showTranslationMenu = false
         }
         registerPortraitControlsActivity()
-    }
-
-    /// AM's secondary menu: one wide glass card, plain rows
-    /// （显示发音 / 隐藏翻译）, small bubble icons, no divider, no
-    /// checkmark — the row title itself carries the state.
-    private var translationGlassMenu: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if hasLyricsRomaji {
-                translationMenuRow(
-                    title: settings.lyricsAnnotation == .romaji ? "隐藏发音" : "显示发音",
-                    icon: "text.bubble",
-                    active: settings.lyricsAnnotation == .romaji) {
-                    settings.lyricsAnnotation =
-                        settings.lyricsAnnotation == .romaji ? .off : .romaji
-                }
-            }
-            translationMenuRow(
-                title: settings.showLyricsTranslation ? "隐藏翻译" : "显示翻译",
-                icon: "character.bubble",
-                active: settings.showLyricsTranslation) {
-                settings.showLyricsTranslation.toggle()
-            }
-        }
-        .padding(.vertical, 6)
-        .frame(width: 238)
-        .compatGlass(interactive: true,
-                     in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .shadow(color: .black.opacity(0.28), radius: 14, y: 5)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("lyricsTranslationGlassMenu")
-    }
-
-    private func translationMenuRow(title: String, icon: String, active: Bool,
-                                    action: @escaping () -> Void) -> some View {
-        Button {
-            action()
-            closeTranslationMenu()
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: icon)
-                    .font(.system(size: 15, weight: .regular))
-                    .frame(width: 20)
-                Text(title)
-                    .font(.system(size: 15, weight: .medium))
-                Spacer()
-            }
-            .foregroundStyle(.white.opacity(active ? 0.95 : 0.62))
-            .padding(.horizontal, 18)
-            .frame(height: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.pressable)
-        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     #if os(iOS)

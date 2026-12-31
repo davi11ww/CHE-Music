@@ -188,28 +188,33 @@ struct AMVocalCapsuleFace: View {
                 Spacer(minLength: 0)
                 AMSingGlyph(color: glyphColor ?? .black.opacity(isAdjusting ? 0.82 : 0.68))
                     .frame(width: glyphSize, height: glyphSize)
-                    .scaleEffect(isAdjusting ? 1.08 : 1, anchor: .bottom)
+                    .scaleEffect(isAdjusting ? 1.14 : 1, anchor: .bottom)
             }
-            .padding(.bottom, 8)
+            .padding(.bottom, max(6, height * 0.085))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
 
-            if isAdjusting && clampedLevel > 0.01 && clampedLevel < 0.99 {
-                GeometryReader { g in
-                    let y = min(max(g.size.height - fillHeight, 7), g.size.height - 7)
-                    Capsule()
-                        .fill(.white)
-                        .frame(width: width * 0.66, height: 7)
-                        .overlay {
-                            Capsule().strokeBorder(.black.opacity(0.14), lineWidth: 0.5)
-                        }
-                        .shadow(color: .white.opacity(0.55), radius: 6)
-                        .position(x: g.size.width / 2, y: y)
-                }
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+            // Handle is always present and fades/scales continuously instead
+            // of being inserted/removed (no one-frame pop at the 0/1 ends or
+            // when adjusting starts/stops). Extracted from the Doubao patch.
+            let edgeVisibility = min(1, max(0, min(clampedLevel, 1 - clampedLevel) / 0.08))
+            let handleOpacity = isAdjusting ? Double(edgeVisibility) : 0
+            GeometryReader { g in
+                let y = min(max(g.size.height - fillHeight, 7), max(7, g.size.height - 7))
+                Capsule()
+                    .fill(.white)
+                    .frame(width: width * 0.66, height: 7)
+                    .overlay {
+                        Capsule().strokeBorder(.black.opacity(0.14 * handleOpacity), lineWidth: 0.5)
+                    }
+                    .shadow(color: .white.opacity(0.55 * handleOpacity), radius: 6)
+                    .scaleEffect(0.72 + 0.28 * handleOpacity)
+                    .opacity(handleOpacity)
+                    .position(x: g.size.width / 2, y: y)
             }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
         .frame(width: width, height: height)
         .clipShape(Capsule())
@@ -325,30 +330,151 @@ struct VocalLevelSheet: View {
     }
 }
 
-// MARK: - Lyrics-page AM vocal control (single tap vs long press + adjust)
+// MARK: - Lyrics-page AM vocal control (single tap / drag / long press)
 
 #if os(iOS)
+/// Continuous AM Sing control surface for the portrait lyrics page.
+///
+/// One persistent view morphs between the compact mic square (34×34, r9),
+/// the open vertical capsule (38×96) and the enlarged adjusting capsule
+/// (46×100 + 1.06 scale). `openAmount` and `adjustAmount` are animatable so a
+/// spring interpolates geometry, fill, glyph size and rim every frame; there
+/// is no conditional two-view crossfade and no one-frame layout jump. The
+/// vocal fill itself reads `level` directly during a drag for 1:1 finger
+/// tracking (no lag/quantisation), and the handle fades continuously.
+struct AMVocalControlFace: View, Animatable {
+    var openAmount: CGFloat
+    var adjustAmount: CGFloat
+    let level: CGFloat
+    let isSingingActive: Bool
+
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(openAmount, adjustAmount) }
+        set {
+            openAmount = newValue.first
+            adjustAmount = newValue.second
+        }
+    }
+
+    private func clamp(_ value: CGFloat) -> CGFloat {
+        min(max(value.isFinite ? value : 0, 0), 1)
+    }
+
+    var body: some View {
+        let open = clamp(openAmount)
+        let adjust = clamp(adjustAmount)
+        let clamped = clamp(level)
+        let width = 34 + (38 - 34) * open + (46 - 38) * adjust
+        let height = 34 + (96 - 34) * open + (100 - 96) * adjust
+        let radius = 9 + (min(width, height) * 0.5 - 9) * open
+        let fillHeight = height * clamped * open
+        let baseFill = (isSingingActive ? 0.30 : 0.20) + 0.02 * open + 0.08 * adjust
+        let glyphSize = 21 + 1 * open + 3 * adjust
+        let glyphScale = 1 + 0.14 * adjust
+        let glyphBottom = 6.5 + (max(8, height * 0.085) - 6.5) * open
+        let rimOpacity = 0.55 * adjust
+
+        let edgeVisibility = min(1, max(0, min(clamped, 1 - clamped) / 0.04))
+        let handleOpacity = adjust * edgeVisibility
+
+        ZStack(alignment: .bottom) {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(.white.opacity(baseFill))
+
+            // Bottom-up opaque fill; clipped by the outer capsule silhouette.
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                Rectangle()
+                    .fill(.white.opacity(0.94 * open))
+                    .frame(width: width, height: max(0, fillHeight))
+            }
+            .frame(width: width, height: height, alignment: .bottom)
+
+            // Closed: white mic on translucent square. Open: dark mic near the
+            // bottom over the white fill. Crossfade continuously with `open`.
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                ZStack {
+                    AMSingGlyph(color: .white.opacity(isSingingActive ? 1 : 0.92))
+                        .opacity(1 - open)
+                    AMSingGlyph(color: .black.opacity(0.68 + 0.14 * adjust))
+                        .opacity(open)
+                }
+                .frame(width: glyphSize, height: glyphSize)
+                .scaleEffect(glyphScale, anchor: .bottom)
+            }
+            .padding(.bottom, glyphBottom)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+
+            GeometryReader { g in
+                let y = min(max(g.size.height - fillHeight, 7), max(7, g.size.height - 7))
+                Capsule()
+                    .fill(.white)
+                    .frame(width: width * 0.66, height: 7)
+                    .overlay {
+                        Capsule().strokeBorder(.black.opacity(0.14 * handleOpacity), lineWidth: 0.5)
+                    }
+                    .shadow(color: .white.opacity(0.55 * handleOpacity), radius: 6)
+                    .scaleEffect(0.72 + 0.28 * handleOpacity)
+                    .opacity(handleOpacity)
+                    .position(x: g.size.width / 2, y: y)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+        .frame(width: width, height: height)
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .strokeBorder(.white.opacity(rimOpacity), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .accessibilityHidden(true)
+
+    }
+}
+
 /// Apple Music-style Sing control for the portrait lyrics page.
 ///
-/// Two strictly separate gesture paths:
-/// - **Single tap**: toggles between the compact AM mic button and the AM
-///   vertical capsule (the existing Coda open/close 伴唱 logic). It toggles on
-///   finger-up with no wait for the long-press threshold, never scales the
-///   control and never changes `player.vocalLevel`.
-/// - **Long press** (0.40 s, movement allowance 12 pt): after recognition the
-///   control opens (if needed) and smoothly enlarges in place — capsule
-///   thickens from 38→46 pt, glyph and handle grow, rim highlights — emits at
-///   most one light haptic, then continues tracking the same finger
-///   relatively around the level captured at recognition. Releasing shrinks
-///   back to the compact capsule and never fires a second single-tap toggle.
+/// Three strictly separated gesture paths (state machine extracted from the
+/// Doubao build-234 patch; touch delivery hardened for build 246, see
+/// `AMVocalTouchSurface`):
+/// - **Single tap**: finger moves <= 8 pt (`tapSlop`) and lifts before the
+///   long-press threshold -> toggle open/close only; never changes
+///   `vocalLevel`, never scales the control, no wait before reacting.
+/// - **Direct drag on the open capsule**: movement > 8 pt enters adjustment
+///   immediately (no long-press required), with an 8 pt dead-zone then 1:1
+///   vertical travel (`adjustTravel = 96 pt` for 0...1). It enlarges smoothly
+///   with the same spring and emits at most one light haptic at threshold.
+///   Release keeps the value and never fires a tap / close. A vertically
+///   dominant drag from the closed mic also opens + adjusts; a horizontal
+///   swipe is ignored and never toggles.
+/// - **Long press** (0.40 s, movement allowance 12 pt): from closed it opens
+///   and enlarges; from open it enlarges. After recognition the same finger
+///   adjusts relatively from the touch-down level 1:1 along the vertical
+///   translation. Release only shrinks back and never fires a tap.
 ///
-/// Cancellation (finger leaving the press allowance before recognition,
-/// system gesture cancellation, incoming call/background, track change,
-/// controls collapse, artwork page, leaving lyrics/KTV, VoiceOver focus loss)
-/// collapses the enlarged state without applying a tap; the level already
-/// dragged stays (same as releasing). No timers, display links or polling:
-/// recognition uses SwiftUI's `LongPressGesture` and updates only run in
-/// gesture callbacks, and playback/lyrics rendering stay untouched.
+/// Why build 246 could tap-open but not drag: the old implementation rode a
+/// SwiftUI `DragGesture.simultaneously(with: LongPressGesture)` plus
+/// `@GestureState`/`onChange` cleanup. That left two failure modes on device:
+/// (1) gesture arbitration against the lyrics scroll view / parent tap and
+/// swipe recognizers could cancel the SwiftUI drag after touch-down (tap
+/// still worked, vertical drag never reached `onChanged` past the dead-zone),
+/// and (2) `cancelInteraction()` (own tap-close via `onChange(of: isOpen)`,
+/// resetToken, track/scene changes) could set `gestureSuppressed` after the
+/// `gestureActive` reset had already run, silently swallowing the *next*
+/// touch. Touch delivery therefore now goes through a UIKit surface whose
+/// recognizers begin on touch-down and require competing pans to fail, and
+/// suppression is scoped to the in-flight touch only: it is cleared by that
+/// touch's end/cancel and by the next touch-down, never carried across.
+///
+/// Cancellation (system cancel, background/inactive, track change,
+/// resetToken, controls collapse / artwork / panel / KTV switch,
+/// disappearance) suppresses the remaining touch and shrinks immediately
+/// without toggling; the value already reached stays. No data -> caller
+/// hides the whole control.
 struct LyricsVocalControl: View {
     @EnvironmentObject private var player: PlayerService
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -360,113 +486,105 @@ struct LyricsVocalControl: View {
     let resetToken: Int
     /// True when vocal has been pulled below the original mix.
     let isSingingActive: Bool
+    /// Lets the parent hold off its controls auto-collapse while the finger
+    /// is adjusting (otherwise the idle timer collapses mid-drag, bumps
+    /// `resetToken` and cancels the adjustment). Declared before
+    /// `onInteraction` so existing trailing-closure call sites keep binding
+    /// to `onInteraction`.
+    var onAdjustingChange: (Bool) -> Void = {}
     var onInteraction: () -> Void = {}
 
-    // 0.40 s sits in the requested 0.35–0.45 s window: long enough that a
-    // normal tap never trips it, short enough that the capsule reacts while
-    // the finger is still down.
+    // 0.40 s sits in the requested 0.35–0.45 s window.
     static let longPressDuration: Double = 0.40
+    /// Single tap tolerance; movement beyond this is never a tap.
+    private let tapSlop: CGFloat = 8
+    /// Long-press movement allowance (slightly above tapSlop so a small
+    /// finger roll while holding still can still recognize; our own
+    /// movedTooFar is set at tapSlop, so crossing 8 pt always cancels the
+    /// tap path).
     private let exitDistance: CGFloat = 12
+    /// Vertical travel for 0...100 % vocal level.
     private let adjustTravel: CGFloat = 96
 
     @State private var pressActive = false
     @State private var longPressFired = false
     @State private var movedTooFar = false
-    @State private var gestureSuppressed = false
+    @State private var touchSuppressed = false
     @State private var isAdjusting = false
-    @State private var isDragAdjusting = false
-    @State private var pressStartLevel: Float = 1
-    @State private var pressStartY: CGFloat = 0
     @State private var adjustStartLevel: Float = 1
-    @State private var adjustStartY: CGFloat = 0
-    @State private var lastGlobalLocation: CGPoint = .zero
-    @GestureState private var gestureActive = false
+    @State private var startLocation: CGPoint = .zero
+    @State private var lastLocation: CGPoint = .zero
+    @State private var hapticFired = false
 
     private var level: CGFloat {
         CGFloat(min(max(player.vocalLevel, 0), 1))
     }
 
-    private var motionDisabled: Bool {
-        reduceMotion
-    }
-
     private var interactionAnimation: Animation? {
-        if motionDisabled { return nil }
-        // AM's capsule grows out of the mic disc rather than swapping
-        // views: a slightly longer, softer spring lets the height, fill
-        // and glyph travel together without the old stiff pop.
-        return .spring(response: 0.46, dampingFraction: 0.82)
-    }
-
-    private var adjustAnimation: Animation? {
-        if motionDisabled { return nil }
-        return .spring(response: 0.36, dampingFraction: 0.86)
+        if reduceMotion { return nil }
+        return .spring(response: 0.34, dampingFraction: 0.78)
     }
 
     var body: some View {
-        // One persistent capsule morphs between the mic disc and the
-        // expanded Sing bar. Keeping a single face (instead of swapping
-        // two views with transitions) is what makes the AM motion read
-        // as liquid growth rather than a stiff crossfade.
-        AMVocalCapsuleFace(
-            level: level,
-            width: isAdjusting ? 46 : 38,
-            height: isOpen ? (isAdjusting ? 104 : 96) : 38,
-            isAdjusting: isAdjusting || isDragAdjusting,
-            glyphSize: isAdjusting ? 25 : 22,
-            trackOpacity: isOpen ? nil : (isSingingActive ? 0.30 : 0.20),
-            fillOpacity: isOpen ? 0.94 : 0,
-            glyphColor: isOpen
-                ? .black.opacity(isAdjusting || isDragAdjusting ? 0.82 : 0.68)
-                : .white.opacity(isSingingActive ? 1 : 0.92))
-            .opacity(pressActive && !isOpen && !longPressFired ? 0.82 : 1)
-            .scaleEffect(pressActive && !isOpen && !longPressFired && !motionDisabled ? 0.96 : 1,
-                         anchor: .bottom)
-        // Closed: 44pt hit target. Open: 96pt layout height anchored at the
-        // bottom, so callers bottom-aligned (floater stack and split footer)
-        // grow only upward and never move the button, lyrics or scrubber.
-        .frame(width: 44, height: isOpen ? 96 : 44, alignment: .bottom)
-        .animation(interactionAnimation, value: isOpen)
-        .animation(adjustAnimation, value: isAdjusting)
-        .animation(adjustAnimation, value: isDragAdjusting)
-        .animation(adjustAnimation, value: pressActive)
-        .contentShape(Rectangle())
-        .highPriorityGesture(controlGesture)
-        .onChange(of: gestureActive) { active in
-            if !active {
-                if gestureSuppressed { gestureSuppressed = false }
-                if pressActive || longPressFired || movedTooFar || isAdjusting || isDragAdjusting {
-                    finishPress()
+        AMVocalControlFace(openAmount: isOpen ? 1 : 0,
+                           adjustAmount: isAdjusting ? 1 : 0,
+                           level: level,
+                           isSingingActive: isSingingActive)
+            .scaleEffect(isAdjusting ? 1.06 : 1, anchor: .bottom)
+            // Closed: 44pt hit target. Open: 96pt layout height anchored at
+            // the bottom, so callers bottom-aligned grow only upward and
+            // never move the button, lyrics or scrubber.
+            .frame(width: 44, height: isOpen ? 96 : 44, alignment: .bottom)
+            .contentShape(Rectangle())
+            // The UIKit touch surface covers the whole hit frame (44x44
+            // closed, 44x96 open) and is the only touch receiver: the face
+            // itself never hit-tests, so nothing in the SwiftUI tree can
+            // arbitrate the drag away after touch-down.
+            .overlay {
+                AMVocalTouchSurface(
+                    longPressDuration: Self.longPressDuration,
+                    longPressAllowance: exitDistance,
+                    onBegan: touchBegan,
+                    onMoved: touchMoved,
+                    onLongPress: touchLongPressed,
+                    onEnded: touchEnded,
+                    onCancelled: touchCancelled)
+            }
+            .animation(interactionAnimation, value: isOpen)
+            .animation(interactionAnimation, value: isAdjusting)
+            .onChange(of: resetToken) { _ in cancelInteraction() }
+            .onChange(of: isOpen) { open in
+                // External close while a press is in flight cancels it; our
+                // own tap close runs toggleOpen() then finishPress() in the
+                // same callback, so this check sees no active press and does
+                // nothing (and can no longer poison the next touch).
+                if !open && pressActive {
+                    cancelInteraction()
                 }
             }
-        }
-        .onChange(of: resetToken) { _ in cancelInteraction() }
-        .onChange(of: isOpen) { open in
-            if !open { cancelInteraction() }
-        }
-        .onChange(of: player.currentTrack?.id) { _ in cancelInteraction() }
-        .onChange(of: scenePhase) { phase in
-            if phase != .active { cancelInteraction() }
-        }
-        .onDisappear { cancelInteraction() }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("伴唱人声调节")
-        .accessibilityValue(accessibilityValueText)
-        .accessibilityHint(isOpen
-            ? "上下拖动调节原唱人声；轻点收起；长按放大后拖动调节，松手保留当前值"
-            : "轻点展开；长按后上下拖动调节原唱人声，松手保留当前值")
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAddTraits(isSingingActive ? .isSelected : [])
-        .accessibilityAdjustableAction { direction in
-            let step: Float = 0.05
-            switch direction {
-            case .increment: player.vocalLevel = min(1, player.vocalLevel + step)
-            case .decrement: player.vocalLevel = max(0, player.vocalLevel - step)
-            @unknown default: break
+            .onChange(of: player.currentTrack?.id) { _ in cancelInteraction() }
+            .onChange(of: scenePhase) { phase in
+                if phase != .active { cancelInteraction() }
             }
-            onInteraction()
-        }
-        .accessibilityIdentifier(isOpen ? "lyricsVocalSlider" : "lyricsVocalButton")
+            .onDisappear { cancelInteraction() }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("伴唱人声调节")
+            .accessibilityValue(accessibilityValueText)
+            .accessibilityHint(isOpen
+                ? "轻点收起；上下拖动或长按后拖动调节原唱人声，松手保留当前值"
+                : "轻点展开；长按并拖动调节原唱人声，松手保留当前值")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAddTraits(isSingingActive ? .isSelected : [])
+            .accessibilityAdjustableAction { direction in
+                let step: Float = 0.05
+                switch direction {
+                case .increment: player.vocalLevel = min(1, player.vocalLevel + step)
+                case .decrement: player.vocalLevel = max(0, player.vocalLevel - step)
+                @unknown default: break
+                }
+                onInteraction()
+            }
+            .accessibilityIdentifier(isOpen ? "lyricsVocalSlider" : "lyricsVocalButton")
     }
 
     private var accessibilityValueText: String {
@@ -476,112 +594,286 @@ struct LyricsVocalControl: View {
         return "\(state)，\(singing)，原唱人声\(percent)%"
     }
 
-    private var controlGesture: some Gesture {
-        let drag = DragGesture(minimumDistance: 0, coordinateSpace: .global)
-            .updating($gestureActive) { _, active, _ in active = true }
-            .onChanged { value in
-                guard !gestureSuppressed else { return }
-                if isAdjusting || isDragAdjusting {
-                    lastGlobalLocation = value.location
-                    updateLevel(atY: value.location.y)
-                    return
-                }
-                if !pressActive {
-                    pressActive = true
-                    movedTooFar = false
-                    longPressFired = false
-                    pressStartLevel = player.vocalLevel
-                    pressStartY = value.startLocation.y
-                }
-                lastGlobalLocation = value.location
-                // Once the capsule is open (single tap), dragging on it
-                // adjusts directly — no long press required. The first
-                // few points are a dead zone so a tap-to-close never
-                // nudges the level; past it the fill follows the finger
-                // relative to where the touch began.
-                if isOpen && abs(value.translation.height) > 5 {
-                    adjustStartLevel = pressStartLevel
-                    adjustStartY = pressStartY
-                    withAnimation(adjustAnimation) { isDragAdjusting = true }
-                    onInteraction()
-                    updateLevel(atY: value.location.y)
-                    return
-                }
-                if !longPressFired {
-                    let dx = value.translation.width
-                    let dy = value.translation.height
-                    if (dx * dx + dy * dy).squareRoot() > exitDistance { movedTooFar = true }
-                }
-            }
-            .onEnded { value in
-                if gestureSuppressed {
-                    gestureSuppressed = false
-                    return
-                }
-                if isAdjusting || isDragAdjusting {
-                    lastGlobalLocation = value.location
-                    updateLevel(atY: value.location.y)
-                } else if pressActive && !longPressFired && !movedTooFar {
-                    toggleOpen()
-                }
-                finishPress()
-            }
+    // MARK: Touch state machine (locations are window coordinates)
 
-        let longPress = LongPressGesture(minimumDuration: Self.longPressDuration,
-                                         maximumDistance: exitDistance)
-            .onEnded { _ in
-                guard pressActive, !gestureSuppressed, !movedTooFar, !longPressFired,
-                      !isDragAdjusting else { return }
-                longPressFired = true
-                adjustStartLevel = player.vocalLevel
-                adjustStartY = lastGlobalLocation.y
-                onInteraction()
-                #if os(iOS)
-                // At most one light haptic at recognition; never on tap, never
-                // repeating while the finger drags.
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                #endif
-                withAnimation(adjustAnimation) {
-                    if !isOpen { isOpen = true }
-                    isAdjusting = true
-                }
-            }
-
-        return drag.simultaneously(with: longPress)
+    private func touchBegan(at location: CGPoint) {
+        // A fresh touch-down always starts clean: suppression only ever
+        // applies to the remainder of the touch that was cancelled.
+        touchSuppressed = false
+        pressActive = true
+        longPressFired = false
+        movedTooFar = false
+        hapticFired = false
+        startLocation = location
+        lastLocation = location
+        adjustStartLevel = player.vocalLevel
+        // Reset the parent's idle-collapse timer at touch-down, not only
+        // once adjustment begins.
+        onInteraction()
     }
 
-    private func updateLevel(atY y: CGFloat) {
+    private func touchMoved(to location: CGPoint) {
+        guard pressActive, !touchSuppressed else { return }
+        lastLocation = location
+        let translation = CGSize(width: location.x - startLocation.x,
+                                 height: location.y - startLocation.y)
+        if isAdjusting {
+            updateLevel(translation: translation, startLevel: adjustStartLevel)
+            return
+        }
+        let distance = (translation.width * translation.width
+            + translation.height * translation.height).squareRoot()
+        guard distance > tapSlop else { return }
+        movedTooFar = true
+        // Any drag past the tap slop is its own adjustment path: do not
+        // require the long-press threshold first. On the open capsule a
+        // vertical drag adjusts directly; on the closed mic a
+        // vertically-dominant drag opens + adjusts (a horizontal swipe is
+        // ignored and never toggles). Pass the touch-down baseline
+        // explicitly so the first drag frame never depends on a
+        // just-written @State value.
+        guard !longPressFired else { return }
+        let verticalDrag = abs(translation.height) > abs(translation.width)
+        if isOpen || verticalDrag {
+            beginAdjust(openIfNeeded: !isOpen)
+            updateLevel(translation: translation, startLevel: adjustStartLevel)
+        }
+    }
+
+    private func touchLongPressed() {
+        guard pressActive, !touchSuppressed, !longPressFired,
+              !movedTooFar, !isAdjusting else { return }
+        longPressFired = true
+        beginAdjust(openIfNeeded: true)
+    }
+
+    private func touchEnded(at location: CGPoint) {
+        if touchSuppressed {
+            touchSuppressed = false
+            finishPress()
+            return
+        }
+        guard pressActive else {
+            finishPress()
+            return
+        }
+        lastLocation = location
+        let translation = CGSize(width: location.x - startLocation.x,
+                                 height: location.y - startLocation.y)
+        let distance = (translation.width * translation.width
+            + translation.height * translation.height).squareRoot()
+        if isAdjusting {
+            updateLevel(translation: translation, startLevel: adjustStartLevel)
+        } else if !longPressFired && !movedTooFar && distance <= tapSlop {
+            toggleOpen()
+        }
+        finishPress()
+    }
+
+    private func touchCancelled() {
+        // System cancellation (scroll takeover elsewhere, call, gesture
+        // interruption): shrink, keep the value already reached, never
+        // toggle, and leave no state behind for the next touch.
+        touchSuppressed = false
+        finishPress()
+    }
+
+    private func beginAdjust(openIfNeeded: Bool) {
+        guard !isAdjusting else { return }
+        withAnimation(interactionAnimation) {
+            if openIfNeeded && !isOpen { isOpen = true }
+            isAdjusting = true
+        }
+        if !hapticFired {
+            hapticFired = true
+            // One light tap at threshold crossing (long press or first drag
+            // threshold), never per drag update and never on single tap.
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+        onInteraction()
+        onAdjustingChange(true)
+    }
+
+    private func updateLevel(translation: CGSize, startLevel: Float) {
         guard adjustTravel > 0 else { return }
-        let delta = Float(-(y - adjustStartY) / adjustTravel)
-        player.vocalLevel = min(1, max(0, adjustStartLevel + delta))
+        var dy = translation.height
+        if !longPressFired {
+            // Direct drag from the open capsule: remove the 8 pt tap
+            // dead-zone in the drag direction so level starts exactly where
+            // the finger crossed the threshold (no jump at drag start), then
+            // tracks 1:1.
+            if dy > 0 { dy = max(0, dy - tapSlop) }
+            else if dy < 0 { dy = min(0, dy + tapSlop) }
+        }
+        let delta = Float(-dy / adjustTravel)
+        let next = min(1, max(0, startLevel + delta))
+        if abs(next - player.vocalLevel) > 0.0001 {
+            player.vocalLevel = next
+        }
     }
 
     private func toggleOpen() {
-        let next = !isOpen
-        withAnimation(interactionAnimation) { isOpen = next }
+        withAnimation(interactionAnimation) { isOpen.toggle() }
         onInteraction()
     }
 
     private func finishPress() {
-        let wasAdjusting = isAdjusting || isDragAdjusting
+        let wasAdjusting = isAdjusting
         pressActive = false
         longPressFired = false
         movedTooFar = false
+        hapticFired = false
         if wasAdjusting {
-            withAnimation(adjustAnimation) {
-                isAdjusting = false
-                isDragAdjusting = false
-            }
+            withAnimation(interactionAnimation) { isAdjusting = false }
+            onAdjustingChange(false)
         }
     }
 
     private func cancelInteraction() {
         // A reset can arrive while the finger is still down (track change,
-        // background, controls collapsing). Suppress the rest of that gesture
-        // so its eventual finger-up cannot toggle or seek; the next touch is
-        // accepted normally once `gestureActive` drops to false.
-        if gestureActive { gestureSuppressed = true }
+        // background, controls collapsing). Suppress only the rest of that
+        // touch so its eventual finger-up cannot toggle or change the
+        // value; `touchEnded`/`touchCancelled`/`touchBegan` all clear the
+        // flag, so the next touch is always accepted normally.
+        if pressActive { touchSuppressed = true }
         finishPress()
+    }
+}
+
+/// UIKit touch delivery for `LyricsVocalControl`.
+///
+/// A zero-duration long-press recognizer tracks the finger from touch-down
+/// and a 0.40 s recognizer reports the long press; the two recognize
+/// simultaneously with each other and with nothing else. Competing pan
+/// recognizers (lyrics scroll view, page swipe, scrubber) are required to
+/// wait for these to fail — they begin immediately on a touch that started
+/// on the capsule, so the pan never steals the vertical drag. This is the
+/// piece SwiftUI's `highPriorityGesture` could not guarantee against UIKit
+/// recognizers in sibling/ancestor layers, which is how build 246 ended up
+/// tap-to-open but impossible to drag on device.
+private struct AMVocalTouchSurface: UIViewRepresentable {
+    let longPressDuration: Double
+    let longPressAllowance: CGFloat
+    var onBegan: (CGPoint) -> Void
+    var onMoved: (CGPoint) -> Void
+    var onLongPress: () -> Void
+    var onEnded: (CGPoint) -> Void
+    var onCancelled: () -> Void
+
+    func makeUIView(context: Context) -> TouchView {
+        let view = TouchView()
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.isUserInteractionEnabled = true
+        view.isAccessibilityElement = false
+        view.accessibilityElementsHidden = true
+        view.configure(longPressDuration: longPressDuration,
+                       longPressAllowance: longPressAllowance)
+        applyCallbacks(to: view)
+        return view
+    }
+
+    func updateUIView(_ view: TouchView, context: Context) {
+        applyCallbacks(to: view)
+    }
+
+    private func applyCallbacks(to view: TouchView) {
+        view.onBegan = onBegan
+        view.onMoved = onMoved
+        view.onLongPress = onLongPress
+        view.onEnded = onEnded
+        view.onCancelled = onCancelled
+    }
+
+    final class TouchView: UIView, UIGestureRecognizerDelegate {
+        var onBegan: ((CGPoint) -> Void)?
+        var onMoved: ((CGPoint) -> Void)?
+        var onLongPress: (() -> Void)?
+        var onEnded: ((CGPoint) -> Void)?
+        var onCancelled: (() -> Void)?
+
+        private var trackingRecognizer: UILongPressGestureRecognizer?
+        private var longPressRecognizer: UILongPressGestureRecognizer?
+
+        func configure(longPressDuration: Double, longPressAllowance: CGFloat) {
+            let tracking = UILongPressGestureRecognizer(
+                target: self, action: #selector(trackingChanged(_:)))
+            tracking.minimumPressDuration = 0
+            tracking.allowableMovement = .greatestFiniteMagnitude
+            tracking.cancelsTouchesInView = true
+            tracking.delaysTouchesBegan = false
+            tracking.delaysTouchesEnded = false
+            tracking.delegate = self
+            addGestureRecognizer(tracking)
+            trackingRecognizer = tracking
+
+            let longPress = UILongPressGestureRecognizer(
+                target: self, action: #selector(longPressChanged(_:)))
+            longPress.minimumPressDuration = longPressDuration
+            longPress.allowableMovement = longPressAllowance
+            longPress.cancelsTouchesInView = true
+            longPress.delaysTouchesBegan = false
+            longPress.delaysTouchesEnded = false
+            longPress.delegate = self
+            addGestureRecognizer(longPress)
+            longPressRecognizer = longPress
+        }
+
+        private func windowLocation(of gesture: UIGestureRecognizer) -> CGPoint {
+            // Window coordinates keep translation stable while the capsule
+            // itself grows/moves under the finger during the morph.
+            gesture.location(in: nil)
+        }
+
+        @objc private func trackingChanged(_ gesture: UILongPressGestureRecognizer) {
+            switch gesture.state {
+            case .began:
+                onBegan?(windowLocation(of: gesture))
+            case .changed:
+                onMoved?(windowLocation(of: gesture))
+            case .ended:
+                onEnded?(windowLocation(of: gesture))
+            case .cancelled, .failed:
+                onCancelled?()
+            default:
+                break
+            }
+        }
+
+        @objc private func longPressChanged(_ gesture: UILongPressGestureRecognizer) {
+            if gesture.state == .began {
+                onLongPress?()
+            }
+        }
+
+        // Only our own two recognizers may recognize together; every other
+        // recognizer (lyrics tap, page swipe, scrubber, dismiss tap) is
+        // excluded for touches that start on the capsule.
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            let ours: [UIGestureRecognizer?] = [trackingRecognizer, longPressRecognizer]
+            return ours.contains(where: { $0 === gestureRecognizer })
+                && ours.contains(where: { $0 === otherGestureRecognizer })
+        }
+
+        // Competing pans must wait for our recognizers to fail. Tracking
+        // begins on touch-down and only ends at finger-up, so a scroll/page
+        // pan can never take over a drag that started on the capsule.
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            otherGestureRecognizer is UIPanGestureRecognizer
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            false
+        }
     }
 }
 #endif

@@ -27,6 +27,18 @@ import UIKit
 /// - no per-frame work runs while hidden, backgrounded or settled paused; a
 ///   foreground pause gets only the renderer's own short `pauseRelax` exhale.
 ///
+/// Resilience (never black): `foreground` is decoupled from playback/page
+/// visibility. Backgrounding stops the timer but keeps the view, its GPU
+/// resources and its last frame mounted and visible — nothing is hidden or
+/// cleared — and returning to foreground requests one redraw immediately.
+/// The same single-frame request fires on artwork change, bounds/drawable
+/// size change (e.g. the control layer expanding) and window re-attach,
+/// which are exactly the moments a stopped timer would otherwise leave a
+/// cleared, near-black drawable on screen. Under the Metal surface sits a
+/// cover-colour gradient (see `NowPlayingFallbackGradient`'s palette) and
+/// the MTKView is non-opaque with a cover-derived clear colour, so even a
+/// missing drawable shows cover colour, never black.
+///
 /// Dependency note: relies on `FluidBackdropView` hosting an `MTKView` subview
 /// (MelismaBackground 1.x: `addSubview(metalView)` in `commonInit`). If that
 /// subview is absent the wrapper leaves the original 30 fps configuration
@@ -36,6 +48,17 @@ struct LyricFluidBackdropView: UIViewRepresentable {
     var artwork: UIImage?
     var configuration: BackdropConfiguration
     var isPlaying: Bool
+    /// False while the app is backgrounded. Keeps GPU resources alive and
+    /// the timer stopped; returning foreground requests one redraw
+    /// immediately so the first foreground frame is never empty/black.
+    /// Defaults true; the internal `scenePhase` gate applies either way.
+    var foreground: Bool = true
+    /// Cover colours for the non-black fallback gradient/clear colour.
+    /// Nil derives them from `artwork` (cached extraction) or the aurora
+    /// fallback palette, so existing call sites are covered unchanged.
+    var fallbackColors: ArtworkColors? = nil
+    @Environment(\.scenePhase) private var scenePhase
+    private var effectiveForeground: Bool { foreground && scenePhase != .background }
     /// True only while this backdrop is the visible foreground lyrics surface.
     /// Allows the renderer's pause-relax exhale to finish; background, KTV and
     /// artwork pages stop immediately with zero wakeups.
@@ -59,7 +82,8 @@ struct LyricFluidBackdropView: UIViewRepresentable {
         // isPlaying property observers that call updateRenderLoopState().
         coordinator.enforceOnDemand(on: view)
         coordinator.apply(artwork: artwork, configuration: configuration,
-                          isPlaying: isPlaying, settleOnPause: settleOnPause)
+                          isPlaying: isPlaying, settleOnPause: settleOnPause,
+                          foreground: effectiveForeground, fallbackColors: fallbackColors)
         return view
     }
 
@@ -68,7 +92,8 @@ struct LyricFluidBackdropView: UIViewRepresentable {
         coordinator.backdropView = uiView
         coordinator.attachMetalViewIfNeeded(to: uiView)
         coordinator.apply(artwork: artwork, configuration: configuration,
-                          isPlaying: isPlaying, settleOnPause: settleOnPause)
+                          isPlaying: isPlaying, settleOnPause: settleOnPause,
+                          foreground: effectiveForeground, fallbackColors: fallbackColors)
     }
 
     static func dismantleUIView(_ uiView: FluidBackdropView, coordinator: Coordinator) {
@@ -84,7 +109,14 @@ struct LyricFluidBackdropView: UIViewRepresentable {
         weak var metalView: MTKView?
         private var timer: Timer?
         private var isPlaying = false
+        private var foreground = true
         private var settleOnPause = false
+        private let fallbackGradient = CAGradientLayer()
+        private var fallbackPaletteKey = ""
+        private var lastBoundsSize: CGSize = .zero
+        private var lastHadWindow = false
+        private var becomeActiveObserver: NSObjectProtocol?
+        private var resignActiveObserver: NSObjectProtocol?
         private var pauseCycleStarted = false
         private var pauseDeadline: CFTimeInterval?
         private var screenMaxFPS = 120
@@ -93,7 +125,46 @@ struct LyricFluidBackdropView: UIViewRepresentable {
         private var lastScheduleSignature: String?
         private var lastStopReason: String?
 
-        deinit { timer?.invalidate() }
+        init() {
+            // Foreground return must repaint even if the SwiftUI update
+            // lands a turn later; resigning active freezes the timer
+            // without hiding or clearing the last frame.
+            let center = NotificationCenter.default
+            becomeActiveObserver = center.addObserver(
+                forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.sceneDidBecomeActive() }
+            }
+            resignActiveObserver = center.addObserver(
+                forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.stopTimer(reason: "后台冻结") }
+            }
+        }
+
+        deinit {
+            timer?.invalidate()
+            if let becomeActiveObserver { NotificationCenter.default.removeObserver(becomeActiveObserver) }
+            if let resignActiveObserver { NotificationCenter.default.removeObserver(resignActiveObserver) }
+        }
+
+        private func sceneDidBecomeActive() {
+            guard let view = backdropView else { return }
+            attachMetalViewIfNeeded(to: view)
+            requestSingleFrame()
+            syncTimer(for: view)
+        }
+
+        /// One explicit redraw, right now. The MTKView may have lost its
+        /// drawable while backgrounded / resized / detached; this recreates
+        /// it without touching the simulation phase. No-op in background.
+        func requestSingleFrame() {
+            guard let view = backdropView, let metal = metalView,
+                  view.window != nil,
+                  UIApplication.shared.applicationState != .background else { return }
+            enforceOnDemand(on: view)
+            metal.setNeedsDisplay()
+        }
 
         func attachMetalViewIfNeeded(to view: FluidBackdropView) {
             if metalView == nil {
@@ -111,6 +182,23 @@ struct LyricFluidBackdropView: UIViewRepresentable {
                 metalView = view.subviews.compactMap { $0 as? MTKView }.first
             }
             guard let metal = metalView else { return }
+            // Non-opaque Metal surface over the cover-colour gradient: a
+            // missing/cleared drawable shows cover colour, never black.
+            if metal.isOpaque { metal.isOpaque = false }
+            if metal.backgroundColor != .clear { metal.backgroundColor = .clear }
+            if metal.layer.isOpaque { metal.layer.isOpaque = false }
+            if fallbackGradient.superlayer == nil {
+                fallbackGradient.startPoint = CGPoint(x: 0, y: 0)
+                fallbackGradient.endPoint = CGPoint(x: 1, y: 1)
+                fallbackGradient.locations = [0, 0.35, 0.7, 1]
+                view.layer.insertSublayer(fallbackGradient, at: 0)
+            }
+            if fallbackGradient.frame != view.bounds {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                fallbackGradient.frame = view.bounds
+                CATransaction.commit()
+            }
             // Event-driven MTKView: UIKit calls draw(_:) on display pass after
             // setNeedsDisplay(); MTKView's own CADisplayLink stays disabled.
             if !metal.enableSetNeedsDisplay {
@@ -129,12 +217,16 @@ struct LyricFluidBackdropView: UIViewRepresentable {
         func apply(artwork: UIImage?,
                    configuration: BackdropConfiguration,
                    isPlaying: Bool,
-                   settleOnPause: Bool) {
+                   settleOnPause: Bool,
+                   foreground: Bool,
+                   fallbackColors: ArtworkColors?) {
             guard let view = backdropView else { return }
             let previousPlaying = self.isPlaying
             let previousSettleAllowed = self.settleOnPause
+            let wasForeground = self.foreground
             self.isPlaying = isPlaying
             self.settleOnPause = settleOnPause
+            self.foreground = foreground
 
             let onDemand = metalView != nil
             var effective = configuration
@@ -151,12 +243,15 @@ struct LyricFluidBackdropView: UIViewRepresentable {
                 view.isPlaying = isPlaying
             }
             let cgImage = artwork?.cgImage
-            if !hasAppliedInitialArtwork || lastArtwork !== cgImage {
+            let artworkChanged = !hasAppliedInitialArtwork || lastArtwork !== cgImage
+            if artworkChanged {
                 let animated = hasAppliedInitialArtwork
                 hasAppliedInitialArtwork = true
                 lastArtwork = cgImage
                 view.setArtwork(cgImage, animated: animated)
             }
+            updateFallback(colors: fallbackColors, artwork: artwork,
+                           artworkChanged: artworkChanged, view: view)
 
             if onDemand {
                 enforceOnDemand(on: view)
@@ -168,14 +263,71 @@ struct LyricFluidBackdropView: UIViewRepresentable {
                         guard let self, let view else { return }
                         self.attachMetalViewIfNeeded(to: view)
                         self.enforceOnDemand(on: view)
+                        if view.bounds.size != self.lastBoundsSize {
+                            self.lastBoundsSize = view.bounds.size
+                            if self.foreground { self.requestSingleFrame() }
+                        }
                         self.syncTimer(for: view)
                     }
                 }
             }
             updatePauseDeadline(previousPlaying: previousPlaying,
                                 previousSettleAllowed: previousSettleAllowed)
+            // Single-frame repaint at every moment a stopped timer could
+            // leave a cleared drawable: foreground return, new artwork,
+            // bounds/drawable resize (control layer expanding), window
+            // re-attach. The cover-colour gradient covers the gap until
+            // this frame lands.
+            let sizeChanged = view.bounds.size != lastBoundsSize
+            lastBoundsSize = view.bounds.size
+            let hasWindow = view.window != nil
+            let windowReattached = hasWindow && !lastHadWindow
+            lastHadWindow = hasWindow
+            if foreground && (!wasForeground || artworkChanged || sizeChanged || windowReattached) {
+                requestSingleFrame()
+            }
             syncTimer(for: view)
             noteScheduleIfNeeded()
+        }
+
+        private func updateFallback(colors: ArtworkColors?, artwork: UIImage?,
+                                    artworkChanged: Bool, view: FluidBackdropView) {
+            guard colors != nil || artworkChanged || fallbackPaletteKey.isEmpty else { return }
+            let resolved: ArtworkColors
+            if let colors {
+                resolved = colors
+            } else if let artwork {
+                // Cached extraction; only re-derived on artwork change
+                // because the palette key below short-circuits repeats.
+                let key = artwork.cgImage.map {
+                    "lyric-fluid-fallback-\(Unmanaged.passUnretained($0).toOpaque())"
+                } ?? "lyric-fluid-fallback"
+                resolved = ArtworkPalette.extract(from: artwork, cacheKey: key)
+            } else {
+                resolved = .fallback
+            }
+            let palette = KTVFluidPalette.make(from: resolved)
+            guard palette.key != fallbackPaletteKey else { return }
+            fallbackPaletteKey = palette.key
+            let glows = palette.glow
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            fallbackGradient.colors = [
+                palette.depthTop.cgColor,
+                glows[0].withAlphaComponent(0.65).cgColor,
+                glows[3 % glows.count].withAlphaComponent(0.50).cgColor,
+                palette.depthBottom.cgColor,
+            ]
+            view.backgroundColor = palette.depthBottom
+            CATransaction.commit()
+            // Even a cleared draw lands on cover colour, not near-black.
+            if let metal = metalView {
+                var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+                if palette.depthBottom.getRed(&r, green: &g, blue: &b, alpha: &a) {
+                    metal.clearColor = MTLClearColor(red: Double(r), green: Double(g),
+                                                     blue: Double(b), alpha: 1)
+                }
+            }
         }
 
         private func updatePauseDeadline(previousPlaying: Bool,
@@ -206,8 +358,10 @@ struct LyricFluidBackdropView: UIViewRepresentable {
                 stopTimer(reason: "无窗口")
                 return
             }
-            guard UIApplication.shared.applicationState != .background else {
-                stopTimer(reason: "后台")
+            guard foreground, UIApplication.shared.applicationState != .background else {
+                // Freeze, don't hide/clear: last frame + fallback gradient
+                // stay mounted for the switcher snapshot and return.
+                stopTimer(reason: "后台冻结")
                 return
             }
             if isPlaying {
@@ -255,6 +409,11 @@ struct LyricFluidBackdropView: UIViewRepresentable {
 
         func stopTimerForTeardown() {
             stopTimer(reason: "视图销毁")
+            fallbackGradient.removeFromSuperlayer()
+            if let becomeActiveObserver { NotificationCenter.default.removeObserver(becomeActiveObserver) }
+            if let resignActiveObserver { NotificationCenter.default.removeObserver(resignActiveObserver) }
+            becomeActiveObserver = nil
+            resignActiveObserver = nil
         }
 
         private func timerFired() {
@@ -266,8 +425,10 @@ struct LyricFluidBackdropView: UIViewRepresentable {
                 stopTimer(reason: "无窗口")
                 return
             }
-            guard UIApplication.shared.applicationState != .background else {
-                stopTimer(reason: "后台")
+            guard foreground, UIApplication.shared.applicationState != .background else {
+                // Freeze, don't hide/clear: last frame + fallback gradient
+                // stay mounted for the switcher snapshot and return.
+                stopTimer(reason: "后台冻结")
                 return
             }
             if !isPlaying {

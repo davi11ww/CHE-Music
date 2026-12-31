@@ -68,12 +68,32 @@ struct MelismaLyricsColumn: View {
     @State private var installedLyrics: ParsedLyrics?
     @State private var lastSyncedTime: TimeInterval?
     @State private var needsSeekOnNextSample = true
-    @State private var resumeAnimationOnNextSample = false
+    /// Set when the app leaves for the background. On return to `.active`
+    /// exactly one `seek: true` re-anchor restarts MelismaKit's display
+    /// link / render queue and snaps word highlight + follow-scroll to the
+    /// live playback time (or renders one static paused frame). The flag is
+    /// only consumed by that resync in `.active`: `surfacePresented` flips
+    /// back at `.inactive`, while the UIScene may still report
+    /// `.background`, where MelismaKit's `wake()` refuses to restart the
+    /// link — consuming a one-shot seek there (the build-246 behaviour)
+    /// left the returned lyrics static with no retry. No timer or display
+    /// link is added: it rides `scenePhase` and the 10 Hz sample loop.
+    @State private var needsForegroundResync = false
     @State private var lastMediaDuration: TimeInterval?
     /// Opt-in (`设置 → 诊断 → 帧率浮层`, `diag.fpsOverlay`) probe of the
     /// **actual MelismaKit render cadence**. Zero work when the switch is off:
     /// `onFrame` is not even attached. See `LyricsFrameRateProbe`.
     @State private var frameRateProbe = LyricsFrameRateProbe()
+    /// The translation flag actually handed to MelismaKit. Normally it
+    /// tracks `settings.showLyricsTranslation` immediately; during a rapid
+    /// tap burst it holds the last applied value until a 0.30 s coalescing
+    /// window ends, so MelismaKit's whole-column `contentToggle` reflow
+    /// (every prepared row, batched from the current line outward) starts
+    /// once for the final state instead of restarting on every tap. The
+    /// one-shot `Task` in `applyTranslationSetting()` sleeps only while a
+    /// coalesced toggle is pending and is cancelled by the next tap.
+    @State private var appliedShowsTranslation: Bool?
+    @State private var translationApplyDeadline: Double = 0
     #if os(iOS)
     @State private var scrollAccumulation: Double = 0
     #endif
@@ -112,7 +132,14 @@ struct MelismaLyricsColumn: View {
             // PingFang's coverage instead of an arbitrary fallback.
             config.typography.cjkFontFamily = "PingFang SC"
         }
-        config.content.showsTranslation = settings.showLyricsTranslation
+        // Translation sub-lines follow the coalesced flag, not the raw
+        // setting: a single toggle applies immediately, rapid taps inside
+        // the 0.30 s window hand MelismaKit only the final state, so its
+        // contentToggle reflow is not restarted per tap (see
+        // `applyTranslationSetting()`). `focusPosition` is untouched, so
+        // MelismaKit keeps anchoring the current line while row heights
+        // change around it.
+        config.content.showsTranslation = appliedShowsTranslation ?? settings.showLyricsTranslation
         config.content.showsRomanization = settings.lyricsAnnotation == .romaji
         config.content.showsRuby = settings.lyricsAnnotation == .furigana
         config.content.preferredTranslationLanguage = "zh-Hans"
@@ -198,7 +225,20 @@ struct MelismaLyricsColumn: View {
         config.motion.springBounce = 0.35
         // Translation toggle: MelismaKit's contentToggle reflow animates
         // translated rows in/out (height + slight shift + glyph fade)
-        // without resetting word sweep or scrolling.
+        // without resetting word sweep or scrolling. Its dedicated
+        // resizeSpring defaults to stiffness 120; stiffen it to a
+        // critically damped k=160 (isSoft makes MelismaKit derive
+        // damping = 2*sqrt(mass*stiffness) ≈ 25.30, omega ≈ 12.65 rad/s,
+        // ≈0.37 s settle) so the column height reflow tracks the toggle
+        // continuously with no overshoot, instead of lagging behind the
+        // batched row re-layout and reading as stiff. Normal line-change
+        // springs (springDuration/springBounce above) are untouched.
+        config.motion.resizeSpring = SpringParameters(
+            mass: 1,
+            damping: 25.30,
+            stiffness: 160,
+            isSoft: true
+        )
         config.motion.isSpringEnabled = true
         config.behavior.interaction.browseResumeDelay = 3.5
         return config
@@ -278,8 +318,10 @@ struct MelismaLyricsColumn: View {
     /// could keep a 120 Hz Metal display link running invisibly. Hiding the
     /// page behind artwork in the foreground settles the controller to
     /// `playing: false`; app background relies on MelismaKit's own UIScene
-    /// notification to stop the link/render queue and keeps its clock and
-    /// manual-scroll state so returning can re-anchor without a forced seek.
+    /// notification to stop the link/render queue and only records that
+    /// the return to `.active` owes one seek re-anchor
+    /// (`foregroundResyncIfNeeded()`), without touching its clock or
+    /// manual-scroll state here.
     private var surfacePresented: Bool { isPresented && scenePhase != .background }
 
     private func pauseIfHidden() {
@@ -292,12 +334,14 @@ struct MelismaLyricsColumn: View {
         // with an ordinary sample therefore looked like "no discontinuity"
         // to the renderer: the focus springs had long settled, so the
         // lyrics came back static — no scroll, no word sweep animation.
-        // Force the first foreground sample to re-anchor as a seek with
-        // cascade motion so following, scrolling and sweep all restart.
+        // Only `seek: true` makes MelismaKit set seekPending,
+        // resumeFollowing() and wake() the link, so mark the one-shot
+        // resync; it is consumed in `.active`, not by the first sample
+        // after `surfacePresented` flips back at `.inactive`.
         if scenePhase == .background || UIApplication.shared.applicationState == .background {
+            needsForegroundResync = true
             lastSyncedTime = nil
-            needsSeekOnNextSample = true
-            resumeAnimationOnNextSample = true
+            needsSeekOnNextSample = false
             return
         }
         #endif
@@ -343,10 +387,19 @@ struct MelismaLyricsColumn: View {
                 if phase == .background {
                     // Even if the lyrics surface was already hidden, the
                     // renderer's springs settle in the background; the
-                    // next foreground sample must restart the animation.
+                    // return to `.active` owes one seek re-anchor. The
+                    // flag survives `.inactive` and a hidden surface: it
+                    // is consumed only by `foregroundResyncIfNeeded()`
+                    // once the surface is presented in `.active`.
+                    needsForegroundResync = true
                     lastSyncedTime = nil
-                    needsSeekOnNextSample = true
-                    resumeAnimationOnNextSample = true
+                    needsSeekOnNextSample = false
+                } else if phase == .active {
+                    // Re-anchor immediately when the lyrics surface is
+                    // already visible, instead of waiting for the next
+                    // 100 ms sample; otherwise the restarted surface task
+                    // (or the sample loop) performs it when shown.
+                    foregroundResyncIfNeeded()
                 }
             }
             #if os(iOS)
@@ -370,12 +423,75 @@ struct MelismaLyricsColumn: View {
                     return
                 }
                 installIfNeeded()
+                foregroundResyncIfNeeded()
                 await sampleClock()
+            }
+            // Only observes the translation setting: a single toggle
+            // applies immediately, rapid taps coalesce to one final-state
+            // application (0.30 s window). Wakes only on setting changes;
+            // no resident timer, display link or polling.
+            .task(id: settings.showLyricsTranslation) {
+                await applyTranslationSetting()
             }
         }
     }
 
+    /// Applies the translation flag to MelismaKit at most once per 0.30 s
+    /// burst. The first tap is immediate; taps arriving while MelismaKit
+    /// is still working through the previous contentToggle reflow
+    /// coalesce to the final setting, so the whole-column reflow starts
+    /// once instead of restarting (and discarding finished batches) on
+    /// every tap. SwiftUI cancels the one-shot sleep when the setting
+    /// changes again, so no intermediate state is ever queued. A burst
+    /// that ends back at the already-applied value sends MelismaKit no
+    /// new configuration at all.
+    private func applyTranslationSetting() async {
+        let desired = settings.showLyricsTranslation
+        if appliedShowsTranslation == nil {
+            appliedShowsTranslation = desired
+            return
+        }
+        let remaining = translationApplyDeadline - CACurrentMediaTime()
+        if remaining > 0 {
+            let clamped = min(1.0, max(0, remaining))
+            try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+        }
+        guard !Task.isCancelled else { return }
+        // Read the live setting again: a newer tap may have won while the
+        // sleep was pending; only that final value is allowed through.
+        let latest = settings.showLyricsTranslation
+        guard desired == latest else { return }
+        guard appliedShowsTranslation != latest else { return }
+        appliedShowsTranslation = latest
+        translationApplyDeadline = CACurrentMediaTime() + 0.30
+    }
+
     // MARK: - Clock
+
+    /// One-shot foreground resync. `seek: true` wakes MelismaKit's render
+    /// queue + display link and re-anchors highlight/follow-scroll to the
+    /// current media time; `motion: .immediate` snaps the anchor instead
+    /// of cascade-staggering rows in from their settled background
+    /// positions. When playback is paused `playing` is false, so only a
+    /// static frame renders and no lyric animation resumes. Consumed
+    /// only in `.active` with the surface presented and a finite time —
+    /// until then the flag stays set and the next `.active` transition,
+    /// surface presentation or sample retries it, exactly once.
+    private func foregroundResyncIfNeeded() {
+        guard needsForegroundResync, surfacePresented, scenePhase == .active else { return }
+        let time = player.livePlaybackTime + player.lyricsTimeOffset
+        guard time.isFinite else { return }
+        controller.synchronize(
+            time: time,
+            playing: player.lyricsClockIsAdvancing,
+            rate: 1,
+            seek: true,
+            motion: .immediate
+        )
+        lastSyncedTime = time
+        needsSeekOnNextSample = false
+        needsForegroundResync = false
+    }
 
     /// MelismaKit extrapolates between samples, so 10 Hz sampling of the
     /// live playback position is plenty and keeps SwiftUI out of the loop.
@@ -384,6 +500,17 @@ struct MelismaLyricsColumn: View {
             if NowPlayingScrubPreviewBus.shared.mediaTime != nil {
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 continue
+            }
+            // Foreground-return fallback if the `.active` onChange ran
+            // before this surface was presented: perform the single seek
+            // re-anchor here instead of an ordinary sample, and never let
+            // an ordinary sample consume it early at `.inactive`.
+            if needsForegroundResync {
+                foregroundResyncIfNeeded()
+                if needsForegroundResync {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    continue
+                }
             }
             let time = player.livePlaybackTime + player.lyricsTimeOffset
             // Only extrapolate while audio is really advancing. After an
@@ -400,14 +527,12 @@ struct MelismaLyricsColumn: View {
             let jumped = needsSeekOnNextSample
                 || (lastSyncedTime.map { abs(time - $0) > 1.5 } ?? false)
             if jumped { needsSeekOnNextSample = false }
-            let resumeAnimation = resumeAnimationOnNextSample
-            if resumeAnimation { resumeAnimationOnNextSample = false }
             controller.synchronize(
                 time: time,
                 playing: playing,
                 rate: 1,
-                seek: jumped || resumeAnimation,
-                motion: resumeAnimation ? .cascade : .immediate
+                seek: jumped,
+                motion: .immediate
             )
             lastSyncedTime = time
             try? await Task.sleep(nanoseconds: 100_000_000)
