@@ -38,7 +38,9 @@ struct IOSSystemVolumeSlider: View {
             observation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.initial, .new]) {
                 [weak self] _, _ in
                 DispatchQueue.main.async { [weak self] in
-                    self?.fraction = Double(AVAudioSession.sharedInstance().outputVolume)
+                    guard let self else { return }
+                    let next = Double(AVAudioSession.sharedInstance().outputVolume)
+                    if abs(next - self.fraction) > 0.001 { self.fraction = next }
                 }
             }
         }
@@ -171,9 +173,10 @@ struct IOSSystemVolumeSlider: View {
             // While dragging (and briefly after, until the session catches up) the
             // slider leads the system volume; otherwise follow the session so
             // hardware buttons and Control Center stay in sync.
+            let tracking = volumeSlider?.isTracking == true
+            let recentSliderChange = Date().timeIntervalSince(lastSliderChange) < 0.5
             let value: Float
-            if let slider = volumeSlider,
-               slider.isTracking || Date().timeIntervalSince(lastSliderChange) < 0.5 {
+            if let slider = volumeSlider, tracking || recentSliderChange {
                 let span = slider.maximumValue - slider.minimumValue
                 value = span > 0 ? (slider.value - slider.minimumValue) / span : 0
             } else {
@@ -181,23 +184,76 @@ struct IOSSystemVolumeSlider: View {
             }
             let fraction = CGFloat(value.isFinite ? min(max(value, 0), 1) : 0)
             let filled = fillEnd(fraction: fraction, width: width)
-            CATransaction.begin()
-            if animated && !isDragging {
-                // Hardware-button steps glide; drag tracking never lags.
-                CATransaction.setAnimationDuration(0.18)
-                CATransaction.setAnimationTimingFunction(
-                    CAMediaTimingFunction(name: .easeOut))
+            let trackFrame = CGRect(x: 0, y: y, width: width, height: height)
+            let fillFrame = CGRect(x: 0, y: y, width: filled, height: height)
+            // Fast adjustment must never queue or trail: while the finger
+            // tracks, the fill snaps 1:1 to the slider (any in-flight
+            // animation is dropped first, so a fast flick cannot lag or
+            // rubber-band back). System/hardware steps retarget from the
+            // *presentation* frame with a duration scaled to the remaining
+            // distance, so rapid presses stay smooth at any speed instead
+            // of restarting from the stale model value each step.
+            let snapFill = tracking || isDragging || recentSliderChange
+            if animated && !snapFill {
+                let remaining = abs((fillLayer.presentation()?.frame.width ?? fillLayer.frame.width) - filled)
+                let duration = min(0.22, max(0.08, Double(remaining / max(width, 1)) * 0.9))
+                animate(layer: trackLayer, to: trackFrame, cornerRadius: height / 2,
+                        duration: duration)
+                animate(layer: fillLayer, to: fillFrame,
+                        cornerRadius: min(filled, height) / 2, duration: duration)
             } else if animated {
-                CATransaction.setAnimationDuration(0.22)
-            } else {
+                // Touch down/up: only the swell animates; the fill width
+                // itself follows the finger with zero lag.
+                animate(layer: trackLayer, to: trackFrame, cornerRadius: height / 2,
+                        duration: 0.22)
+                fillLayer.removeAllAnimations()
+                CATransaction.begin()
                 CATransaction.setDisableActions(true)
+                fillLayer.frame = fillFrame
+                fillLayer.cornerRadius = min(filled, height) / 2
+                CATransaction.commit()
+            } else {
+                trackLayer.removeAllAnimations()
+                fillLayer.removeAllAnimations()
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                trackLayer.frame = trackFrame
+                trackLayer.cornerRadius = height / 2
+                fillLayer.frame = fillFrame
+                fillLayer.cornerRadius = min(filled, height) / 2
+                CATransaction.commit()
             }
-            trackLayer.frame = CGRect(x: 0, y: y, width: width, height: height)
-            trackLayer.cornerRadius = height / 2
-            fillLayer.frame = CGRect(x: 0, y: y, width: filled, height: height)
-            fillLayer.cornerRadius = min(filled, height) / 2
             fillLayer.isHidden = fraction <= 0 || filled <= 0
+        }
+
+        /// Presentation-aware retarget: the new animation starts exactly
+        /// where the layer currently appears, so interrupting it at any
+        /// speed is seamless (no jump, no queue, no overshoot).
+        private func animate(layer: CALayer, to frame: CGRect,
+                             cornerRadius: CGFloat, duration: CFTimeInterval) {
+            let from = layer.presentation() ?? layer
+            let fromBounds = from.bounds
+            let fromPosition = from.position
+            let fromCorner = from.cornerRadius
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.frame = frame
+            layer.cornerRadius = cornerRadius
             CATransaction.commit()
+            let timing = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1)
+            for (keyPath, fromValue, toValue) in [
+                ("bounds", NSValue(cgRect: fromBounds), NSValue(cgRect: layer.bounds)),
+                ("position", NSValue(cgPoint: fromPosition), NSValue(cgPoint: layer.position)),
+                ("cornerRadius", NSNumber(value: Double(fromCorner)),
+                 NSNumber(value: Double(cornerRadius))),
+            ] {
+                let animation = CABasicAnimation(keyPath: keyPath)
+                animation.fromValue = fromValue
+                animation.toValue = toValue
+                animation.duration = duration
+                animation.timingFunction = timing
+                layer.add(animation, forKey: "volumeRail.\(keyPath)")
+            }
         }
 
         /// Ends the fill under the native thumb's centre, which the widened slider
