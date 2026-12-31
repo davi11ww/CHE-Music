@@ -51,10 +51,13 @@ struct NowPlayingQualityControl: View {
             } else if !title.isEmpty {
                 // Keep the trigger separate from the scrubber gesture.
                 qualityButton
-                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                    .id(title + (player.isSwitchingAudioQuality ? "-switching" : ""))
+                    .transition(.opacity.combined(with: .scale(scale: 0.94)).combined(with: .offset(y: 4)))
             }
         }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: autoMix.isActive)
+        .animation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.85), value: autoMix.isActive)
+        .animation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.85), value: title)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: player.isSwitchingAudioQuality)
     }
 
     /// The scrubber row's coordinate space, in which `visibleFrame` is reported.
@@ -93,16 +96,13 @@ struct NowPlayingQualityControl: View {
                 Text(title)
                     .lineLimit(1)
             }
-            .font(.system(size: 10.5, weight: .medium))
-            .foregroundStyle(.white.opacity(0.70))
-            .padding(.horizontal, 7)
-            .frame(height: 21)
-            .overlay {
-                Capsule().strokeBorder(.white.opacity(0.28), lineWidth: 0.75)
-            }
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(.white.opacity(0.62))
+            .padding(.horizontal, 10)
+            .frame(height: 24)
             .fixedSize(horizontal: true, vertical: false)
             // Taps count only on the drawn capsule, not the wider slot.
-            .contentShape(Capsule())
+            .contentShape(Rectangle())
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(Self.rowSpace)) } action: { frame in
                 visibleFrame?.wrappedValue = frame
             }

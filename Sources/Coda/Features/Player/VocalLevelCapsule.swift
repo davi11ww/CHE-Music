@@ -22,6 +22,9 @@ struct VocalLevelCapsule: View {
             Image(systemName: "music.mic")
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(player.vocalLevel > 0.12 ? .black.opacity(0.65) : .white.opacity(0.85))
+                .scaleEffect(isDragging && !reduceMotion ? 1.22 : 1)
+                .offset(y: isDragging && !reduceMotion ? -3 : 0)
+                .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.55), value: isDragging)
                 .padding(.bottom, 13)
         }
         .frame(width: 54, height: height)

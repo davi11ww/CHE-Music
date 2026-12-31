@@ -305,7 +305,7 @@ struct NowPlayingView: View {
         #endif
         // Apple Music-style fluid backdrop from MelismaBackground: colours
         // drawn from the cover, slowly flowing, crossfading on track change.
-        // No audio reactivity — the background never kneads to the beat.
+        // Slight AM-style audio reactivity: gentle breathing with the music, never kneading.
         // It rests while the motion cover hides it.
         // The platform-image initializer keeps artwork identity stable
         // across body passes, so crossfades fire only on real cover changes.
@@ -618,8 +618,8 @@ struct NowPlayingView: View {
         BackdropConfiguration(
             saturation: 1.60, dimAmount: 0.38, shadowLift: 0.06,
             brightness: 0.95, blurScale: 0.90, foldIntensity: 0.78,
-            flowSpeed: reducePlayerMotion ? 0 : 1.10,
-            audioReactivity: 0, crossfadeDuration: 1.0,
+            flowSpeed: reducePlayerMotion ? 0 : 1.35,
+            audioReactivity: reducePlayerMotion ? 0 : 0.32, crossfadeDuration: 1.0,
             preferredFramesPerSecond: 30, pauseWhenIdle: true)
     }
 
@@ -961,6 +961,7 @@ struct NowPlayingView: View {
                     .offset(x: showsArtwork && !reducePlayerMotion ? -56 : 0,
                             y: portraitControlsCollapsed ? 64 : 0)
                     .scaleEffect(floatersHidden ? 0.82 : 1)
+                    .blur(radius: floatersHidden && !reducePlayerMotion ? 6 : 0)
                     .opacity(floatersHidden ? 0 : 1)
                     .allowsHitTesting(!floatersHidden)
                     .accessibilityHidden(floatersHidden)
@@ -975,6 +976,7 @@ struct NowPlayingView: View {
                     .offset(x: showsArtwork && !reducePlayerMotion ? 56 : 0,
                             y: portraitControlsCollapsed ? 64 : 0)
                     .scaleEffect(floatersHidden ? 0.82 : 1)
+                    .blur(radius: floatersHidden && !reducePlayerMotion ? 6 : 0)
                     .opacity(floatersHidden ? 0 : 1)
                     .allowsHitTesting(!floatersHidden)
                     .accessibilityHidden(floatersHidden)
@@ -1265,18 +1267,6 @@ struct NowPlayingView: View {
         }
     }
 
-    /// Opens the existing 音源优选 flow beside the comments button: the same
-    /// sheet and `PlayerService.switchSource(to:)` path as the quality badge,
-    /// so there is no second source-switching implementation.
-    private var sourceSwitchButton: some View {
-        iPadPanelButton("arrow.left.arrow.right", label: "换源", selected: false) {
-            NowPlayingQualityControl.open(player: player)
-        }
-        .disabled(player.currentTrack == nil || player.isSwitchingAudioQuality
-            || player.autoMixStatus.isActive)
-        .accessibilityIdentifier("nowPlayingSourceSwitch")
-    }
-
     private func portraitUtilityBar(allowsArtwork: Bool) -> some View {
         HStack(spacing: 0) {
             CurrentPlaybackDeviceButton()
@@ -1291,7 +1281,6 @@ struct NowPlayingView: View {
                         SelfieSingView()
                             .environmentObject(player)
                     }
-                sourceSwitchButton
                 iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
                     if let track = player.currentTrack, iPadComments?.trackID != track.id {
                         iPadComments = SongCommentsStore(track: track)
@@ -1585,7 +1574,6 @@ struct NowPlayingView: View {
 
     private func playbackPanelButtons(singleColumn: Bool = false) -> some View {
         HStack(spacing: Theme.Spacing.small) {
-                sourceSwitchButton
                 iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
                     if let track = player.currentTrack, iPadComments?.trackID != track.id {
                         iPadComments = SongCommentsStore(track: track)
@@ -1790,9 +1778,23 @@ struct NowPlayingView: View {
     @ViewBuilder
     private var lyricsTranslationCircleButton: some View {
         if hasLyricsTranslation {
-            Button {
-                settings.showLyricsTranslation.toggle()
-                registerPortraitControlsActivity()
+            Menu {
+                if hasLyricsRomaji {
+                    Button {
+                        settings.lyricsAnnotation = settings.lyricsAnnotation == .romaji ? .off : .romaji
+                        registerPortraitControlsActivity()
+                    } label: {
+                        Label(settings.lyricsAnnotation == .romaji ? "隐藏发音" : "显示发音",
+                              systemImage: settings.lyricsAnnotation == .romaji ? "checkmark" : "textformat.abc")
+                    }
+                }
+                Button {
+                    settings.showLyricsTranslation.toggle()
+                    registerPortraitControlsActivity()
+                } label: {
+                    Label(settings.showLyricsTranslation ? "隐藏翻译" : "显示翻译",
+                          systemImage: settings.showLyricsTranslation ? "checkmark" : "translate")
+                }
             } label: {
                 Image("LyricsLanguages")
                     .renderingMode(.template)
@@ -1807,7 +1809,8 @@ struct NowPlayingView: View {
                     .contentShape(Circle())
             }
             .buttonStyle(.pressable)
-            .animation(reducePlayerMotion ? nil : .easeInOut(duration: 0.2),
+            .menuIndicator(.hidden)
+            .animation(reducePlayerMotion ? nil : .spring(response: 0.38, dampingFraction: 0.82),
                        value: settings.showLyricsTranslation)
             .accessibilityLabel("歌词翻译")
             .accessibilityValue(settings.showLyricsTranslation ? "已显示" : "已隐藏")
@@ -2541,11 +2544,6 @@ struct NowPlayingTrackMoreMenu: View {
         }
         .disabled(player.currentTrack == nil)
         #endif
-        Button { showVocalSlider = true } label: {
-            Label(player.vocalLevel < 0.999
-                  ? "降低人声（\(Int((player.vocalLevel * 100).rounded()))%）" : "降低人声",
-                  systemImage: "music.mic")
-        }
         Button { settings.showLyricsTranslation.toggle() } label: {
             Label(settings.showLyricsTranslation ? "翻译（开）" : "翻译",
                   systemImage: settings.showLyricsTranslation ? "checkmark" : "translate")
