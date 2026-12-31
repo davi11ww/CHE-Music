@@ -179,10 +179,10 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
                     // on screen, so serial costs nothing visible.
                     await loadDaily(force: force)
                     guard !Task.isCancelled else { return }
-                    try? await Task.sleep(for: .milliseconds(300))
+                    try? await Task.sleep(for: .milliseconds(900))
                     await discoveryModel.load(loggedIn: signedIn, force: force)
                     guard !Task.isCancelled else { return }
-                    try? await Task.sleep(for: .milliseconds(300))
+                    try? await Task.sleep(for: .milliseconds(900))
                     await loadRadars(force: force)
                 } else {
                     await withTaskGroup(of: Void.self) { group in
@@ -198,12 +198,12 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
                 let playlistCount = featuredPlaylists.count
                 DiagFlags.mark("home.featured.loaded \(provider.rawValue) elapsed=\(featuredMs)ms daily=\(daily.count) radars=\(radars.count) playlists=\(playlistCount)")
             }
-            if isAppleMusic { try? await Task.sleep(for: .milliseconds(400)) }
+            if isAppleMusic { try? await Task.sleep(for: .milliseconds(1200)) }
             await loadCatalog(force: force)
             guard !Task.isCancelled else { return }
             if !picksOnly { await loadScenes(force: force) }
             guard !Task.isCancelled else { return }
-            if isAppleMusic { try? await Task.sleep(for: .milliseconds(400)) }
+            if isAppleMusic { try? await Task.sleep(for: .milliseconds(1200)) }
             await loadSuggestions(force: force)
             DiagFlags.mark("home.load.finished \(provider.rawValue) total=\(Self.milliseconds(since: totalBegan))ms picksOnly=\(picksOnly)")
         }

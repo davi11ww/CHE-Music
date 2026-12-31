@@ -742,7 +742,7 @@ struct NowPlayingView: View {
         return VStack(spacing: 0) {
             controlLayer(animated: animated, offset: 180, showDelay: 0.025, hideDelay: 0.075) {
                 NowPlayingScrubber(showsRemainingTime: true, rowHeight: metrics.progressHeight,
-                                   trackHeight: metrics.trackHeight, accentColors: colors)
+                                   trackHeight: metrics.trackHeight)
             }
             Color.clear.frame(height: metrics.progressGap)
             // KTV moves transport to the right-hand rail; the bottom
@@ -1983,7 +1983,7 @@ struct NowPlayingView: View {
                     .frame(height: plan.metadataHeight)
                     .padding(.bottom, plan.metadataGap)
                 NowPlayingScrubber(showsRemainingTime: true, rowHeight: plan.progressHeight,
-                                   trackHeight: trackHeight, accentColors: colors)
+                                   trackHeight: trackHeight)
                     .padding(.bottom, plan.progressGap)
                 PlayerTransportControls(width: controlsWidth, height: plan.transportHeight,
                                         maxGlyphScale: plan.scale)
@@ -2054,7 +2054,7 @@ struct NowPlayingView: View {
                                        onAddToPlaylist: togglePlaylistPanel)
             }
             NowPlayingScrubber(showsRemainingTime: true, rowHeight: metrics.progressHeight,
-                               trackHeight: metrics.trackHeight, accentColors: colors)
+                               trackHeight: metrics.trackHeight)
                 .frame(width: width)
             PlayerTransportControls(width: width)
             volumeControl(rowHeight: metrics.volumeHeight, trackHeight: metrics.trackHeight)
@@ -2910,8 +2910,6 @@ struct NowPlayingScrubber: View {
     var rowHeight: CGFloat = 44
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
     var tint: Color = .white
-    /// Cover-derived colours for the progress fill; nil keeps the white fill.
-    var accentColors: ArtworkColors? = nil
     var showsQualityControl = true
     var alignsWithTrackSummary = false
     @EnvironmentObject private var player: PlayerService
@@ -2994,11 +2992,7 @@ struct NowPlayingScrubber: View {
 
     private func scrubber(fraction: Double, elapsed: TimeInterval, size: CGSize) -> some View {
         VStack(spacing: 5) {
-            PlayerSlider(fraction: fraction, fillColor: accentColors?.accent ?? tint,
-                         fillGradient: accentColors.map {
-                             LinearGradient(colors: [$0.accent, $0.accentSecondary],
-                                            startPoint: .leading, endPoint: .trailing)
-                         },
+            PlayerSlider(fraction: fraction, fillColor: tint,
                          trackColor: tint.opacity(NowPlayingSliderStyle.trackOpacity),
                          trackHeight: trackHeight, onChanged: { value in
                 guard !cancelledDuringGesture else { return }
@@ -3026,7 +3020,6 @@ struct NowPlayingScrubber: View {
                 cancelledDuringGesture = false
             })
             .frame(height: 24)
-            .animation(.easeInOut(duration: 0.6), value: accentColors)
             // The dock title is centered 9.5pt above the summary's midpoint.
             .offset(y: alignsWithTrackSummary ? -(16 + 3) / 2 : 0)
 

@@ -418,13 +418,11 @@ struct MelismaLyricsColumn: View {
             // and the lyric viewport, so firing it mid-drag fought
             // the gesture and made scrolling feel stuck; there it
             // waits for the finger to lift (see .ended).
-            if !overlayStyle {
-                applyScrollControlsToggle()
-            }
+            // Never toggle mid-drag (any style): controls appearing
+            // resize the lyric viewport and interrupt the drag.
+            // Applied on .ended below.
         case .ended:
-            if overlayStyle {
-                applyScrollControlsToggle()
-            }
+            applyScrollControlsToggle()
             scrollAccumulation = 0
         @unknown default:
             break

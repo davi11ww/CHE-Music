@@ -264,9 +264,6 @@ struct PlayerSliderRail: View {
     var fraction: Double
     var axis: Axis = .horizontal
     var fillColor: Color = .white
-    /// Optional cover-derived gradient for the filled portion (progress bar);
-    /// nil keeps the flat `fillColor` (volume and other rails).
-    var fillGradient: LinearGradient? = nil
     var trackColor: Color = .white.opacity(NowPlayingSliderStyle.trackOpacity)
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
     var thumbDiameter: CGFloat = NowPlayingSliderStyle.draggingThumbDiameter
@@ -285,22 +282,10 @@ struct PlayerSliderRail: View {
                     .frame(width: horizontal ? length : thickness,
                            height: horizontal ? thickness : length)
                 Capsule()
-                    .fill(fillGradient.map { AnyShapeStyle($0) } ?? AnyShapeStyle(fillColor))
+                    .fill(fillColor)
                     .frame(width: horizontal ? filledLength : thickness,
                            height: horizontal ? thickness : filledLength)
                     .opacity(value > 0 ? 1 : 0)
-                // Liquid-glass sheen: a specular band along the top of the
-                // filled capsule plus a hairline rim, so the rail reads as
-                // glass over the backdrop instead of flat paint. Static
-                // shapes only — no per-frame cost beyond the fill itself.
-                Capsule()
-                    .fill(LinearGradient(colors: [.white.opacity(0.38), .white.opacity(0.05), .clear],
-                                         startPoint: horizontal ? .top : .leading,
-                                         endPoint: horizontal ? .bottom : .trailing))
-                    .frame(width: horizontal ? filledLength : thickness,
-                           height: horizontal ? thickness : filledLength)
-                    .opacity(value > 0 ? 1 : 0)
-                    .allowsHitTesting(false)
                 Capsule()
                     .strokeBorder(LinearGradient(colors: [.white.opacity(0.45), .white.opacity(0.12)],
                                                  startPoint: .top, endPoint: .bottom),
@@ -332,7 +317,6 @@ struct PlayerSlider: View {
     var fraction: Double
     var axis: Axis = .horizontal
     var fillColor: Color = .white
-    var fillGradient: LinearGradient? = nil
     var trackColor: Color = .white.opacity(NowPlayingSliderStyle.trackOpacity)
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
     var onChanged: (Double) -> Void
@@ -347,8 +331,7 @@ struct PlayerSlider: View {
     var body: some View {
         GeometryReader { geometry in
             PlayerSliderRail(
-                fraction: fraction, axis: axis, fillColor: fillColor, fillGradient: fillGradient,
-                trackColor: trackColor,
+                fraction: fraction, axis: axis, fillColor: fillColor, trackColor: trackColor,
                 trackHeight: trackHeight,
                 thumbDiameter: isDragging ? NowPlayingSliderStyle.draggingThumbDiameter
                     : NowPlayingSliderStyle.hoveringThumbDiameter,

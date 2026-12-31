@@ -744,7 +744,11 @@ private struct LyricsInterfaceScrollObserver: UIViewRepresentable {
                 tracker.end()
                 return
             }
-            if let visible = tracker.update(offsetDelta: delta, hideThreshold: 200) {
+            // Defer while finger is down: controls popping in resize
+            // the viewport and interrupt lyric dragging. The tracker
+            // still accumulates; the toggle fires once decelerating.
+            if let visible = tracker.update(offsetDelta: delta, hideThreshold: 200),
+               !scroll.isDragging {
                 interface?.onVisibilityChange(visible)
             }
         }

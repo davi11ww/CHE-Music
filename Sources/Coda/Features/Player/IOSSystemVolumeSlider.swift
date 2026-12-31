@@ -66,8 +66,7 @@ struct IOSSystemVolumeSlider: View {
 
         private let rail = UIView()
         private let trackLayer = CALayer()
-        private let fillLayer = CAGradientLayer()
-        private let sheenLayer = CAGradientLayer()
+        private let fillLayer = CALayer()
         private var trackHeight: CGFloat
         private var styledTrackHeight: CGFloat?
         private weak var trackedSlider: UISlider?
@@ -82,27 +81,11 @@ struct IOSSystemVolumeSlider: View {
             showsVolumeSlider = true
             rail.isUserInteractionEnabled = false
             rail.backgroundColor = .clear
-            // Liquid glass rail: translucent track with a hairline rim,
-            // a bright-to-soft gradient fill and a specular sheen band
-            // along the top, matching PlayerSliderRail's glass treatment.
             trackLayer.backgroundColor = UIColor.white
-                .withAlphaComponent(0.16).cgColor
-            trackLayer.borderColor = UIColor.white.withAlphaComponent(0.28).cgColor
-            trackLayer.borderWidth = 0.6
-            fillLayer.colors = [UIColor.white.cgColor,
-                                UIColor.white.withAlphaComponent(0.82).cgColor]
-            fillLayer.startPoint = CGPoint(x: 0, y: 0.5)
-            fillLayer.endPoint = CGPoint(x: 1, y: 0.5)
-            fillLayer.borderColor = UIColor.white.withAlphaComponent(0.45).cgColor
-            fillLayer.borderWidth = 0.6
-            sheenLayer.colors = [UIColor.white.withAlphaComponent(0.42).cgColor,
-                                 UIColor.white.withAlphaComponent(0.06).cgColor,
-                                 UIColor.clear.cgColor]
-            sheenLayer.startPoint = CGPoint(x: 0.5, y: 0)
-            sheenLayer.endPoint = CGPoint(x: 0.5, y: 1)
+                .withAlphaComponent(NowPlayingSliderStyle.trackOpacity).cgColor
+            fillLayer.backgroundColor = UIColor.white.cgColor
             rail.layer.addSublayer(trackLayer)
             rail.layer.addSublayer(fillLayer)
-            rail.layer.addSublayer(sheenLayer)
             addSubview(rail)
             applyStyle(trackHeight: trackHeight)
             volumeObservation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.new]) {
@@ -180,10 +163,6 @@ struct IOSSystemVolumeSlider: View {
             fillLayer.frame = CGRect(x: 0, y: y, width: filled, height: height)
             fillLayer.cornerRadius = min(filled, height) / 2
             fillLayer.isHidden = fraction <= 0 || filled <= 0
-            sheenLayer.frame = fillLayer.frame
-            sheenLayer.cornerRadius = fillLayer.cornerRadius
-            sheenLayer.masksToBounds = true
-            sheenLayer.isHidden = fillLayer.isHidden
             CATransaction.commit()
         }
 
@@ -211,30 +190,12 @@ struct IOSSystemVolumeSlider: View {
             let size = CGSize(width: diameter + inset * 2, height: diameter + inset * 2)
             return UIGraphicsImageRenderer(size: size).image { renderer in
                 guard visible else { return }
-                let rect = CGRect(x: inset, y: inset, width: diameter, height: diameter)
-                let ctx = renderer.cgContext
-                ctx.setShadow(
+                renderer.cgContext.setShadow(
                     offset: CGSize(width: 0, height: NowPlayingSliderStyle.thumbShadowOffset),
                     blur: NowPlayingSliderStyle.thumbShadowRadius,
                     color: UIColor.black.withAlphaComponent(NowPlayingSliderStyle.thumbShadowOpacity).cgColor)
-                // Liquid-glass thumb: translucent body, bright rim and a
-                // specular highlight in the upper half.
-                UIColor.white.withAlphaComponent(0.88).setFill()
-                UIBezierPath(ovalIn: rect).fill()
-                ctx.setShadow(offset: .zero, blur: 0, color: nil)
-                UIColor.white.withAlphaComponent(0.95).setStroke()
-                let rim = UIBezierPath(ovalIn: rect.insetBy(dx: 0.4, dy: 0.4))
-                rim.lineWidth = 0.8
-                rim.stroke()
-                ctx.saveGState()
-                UIBezierPath(ovalIn: rect).addClip()
-                let highlight = CGRect(x: rect.minX + diameter * 0.16,
-                                       y: rect.minY + diameter * 0.08,
-                                       width: diameter * 0.68,
-                                       height: diameter * 0.42)
-                UIColor.white.withAlphaComponent(0.85).setFill()
-                UIBezierPath(ovalIn: highlight).fill()
-                ctx.restoreGState()
+                UIColor.white.setFill()
+                UIBezierPath(ovalIn: CGRect(x: inset, y: inset, width: diameter, height: diameter)).fill()
             }
         }
     }

@@ -7,7 +7,7 @@ import FoundationNetworking
 ///
 /// Rate-limit discipline (the AM plugin was getting 429s while the host
 /// fired its own amp-api lookups in bursts): every host amp-api request
-/// goes through this one gate — strictly serial, at least 350ms apart,
+/// goes through this one gate — strictly serial, at least 800ms apart,
 /// identical requests single-flighted, successes cached 10 minutes,
 /// misses 2 minutes, and a 429 (or Retry-After) puts the whole client
 /// into exponential cooldown (30s doubling to 120s) during which calls
@@ -31,8 +31,8 @@ actor AppleCatalogClient {
     private var cooldownStep = 0
     private var responseCache: [String: (json: [String: Any]?, expiresAt: Date)] = [:]
     private var inflight: [String: Task<[String: Any]?, Never>] = [:]
-    private static let minInterval: TimeInterval = 0.35
-    private static let hitLifetime: TimeInterval = 600
+    private static let minInterval: TimeInterval = 0.8
+    private static let hitLifetime: TimeInterval = 1800
     private static let missLifetime: TimeInterval = 120
     private let session: URLSession
 
