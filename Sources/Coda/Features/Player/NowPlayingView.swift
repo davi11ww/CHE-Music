@@ -88,6 +88,7 @@ struct NowPlayingView: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var playerVoiceOverEnabled
     @State private var showSelfieSing = false
     @State private var showVocalCapsule = false
+    @State private var showTranslationMenu = false
     @State private var vocalInteractionResetToken = 0
     @State private var ktvRailShown = false
     @State private var ambientDrift = false
@@ -235,6 +236,7 @@ struct NowPlayingView: View {
         .onChange(of: scenePhase) { newPhase in
             if newPhase == .background {
                 musicVideo.suspendBackgroundLookups()
+                showTranslationMenu = false
             }
         }
         #endif
@@ -981,6 +983,13 @@ struct NowPlayingView: View {
                 // it (they used to linger over the artwork), and they
                 // spring back on return to the lyrics.
                 let floatersHidden = portraitControlsCollapsed || showsArtwork
+                if showTranslationMenu && !floatersHidden {
+                    // AM: tapping anywhere outside the glass menu closes it.
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { closeTranslationMenu() }
+                        .accessibilityHidden(true)
+                }
                 // Translation circle, bottom-left above the progress
                 // bar, mirroring the mic stack on the right.
                 lyricsTranslationCircleButton
@@ -1046,7 +1055,11 @@ struct NowPlayingView: View {
         }
         .onAppear { portraitArtworkWasShown = showsArtwork }
         .onChange(of: showsArtwork) { expanded in
-            if expanded { vocalInteractionResetToken &+= 1; showVocalCapsule = false }
+            if expanded {
+                vocalInteractionResetToken &+= 1
+                showVocalCapsule = false
+                showTranslationMenu = false
+            }
             portraitArtworkWasShown = expanded
             registerPortraitControlsActivity()
             if !expanded { portraitPageBehindArtwork = contentPage }
@@ -1546,6 +1559,14 @@ struct NowPlayingView: View {
                 .animation(portraitInterfaceAnimation(duration: 0.24),
                            value: portraitControlsCollapsed)
                 .environment(\.nowPlayingFlushPanelEdges, true)
+                .overlay {
+                    if showTranslationMenu && !portraitControlsCollapsed {
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { closeTranslationMenu() }
+                            .accessibilityHidden(true)
+                    }
+                }
                 .overlay(alignment: .bottomLeading) {
                     if iPadPanel == .lyrics && playlistTrack == nil && !isKTVLyrics {
                         lyricsTranslationCircleButton
@@ -1672,11 +1693,14 @@ struct NowPlayingView: View {
                 .accessibilityIdentifier("iPadLyricsRomajiButton")
             }
         }
-        .animation(reducePlayerMotion ? nil : .spring(response: 0.42, dampingFraction: 0.78),
+        .animation(reducePlayerMotion ? nil : .spring(response: 0.46, dampingFraction: 0.82),
                    value: showVocalCapsule)
         #if os(iOS)
         .onChange(of: portraitControlsCollapsed) { collapsed in
-            if collapsed { vocalInteractionResetToken &+= 1 }
+            if collapsed {
+                vocalInteractionResetToken &+= 1
+                showTranslationMenu = false
+            }
             if collapsed, showVocalCapsule {
                 withAnimation(reducePlayerMotion ? nil
                     : .spring(response: 0.38, dampingFraction: 0.85)) {
@@ -1802,39 +1826,119 @@ struct NowPlayingView: View {
         }
     }
 
-    /// Apple Music's translation toggle: a light circular button with the
-    /// overlapping A/文 speech-bubble glyph, bottom-left just above the
-    /// progress bar. Direct switch, no menu: tapping toggles the lyric
-    /// translation and MelismaKit's contentToggle reflow animates the
-    /// translated rows in/out. Hidden when the song has no translation.
+    /// Apple Music's translation control: the bottom-left A/文 circle
+    /// morphs into the secondary glass menu (anchored bottom-left,
+    /// growing up and right, circle gone while open) and shrinks back
+    /// on close. Choosing a row toggles pronunciation/translation and
+    /// MelismaKit's contentToggle reflow animates the lyric rows.
+    /// Hidden when the song has no translation.
     @ViewBuilder
     private var lyricsTranslationCircleButton: some View {
         if hasLyricsTranslation {
-            let active = settings.showLyricsTranslation
-            Button {
-                settings.showLyricsTranslation.toggle()
-                registerPortraitControlsActivity()
-            } label: {
-                ZStack {
-                    Circle()
-                        .fill(.white.opacity(active ? 0.95 : 0.84))
-                    AMTranslationGlyph(ink: .black.opacity(active ? 0.82 : 0.66))
-                        .frame(width: 24, height: 24)
+            ZStack(alignment: .bottomLeading) {
+                if showTranslationMenu {
+                    translationGlassMenu
+                        .transition(.scale(scale: 0.18, anchor: .bottomLeading)
+                            .combined(with: .opacity))
+                } else {
+                    let active = settings.showLyricsTranslation
+                    Button {
+                        withAnimation(reducePlayerMotion ? nil
+                            : .spring(response: 0.42, dampingFraction: 0.82)) {
+                            showTranslationMenu = true
+                        }
+                        registerPortraitControlsActivity()
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(.white.opacity(active ? 0.92 : 0.20))
+                            AMTranslationGlyph(
+                                ink: active ? .black.opacity(0.82) : .white.opacity(0.92))
+                                .frame(width: 24, height: 24)
+                        }
+                        .frame(width: 38, height: 38)
+                        .contentShape(Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                    }
+                    .buttonStyle(.pressable)
+                    .transition(.scale(scale: 0.6, anchor: .bottomLeading)
+                        .combined(with: .opacity))
+                    .accessibilityLabel("歌词翻译")
+                    .accessibilityValue(active ? "已显示" : "已隐藏")
+                    .accessibilityHint("展开翻译菜单")
+                    .accessibilityAddTraits(active ? [.isSelected] : [])
+                    .accessibilityIdentifier("iPadLyricsTranslationButton")
                 }
-                .frame(width: 38, height: 38)
-                .contentShape(Circle())
-                .frame(width: 44, height: 44)
-                .contentShape(Circle())
             }
-            .buttonStyle(.pressable)
-            .animation(reducePlayerMotion ? nil : .easeOut(duration: 0.16),
-                       value: active)
-            .accessibilityLabel("歌词翻译")
-            .accessibilityValue(active ? "已显示" : "已隐藏")
-            .accessibilityHint("切换歌词翻译的显示")
-            .accessibilityAddTraits(active ? [.isSelected] : [])
-            .accessibilityIdentifier("iPadLyricsTranslationButton")
+            .animation(reducePlayerMotion ? nil
+                : .spring(response: 0.42, dampingFraction: 0.82),
+                       value: showTranslationMenu)
+            .animation(reducePlayerMotion ? nil
+                : .spring(response: 0.34, dampingFraction: 0.82),
+                       value: settings.showLyricsTranslation)
         }
+    }
+
+    private func closeTranslationMenu() {
+        withAnimation(reducePlayerMotion ? nil
+            : .spring(response: 0.36, dampingFraction: 0.86)) {
+            showTranslationMenu = false
+        }
+        registerPortraitControlsActivity()
+    }
+
+    /// AM's secondary menu: one wide glass card, plain rows
+    /// （显示发音 / 隐藏翻译）, small bubble icons, no divider, no
+    /// checkmark — the row title itself carries the state.
+    private var translationGlassMenu: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if hasLyricsRomaji {
+                translationMenuRow(
+                    title: settings.lyricsAnnotation == .romaji ? "隐藏发音" : "显示发音",
+                    icon: "text.bubble",
+                    active: settings.lyricsAnnotation == .romaji) {
+                    settings.lyricsAnnotation =
+                        settings.lyricsAnnotation == .romaji ? .off : .romaji
+                }
+            }
+            translationMenuRow(
+                title: settings.showLyricsTranslation ? "隐藏翻译" : "显示翻译",
+                icon: "character.bubble",
+                active: settings.showLyricsTranslation) {
+                settings.showLyricsTranslation.toggle()
+            }
+        }
+        .padding(.vertical, 6)
+        .frame(width: 238)
+        .compatGlass(interactive: true,
+                     in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .shadow(color: .black.opacity(0.28), radius: 14, y: 5)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("lyricsTranslationGlassMenu")
+    }
+
+    private func translationMenuRow(title: String, icon: String, active: Bool,
+                                    action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+            closeTranslationMenu()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .regular))
+                    .frame(width: 20)
+                Text(title)
+                    .font(.system(size: 15, weight: .medium))
+                Spacer()
+            }
+            .foregroundStyle(.white.opacity(active ? 0.95 : 0.62))
+            .padding(.horizontal, 18)
+            .frame(height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.pressable)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     #if os(iOS)

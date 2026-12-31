@@ -167,6 +167,9 @@ struct AMVocalCapsuleFace: View {
     let height: CGFloat
     let isAdjusting: Bool
     let glyphSize: CGFloat
+    var trackOpacity: Double? = nil
+    var fillOpacity: Double = 0.94
+    var glyphColor: Color? = nil
 
     private var clampedLevel: CGFloat {
         min(max(level.isFinite ? level : 0, 0), 1)
@@ -176,18 +179,18 @@ struct AMVocalCapsuleFace: View {
         let fillHeight = height * clampedLevel
         ZStack(alignment: .bottom) {
             Capsule()
-                .fill(.white.opacity(isAdjusting ? 0.30 : 0.22))
+                .fill(.white.opacity(trackOpacity ?? (isAdjusting ? 0.30 : 0.22)))
             Rectangle()
-                .fill(.white.opacity(0.94))
+                .fill(.white.opacity(fillOpacity))
                 .frame(height: max(0, fillHeight))
                 .frame(maxWidth: .infinity, alignment: .bottom)
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                AMSingGlyph(color: .black.opacity(isAdjusting ? 0.82 : 0.68))
+                AMSingGlyph(color: glyphColor ?? .black.opacity(isAdjusting ? 0.82 : 0.68))
                     .frame(width: glyphSize, height: glyphSize)
-                    .scaleEffect(isAdjusting ? 1.14 : 1, anchor: .bottom)
+                    .scaleEffect(isAdjusting ? 1.08 : 1, anchor: .bottom)
             }
-            .padding(.bottom, max(6, height * 0.085))
+            .padding(.bottom, 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .allowsHitTesting(false)
             .accessibilityHidden(true)
@@ -371,6 +374,9 @@ struct LyricsVocalControl: View {
     @State private var movedTooFar = false
     @State private var gestureSuppressed = false
     @State private var isAdjusting = false
+    @State private var isDragAdjusting = false
+    @State private var pressStartLevel: Float = 1
+    @State private var pressStartY: CGFloat = 0
     @State private var adjustStartLevel: Float = 1
     @State private var adjustStartY: CGFloat = 0
     @State private var lastGlobalLocation: CGPoint = .zero
@@ -386,37 +392,50 @@ struct LyricsVocalControl: View {
 
     private var interactionAnimation: Animation? {
         if motionDisabled { return nil }
-        return .spring(response: 0.34, dampingFraction: 0.78)
+        // AM's capsule grows out of the mic disc rather than swapping
+        // views: a slightly longer, softer spring lets the height, fill
+        // and glyph travel together without the old stiff pop.
+        return .spring(response: 0.46, dampingFraction: 0.82)
+    }
+
+    private var adjustAnimation: Animation? {
+        if motionDisabled { return nil }
+        return .spring(response: 0.36, dampingFraction: 0.86)
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            if isOpen {
-                AMVocalCapsuleFace(level: level,
-                                   width: isAdjusting ? 46 : 38,
-                                   height: isAdjusting ? 100 : 96,
-                                   isAdjusting: isAdjusting,
-                                   glyphSize: isAdjusting ? 25 : 22)
-                    .scaleEffect(isAdjusting ? 1.06 : 1, anchor: .bottom)
-                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
-            } else {
-                closedMicButton
-                    .opacity(pressActive && !longPressFired ? 0.76 : 1)
-                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
-            }
-        }
+        // One persistent capsule morphs between the mic disc and the
+        // expanded Sing bar. Keeping a single face (instead of swapping
+        // two views with transitions) is what makes the AM motion read
+        // as liquid growth rather than a stiff crossfade.
+        AMVocalCapsuleFace(
+            level: level,
+            width: isAdjusting ? 46 : 38,
+            height: isOpen ? (isAdjusting ? 104 : 96) : 38,
+            isAdjusting: isAdjusting || isDragAdjusting,
+            glyphSize: isAdjusting ? 25 : 22,
+            trackOpacity: isOpen ? nil : (isSingingActive ? 0.30 : 0.20),
+            fillOpacity: isOpen ? 0.94 : 0,
+            glyphColor: isOpen
+                ? .black.opacity(isAdjusting || isDragAdjusting ? 0.82 : 0.68)
+                : .white.opacity(isSingingActive ? 1 : 0.92))
+            .opacity(pressActive && !isOpen && !longPressFired ? 0.82 : 1)
+            .scaleEffect(pressActive && !isOpen && !longPressFired && !motionDisabled ? 0.96 : 1,
+                         anchor: .bottom)
         // Closed: 44pt hit target. Open: 96pt layout height anchored at the
         // bottom, so callers bottom-aligned (floater stack and split footer)
         // grow only upward and never move the button, lyrics or scrubber.
         .frame(width: 44, height: isOpen ? 96 : 44, alignment: .bottom)
         .animation(interactionAnimation, value: isOpen)
-        .animation(interactionAnimation, value: isAdjusting)
+        .animation(adjustAnimation, value: isAdjusting)
+        .animation(adjustAnimation, value: isDragAdjusting)
+        .animation(adjustAnimation, value: pressActive)
         .contentShape(Rectangle())
         .highPriorityGesture(controlGesture)
         .onChange(of: gestureActive) { active in
             if !active {
                 if gestureSuppressed { gestureSuppressed = false }
-                if pressActive || longPressFired || movedTooFar || isAdjusting {
+                if pressActive || longPressFired || movedTooFar || isAdjusting || isDragAdjusting {
                     finishPress()
                 }
             }
@@ -434,7 +453,7 @@ struct LyricsVocalControl: View {
         .accessibilityLabel("伴唱人声调节")
         .accessibilityValue(accessibilityValueText)
         .accessibilityHint(isOpen
-            ? "轻点收起；长按后上下拖动调节原唱人声，松手保留当前值"
+            ? "上下拖动调节原唱人声；轻点收起；长按放大后拖动调节，松手保留当前值"
             : "轻点展开；长按后上下拖动调节原唱人声，松手保留当前值")
         .accessibilityAddTraits(.isButton)
         .accessibilityAddTraits(isSingingActive ? .isSelected : [])
@@ -450,18 +469,6 @@ struct LyricsVocalControl: View {
         .accessibilityIdentifier(isOpen ? "lyricsVocalSlider" : "lyricsVocalButton")
     }
 
-    private var closedMicButton: some View {
-        ZStack {
-            Circle()
-                .fill(.white.opacity(isSingingActive ? 0.30 : 0.20))
-            AMSingGlyph(color: .white.opacity(isSingingActive ? 1 : 0.92))
-                .frame(width: 22, height: 22)
-        }
-        .frame(width: 38, height: 38)
-        .frame(width: 44, height: 44)
-        .accessibilityHidden(true)
-    }
-
     private var accessibilityValueText: String {
         let percent = Int((level * 100).rounded())
         let state = isOpen ? "已展开" : "已收起"
@@ -474,7 +481,7 @@ struct LyricsVocalControl: View {
             .updating($gestureActive) { _, active, _ in active = true }
             .onChanged { value in
                 guard !gestureSuppressed else { return }
-                if isAdjusting {
+                if isAdjusting || isDragAdjusting {
                     lastGlobalLocation = value.location
                     updateLevel(atY: value.location.y)
                     return
@@ -483,8 +490,23 @@ struct LyricsVocalControl: View {
                     pressActive = true
                     movedTooFar = false
                     longPressFired = false
+                    pressStartLevel = player.vocalLevel
+                    pressStartY = value.startLocation.y
                 }
                 lastGlobalLocation = value.location
+                // Once the capsule is open (single tap), dragging on it
+                // adjusts directly — no long press required. The first
+                // few points are a dead zone so a tap-to-close never
+                // nudges the level; past it the fill follows the finger
+                // relative to where the touch began.
+                if isOpen && abs(value.translation.height) > 5 {
+                    adjustStartLevel = pressStartLevel
+                    adjustStartY = pressStartY
+                    withAnimation(adjustAnimation) { isDragAdjusting = true }
+                    onInteraction()
+                    updateLevel(atY: value.location.y)
+                    return
+                }
                 if !longPressFired {
                     let dx = value.translation.width
                     let dy = value.translation.height
@@ -496,7 +518,7 @@ struct LyricsVocalControl: View {
                     gestureSuppressed = false
                     return
                 }
-                if isAdjusting {
+                if isAdjusting || isDragAdjusting {
                     lastGlobalLocation = value.location
                     updateLevel(atY: value.location.y)
                 } else if pressActive && !longPressFired && !movedTooFar {
@@ -508,7 +530,8 @@ struct LyricsVocalControl: View {
         let longPress = LongPressGesture(minimumDuration: Self.longPressDuration,
                                          maximumDistance: exitDistance)
             .onEnded { _ in
-                guard pressActive, !gestureSuppressed, !movedTooFar, !longPressFired else { return }
+                guard pressActive, !gestureSuppressed, !movedTooFar, !longPressFired,
+                      !isDragAdjusting else { return }
                 longPressFired = true
                 adjustStartLevel = player.vocalLevel
                 adjustStartY = lastGlobalLocation.y
@@ -518,7 +541,7 @@ struct LyricsVocalControl: View {
                 // repeating while the finger drags.
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 #endif
-                withAnimation(interactionAnimation) {
+                withAnimation(adjustAnimation) {
                     if !isOpen { isOpen = true }
                     isAdjusting = true
                 }
@@ -540,12 +563,15 @@ struct LyricsVocalControl: View {
     }
 
     private func finishPress() {
-        let wasAdjusting = isAdjusting
+        let wasAdjusting = isAdjusting || isDragAdjusting
         pressActive = false
         longPressFired = false
         movedTooFar = false
         if wasAdjusting {
-            withAnimation(interactionAnimation) { isAdjusting = false }
+            withAnimation(adjustAnimation) {
+                isAdjusting = false
+                isDragAdjusting = false
+            }
         }
     }
 

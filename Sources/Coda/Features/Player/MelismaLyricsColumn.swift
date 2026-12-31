@@ -68,6 +68,7 @@ struct MelismaLyricsColumn: View {
     @State private var installedLyrics: ParsedLyrics?
     @State private var lastSyncedTime: TimeInterval?
     @State private var needsSeekOnNextSample = true
+    @State private var resumeAnimationOnNextSample = false
     @State private var lastMediaDuration: TimeInterval?
     /// Opt-in (`设置 → 诊断 → 帧率浮层`, `diag.fpsOverlay`) probe of the
     /// **actual MelismaKit render cadence**. Zero work when the switch is off:
@@ -285,15 +286,18 @@ struct MelismaLyricsColumn: View {
         guard !surfacePresented else { return }
         #if os(iOS)
         // App background is different from the lyrics page being hidden
-        // behind the artwork page in the foreground: MelismaKit already stops
-        // its own display link on UIScene.didEnterBackground and pauses its
-        // render queue. Leave its clock/interaction state untouched instead
-        // of forcing playing:false + needsSeekOnNextSample, so returning can
-        // re-anchor without `seek:true` -> resumeFollowing(), preserving a
-        // manual scroll/browse position across backgrounding.
+        // behind the artwork page in the foreground: MelismaKit stops its
+        // own display link on UIScene.didEnterBackground and pauses its
+        // render queue, while its clock keeps extrapolating. Returning
+        // with an ordinary sample therefore looked like "no discontinuity"
+        // to the renderer: the focus springs had long settled, so the
+        // lyrics came back static — no scroll, no word sweep animation.
+        // Force the first foreground sample to re-anchor as a seek with
+        // cascade motion so following, scrolling and sweep all restart.
         if scenePhase == .background || UIApplication.shared.applicationState == .background {
             lastSyncedTime = nil
-            needsSeekOnNextSample = false
+            needsSeekOnNextSample = true
+            resumeAnimationOnNextSample = true
             return
         }
         #endif
@@ -334,6 +338,16 @@ struct MelismaLyricsColumn: View {
             .onChange(of: lyrics) { _ in
                 installIfNeeded()
                 pauseIfHidden()
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase == .background {
+                    // Even if the lyrics surface was already hidden, the
+                    // renderer's springs settle in the background; the
+                    // next foreground sample must restart the animation.
+                    lastSyncedTime = nil
+                    needsSeekOnNextSample = true
+                    resumeAnimationOnNextSample = true
+                }
             }
             #if os(iOS)
             .onChange(of: screenCapture.isCaptured) { _ in
@@ -386,12 +400,14 @@ struct MelismaLyricsColumn: View {
             let jumped = needsSeekOnNextSample
                 || (lastSyncedTime.map { abs(time - $0) > 1.5 } ?? false)
             if jumped { needsSeekOnNextSample = false }
+            let resumeAnimation = resumeAnimationOnNextSample
+            if resumeAnimation { resumeAnimationOnNextSample = false }
             controller.synchronize(
                 time: time,
                 playing: playing,
                 rate: 1,
-                seek: jumped,
-                motion: .immediate
+                seek: jumped || resumeAnimation,
+                motion: resumeAnimation ? .cascade : .immediate
             )
             lastSyncedTime = time
             try? await Task.sleep(nanoseconds: 100_000_000)
