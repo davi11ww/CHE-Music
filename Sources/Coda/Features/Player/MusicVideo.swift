@@ -548,7 +548,14 @@ struct SyncedMusicVideoView: UIViewRepresentable {
                 if target > 1.5, !loops, let item = player.currentItem, item.status == .readyToPlay {
                     let current = item.currentTime().seconds
                     if current.isFinite, abs(current - target) > 3.0 {
-                        player.seek(to: CMTime(seconds: max(0, target), preferredTimescale: 600))
+                        let tolerance = CMTime(seconds: 0.05, preferredTimescale: 600)
+                        player.seek(to: CMTime(seconds: max(0, target), preferredTimescale: 600),
+                                    toleranceBefore: tolerance, toleranceAfter: tolerance)
+                        // Give the foreground catch-up seek the same 2.5 s
+                        // grace as the health timer's drift seek; otherwise the
+                        // first 1 Hz tick would seek the same item again with a
+                        // tighter tolerance and hitch right after returning.
+                        lastDriftSeekAt = CACurrentMediaTime()
                     }
                 }
                 player.play()
@@ -633,9 +640,14 @@ struct SyncedMusicVideoView: UIViewRepresentable {
 /// foreground layer (`suppressesPlayerRendering = false`), and never touches
 /// SwiftUI state per frame. Pre-blurred small bitmaps upscale softly without
 /// any full-screen SwiftUI `.blur` compositor pass.
+///
+/// Cadence is driven by an 8 Hz main-run-loop Timer, NOT a CADisplayLink: a
+/// second display link declaring `4...10 preferred 8` fps participates in
+/// ProMotion refresh arbitration and can pull the visible 120 fps lyrics link
+/// down to ~30–40 fps on the KTV lyrics page.
 final class KTVAmbientFrameSampler {
     private weak var targetImageView: UIImageView?
-    private var displayLink: CADisplayLink?
+    private var tickTimer: Timer?
     private weak var weakPlayer: AVPlayer?
     private var observedItem: AVPlayerItem?
     private var output: AVPlayerItemVideoOutput?
@@ -652,17 +664,22 @@ final class KTVAmbientFrameSampler {
         sourceURL = url
         targetImageView = imageView
         startedAt = CACurrentMediaTime()
-        let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 4, maximum: 10, preferred: 8)
-        link.add(to: .main, forMode: .common)
-        displayLink = link
+        let timer = Timer(timeInterval: 1.0 / 8.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        timer.tolerance = 0.012
+        RunLoop.main.add(timer, forMode: .common)
+        tickTimer = timer
+        if DiagFlags.fpsOverlay {
+            RunLog.info(.performance, "[歌词帧率调度] KTV氛围采样=8Hz主线程Timer(非CADisplayLink) 屏幕最高刷新=\(UIScreen.main.maximumFramesPerSecond)Hz 录屏降频=0.35s")
+        }
     }
 
-    var isStopped: Bool { displayLink == nil }
+    var isStopped: Bool { tickTimer == nil }
 
     func stop() {
-        displayLink?.invalidate()
-        displayLink = nil
+        tickTimer?.invalidate()
+        tickTimer = nil
         if let observedItem, let output { observedItem.remove(output) }
         observedItem = nil
         output = nil
@@ -670,9 +687,9 @@ final class KTVAmbientFrameSampler {
         sourceURL = nil
     }
 
-    deinit { displayLink?.invalidate() }
+    deinit { tickTimer?.invalidate() }
 
-    @objc private func tick(_ link: CADisplayLink) {
+    private func tick() {
         guard let url = sourceURL else { return }
         let now = CACurrentMediaTime()
         // Don't attach AVPlayerItemVideoOutput during the first ~0.6 s of MV
@@ -777,8 +794,8 @@ struct KTVAmbientMVBackdrop: UIViewRepresentable {
             }
             guard let imageView else { return }
             // Re-starting on url change or on returning to the foreground
-            // creates a fresh sampler/display link; hiding or backgrounding
-            // stops it completely (no 8 fps wakeups while invisible).
+            // creates a fresh sampler/8 Hz main-run-loop timer; hiding or
+            // backgrounding stops it completely (no 8 fps wakeups while invisible).
             if urlChanged || sampler.isStopped {
                 sampler.start(url: url, imageView: imageView)
             }

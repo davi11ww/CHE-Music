@@ -34,6 +34,7 @@ public final class PerformanceMonitor {
     private var window = Window()
     private var lastCPUAlert: TimeInterval = -.infinity
     private var foreground = true
+    private var foregroundSummaryTask: Task<Void, Never>?
     private var thermal = ProcessInfo.processInfo.thermalState
     private var observers: [NSObjectProtocol] = []
 
@@ -118,18 +119,34 @@ public final class PerformanceMonitor {
 
     private func setForeground(_ value: Bool) {
         guard value != foreground else { return }
-        // 先把上一段（前台或后台）结清，再开始新的一段。
-        if let delta = sample() { window.add(delta) }
-        flush(reason: value ? "回到前台" : "进入后台")
-        foreground = value
-        MainRunLoopWatch.shared.foreground = value
-        // 采样定时器只在前台唤醒：后台保留零次 30s 诊断采样；回到前台
-        // 的那一次 sample() 会把整个后台区间的 CPU/唤醒/内存平均值结清。
+        foregroundSummaryTask?.cancel()
+        foregroundSummaryTask = nil
         if value {
+            // Switch state first so timers/stall attribution are foreground
+            // immediately, then settle the background interval after the first
+            // frames. Previously sample() (task_threads/thread_info for every
+            // thread) + summary formatting ran synchronously inside
+            // willEnterForeground on the main thread.
+            foreground = true
+            MainRunLoopWatch.shared.foreground = true
             startTimer()
-        } else {
-            stopTimer()
+            foregroundSummaryTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(1000))
+                guard let self, !Task.isCancelled, self.foreground else { return }
+                self.foregroundSummaryTask = nil
+                if let delta = self.sample() { self.window.add(delta) }
+                self.flush(reason: "回到前台", labelForeground: false)
+            }
+            return
         }
+        // 先把上一段（前台）结清，再开始后台这一段。
+        if let delta = sample() { window.add(delta) }
+        flush(reason: "进入后台")
+        foreground = false
+        MainRunLoopWatch.shared.foreground = false
+        // 采样定时器只在前台唤醒：后台保留零次 30s 诊断采样；回到前台
+        // 之后延迟 1 s 的那一次 sample() 会把整个后台区间的 CPU/唤醒/内存平均值结清。
+        stopTimer()
     }
 
     private func thermalChanged() {
@@ -240,7 +257,8 @@ public final class PerformanceMonitor {
 
     // MARK: - Summary
 
-    private func flush(reason: String?) {
+    private func flush(reason: String?, labelForeground: Bool? = nil) {
+        let labelIsForeground = labelForeground ?? foreground
         let now = ProcessInfo.processInfo.systemUptime
         let activity = RenderActivity.take(now: now)
         let frames = FrameMeter.take()
@@ -251,7 +269,7 @@ public final class PerformanceMonitor {
         let duration = now - window.start
         let cpuAverage = window.cpu / window.wall * 100
         var parts: [String] = []
-        var head = (foreground ? "前台 " : "后台 ") + Self.duration(duration)
+        var head = (labelIsForeground ? "前台 " : "后台 ") + Self.duration(duration)
         if let reason { head += "（\(reason)）" }
         parts.append(head)
         parts.append("CPU 平均 \(Self.percent(cpuAverage)) 峰值 \(Self.percent(window.peakCPU))")
@@ -288,7 +306,7 @@ public final class PerformanceMonitor {
         parts.append("线程 " + Self.describeThreads(window.threads, wall: window.wall, limit: 4))
 
         let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
-        let busy = cpuAverage >= (foreground ? 60 : 20)
+        let busy = cpuAverage >= (labelIsForeground ? 60 : 20)
         RunLog.write(hot || busy || hangs.severe > 0 ? .warning : .info, .performance,
                      "摘要 " + parts.joined(separator: " · "))
     }

@@ -282,7 +282,10 @@ final class KaraokeLineView: NSView {
         let link = displayLink(target: linkTarget, selector: #selector(MacKaraokeLineLinkTarget.step(_:)))
         // The link alone sets the cadence: a second timer check here dropped
         // every callback that arrived a fraction early, halving the rate.
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+        let maxFPS = min(120, max(60, NSScreen.main?.maximumFramesPerSecond ?? 60))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: Float(min(60, maxFPS)),
+                                                        maximum: Float(maxFPS),
+                                                        preferred: Float(maxFPS))
         link.add(to: .main, forMode: .common)
         displayLink = link
     }

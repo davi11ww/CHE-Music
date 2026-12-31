@@ -326,6 +326,12 @@ private final class KTVFluidLayerView: UIView {
     private func installAnimations() {
         let size = bounds.size
         guard size.width > 1, size.height > 1 else { return }
+        // The KTV lyrics Metal surface runs at 120 fps on ProMotion phones;
+        // declare the same high range on these slow ambient CA animations so
+        // they do not offer a lower refresh preference. Duration/timing are
+        // unchanged (visual motion stays time-based and identical).
+        let maxFPS = Float(min(120, max(60, UIScreen.main.maximumFramesPerSecond)))
+        let animationRange = CAFrameRateRange(minimum: min(60, maxFPS), maximum: maxFPS, preferred: maxFPS)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (i, blob) in blobs.enumerated() {
@@ -349,6 +355,7 @@ private final class KTVFluidLayerView: UIView {
             orbit.calculationMode = .paced
             orbit.isRemovedOnCompletion = false
             orbit.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            orbit.preferredFrameRateRange = animationRange
 
             let breathe = CABasicAnimation(keyPath: "transform.scale")
             breathe.fromValue = 0.90
@@ -358,6 +365,7 @@ private final class KTVFluidLayerView: UIView {
             breathe.duration = CFTimeInterval([15, 18, 13, 20, 16][i])
             breathe.isRemovedOnCompletion = false
             breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            breathe.preferredFrameRateRange = animationRange
 
             blob.add(orbit, forKey: "ktv.fluid.orbit")
             blob.add(breathe, forKey: "ktv.fluid.breathe")

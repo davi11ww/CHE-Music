@@ -172,6 +172,10 @@ struct NowPlayingView: View {
         }
         .task(id: ForegroundTaskID(key: player.currentTrack?.id, foreground: scenePhase != .background)) {
             guard scenePhase != .background else { return }
+            if player.isReturningFromBackground {
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled, scenePhase != .background else { return }
+            }
             await player.loadCurrentLyricsIfNeeded()
         }
         .task(id: ForegroundTaskID(
@@ -180,8 +184,14 @@ struct NowPlayingView: View {
             foreground: scenePhase != .background
         )) {
             // Browsing never triggers a lookup, and the cover stays in place
-            // while the closing page animates away.
+            // while the closing page animates away. On a background return
+            // the already-saved cover stays mounted; only a missing cover
+            // lookup is staggered behind the first foreground frames.
             guard player.showNowPlaying, scenePhase != .background else { return }
+            if player.isReturningFromBackground {
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled, player.showNowPlaying, scenePhase != .background else { return }
+            }
             await motionCover.load(motionCoverEnabled ? player.currentTrack : nil)
         }
         .task(id: ForegroundTaskID(
@@ -192,14 +202,32 @@ struct NowPlayingView: View {
             // KTV looks up a real MV for the song; no MV keeps the
             // motion cover as the picture.
             guard player.showNowPlaying, scenePhase != .background else { return }
-            // Build 227 feedback #3: prefetch the MV lookup while the user is
-            // still on the normal player page (and on every track change), so
-            // entering KTV is a cache hit (URL ready in ~0 ms) instead of
-            // starting the multi-source search at KTV entry. Prefetch never
-            // changes what is displayed for another track.
-            musicVideo.prefetch(for: player.currentTrack)
+            let returning = player.isReturningFromBackground
             if isKTVLyrics {
+                // KTV is the visible surface: restore the picture first, but
+                // still behind the first frame so the lyric/video resume is
+                // not competing with a multi-source lookup in the same turn.
+                if returning {
+                    try? await Task.sleep(for: .milliseconds(100))
+                    guard !Task.isCancelled, player.showNowPlaying,
+                          scenePhase != .background, isKTVLyrics else { return }
+                }
+                musicVideo.prefetch(for: player.currentTrack)
                 musicVideo.load(for: player.currentTrack)
+            } else {
+                // Build 227 feedback #3: prefetch the MV lookup while the user
+                // is still on the normal player page (and on every track
+                // change), so entering KTV is a cache hit (URL ready in ~0 ms)
+                // instead of starting the multi-source search at KTV entry.
+                // Backgrounding cancels the lookup (suspendBackgroundLookups);
+                // on foreground return defer its restart so it does not join
+                // the artwork / prefetch / sync burst in the first frames.
+                if returning {
+                    try? await Task.sleep(for: .milliseconds(1400))
+                    guard !Task.isCancelled, player.showNowPlaying,
+                          scenePhase != .background, !isKTVLyrics else { return }
+                }
+                musicVideo.prefetch(for: player.currentTrack)
             }
         }
         .onChange(of: scenePhase) { newPhase in
@@ -286,9 +314,26 @@ struct NowPlayingView: View {
         // kept drawing at 30 fps while the app was in the background.
         #if os(iOS)
         let backdropPlaying = player.isPlaying && scenePhase != .background && !immersive && !isKTVLyrics
+        // Let the renderer's pause-relax exhale finish only while this is the
+        // visible foreground lyrics page; other hidden/background states stop
+        // the backdrop timer immediately (zero per-frame wakeups).
+        let backdropSettleOnPause = scenePhase != .background && !immersive && !isKTVLyrics
+        // iOS uses the on-demand wrapper so the backdrop's 30 fps cadence is
+        // driven by a main-run-loop Timer instead of a second MTKView/CADisplayLink
+        // declaring 30 fps to Core Animation's refresh arbitration. Same
+        // MelismaBackground renderer and visuals.
+        let backdropArtwork: LyricFluidBackdropView
+        if let artworkImage {
+            backdropArtwork = LyricFluidBackdropView(
+                artwork: artworkImage, configuration: backdropConfiguration,
+                isPlaying: backdropPlaying, settleOnPause: backdropSettleOnPause)
+        } else {
+            backdropArtwork = LyricFluidBackdropView(
+                artwork: nil, configuration: backdropConfiguration,
+                isPlaying: backdropPlaying, settleOnPause: backdropSettleOnPause)
+        }
         #else
         let backdropPlaying = player.isPlaying && !immersive && !isKTVLyrics
-        #endif
         let backdropArtwork: MelismaBackdropView
         if let artworkImage {
             backdropArtwork = MelismaBackdropView(artwork: artworkImage, configuration: backdropConfiguration,
@@ -297,6 +342,7 @@ struct NowPlayingView: View {
             backdropArtwork = MelismaBackdropView(artwork: nil, configuration: backdropConfiguration,
                                                   isPlaying: backdropPlaying)
         }
+        #endif
         return Group {
             if isKTVLyrics {
                 // KTV: never mount the hidden MelismaBackdrop Metal pipeline;
@@ -616,12 +662,24 @@ struct NowPlayingView: View {
     }
 
     private func loadArtwork() async {
-        loadedArtworkColors = .fallback
         guard let urlString = player.currentTrack?.album.picUrl,
               let url = currentArtworkURL else {
+            loadedArtworkColors = .fallback
             loadedArtwork = CachedImageState()
             return
         }
+        // Foreground return restarts this scenePhase-keyed task. Keep the
+        // already-displayed image/colors when it is still for this URL, and
+        // adopt a memory-cache hit synchronously: re-setting fallback here
+        // used to flash the backdrop and force an extra body rebuild on every
+        // return from background.
+        if loadedArtwork.image(for: url) != nil { return }
+        if let cached = ImageCache.shared.cachedImage(for: url) {
+            loadedArtwork = CachedImageState(url: url, image: cached)
+            loadedArtworkColors = ArtworkPalette.extract(from: cached, cacheKey: urlString)
+            return
+        }
+        loadedArtworkColors = .fallback
         loadedArtwork = CachedImageState(url: url)
         let image = await ImageCache.shared.image(for: url) { preview in
             applyArtwork(preview, for: url, cacheKey: urlString)
@@ -1207,6 +1265,18 @@ struct NowPlayingView: View {
         }
     }
 
+    /// Opens the existing 音源优选 flow beside the comments button: the same
+    /// sheet and `PlayerService.switchSource(to:)` path as the quality badge,
+    /// so there is no second source-switching implementation.
+    private var sourceSwitchButton: some View {
+        iPadPanelButton("arrow.left.arrow.right", label: "换源", selected: false) {
+            NowPlayingQualityControl.open(player: player)
+        }
+        .disabled(player.currentTrack == nil || player.isSwitchingAudioQuality
+            || player.autoMixStatus.isActive)
+        .accessibilityIdentifier("nowPlayingSourceSwitch")
+    }
+
     private func portraitUtilityBar(allowsArtwork: Bool) -> some View {
         HStack(spacing: 0) {
             CurrentPlaybackDeviceButton()
@@ -1221,6 +1291,7 @@ struct NowPlayingView: View {
                         SelfieSingView()
                             .environmentObject(player)
                     }
+                sourceSwitchButton
                 iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
                     if let track = player.currentTrack, iPadComments?.trackID != track.id {
                         iPadComments = SongCommentsStore(track: track)
@@ -1514,6 +1585,7 @@ struct NowPlayingView: View {
 
     private func playbackPanelButtons(singleColumn: Bool = false) -> some View {
         HStack(spacing: Theme.Spacing.small) {
+                sourceSwitchButton
                 iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
                     if let track = player.currentTrack, iPadComments?.trackID != track.id {
                         iPadComments = SongCommentsStore(track: track)

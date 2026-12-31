@@ -408,6 +408,18 @@ final class PlayerService: ObservableObject {
     private let queuePrefetcher = QueuePrefetcher()
     private var prefetchObservations: Set<AnyCancellable> = []
     private var prefetchUpdateScheduled = false
+    private var prefetchAfterForegroundTask: Task<Void, Never>?
+    private var pendingForegroundRecovery = false
+    private var foregroundRecoveryWindowEnd: ContinuousClock.Instant?
+
+    /// True from `enterBackground()` until 3 s after the next foreground
+    /// recovery. Player-page side loads use it to stage themselves after the
+    /// first foreground frame instead of restarting in the same runloop turn.
+    var isReturningFromBackground: Bool {
+        if pendingForegroundRecovery { return true }
+        guard let end = foregroundRecoveryWindowEnd else { return false }
+        return ContinuousClock.now < end
+    }
 
     private enum ResolvedURLLoadResult {
         case loaded
@@ -1290,8 +1302,15 @@ final class PlayerService: ObservableObject {
     /// Reanchor from the engine before showing lyrics after system overlays or
     /// background suspension; a projected clock may span missed engine events.
     func refreshPlaybackPresentation() {
+        let cannotSample = isScrubbing || pendingSeek != nil
+            || !(engine.currentPlaybackTime?.isFinite ?? false)
         samplePlaybackClock()
-        updateLyricsCursor(at: livePlaybackTime)
+        // `samplePlaybackClock` already updates the cursor in the foreground;
+        // only fall back to a direct update when it returned early (or while
+        // the app still reports background during the scene transition).
+        if cannotSample || appIsInBackground {
+            updateLyricsCursor(at: livePlaybackTime)
+        }
         lyricsCursor.seekRevision &+= 1
     }
 
@@ -1309,6 +1328,13 @@ final class PlayerService: ObservableObject {
     /// Background tier: keep audio, engine clock and lock-screen metadata,
     /// stop non-audio work (next-track prefetch, lyric resync polling).
     func enterBackground() {
+        pendingForegroundRecovery = true
+        foregroundRecoveryWindowEnd = nil
+        prefetchAfterForegroundTask?.cancel()
+        prefetchAfterForegroundTask = nil
+        // Stop the audio spectrum tap now instead of waiting for the next
+        // 1 Hz clock tick to notice the background transition.
+        syncSpectrumSamplingEnabled()
         cancelQishuiPrefetch()
         queuePrefetcher.update(nil)
         lyricsResync?.cancel()
@@ -1316,11 +1342,17 @@ final class PlayerService: ObservableObject {
     }
 
     /// Foreground tier 1 (first frame): re-anchor clock/cursor immediately,
-    /// resume next-track prefetch, reload lyrics if auto-advance happened in
-    /// background, and restart lyric resync only if a seek/buffer is pending.
+    /// reload lyrics if auto-advance happened in background, and restart
+    /// lyric resync only if a seek/buffer is pending. Next-track prefetch and
+    /// the player-page side loads are tier 2 (staggered after the first frame).
     func resumeAfterForeground() {
+        let returning = pendingForegroundRecovery
+        pendingForegroundRecovery = false
+        if returning {
+            foregroundRecoveryWindowEnd = ContinuousClock.now + .seconds(3)
+        }
         refreshPlaybackPresentation()
-        scheduleUpdatePrefetch()
+        scheduleUpdatePrefetch(delay: returning ? .milliseconds(900) : .zero)
         if pendingSeek != nil || isBuffering { scheduleLyricsResync() }
         Task { await loadCurrentLyricsIfNeeded() }
     }
@@ -2852,7 +2884,20 @@ final class PlayerService: ObservableObject {
             .store(in: &prefetchObservations)
     }
 
-    private func scheduleUpdatePrefetch() {
+    private func scheduleUpdatePrefetch(delay: Duration = .zero) {
+        if delay > .zero {
+            guard prefetchAfterForegroundTask == nil, !prefetchUpdateScheduled else { return }
+            prefetchAfterForegroundTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: delay)
+                guard let self, !Task.isCancelled else { return }
+                self.prefetchAfterForegroundTask = nil
+                guard !self.appIsInBackground else { return }
+                self.scheduleUpdatePrefetch()
+            }
+            return
+        }
+        prefetchAfterForegroundTask?.cancel()
+        prefetchAfterForegroundTask = nil
         guard !prefetchUpdateScheduled else { return }
         prefetchUpdateScheduled = true
         Task { @MainActor [weak self] in

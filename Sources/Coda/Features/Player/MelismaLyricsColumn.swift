@@ -237,13 +237,28 @@ struct MelismaLyricsColumn: View {
     /// the current player page and in the foreground. Background audio keeps
     /// the process alive, so without the `scenePhase` gate a backgrounded app
     /// could keep a 120 Hz Metal display link running invisibly. Hiding the
-    /// page (artwork toggle / app background) settles the controller to
-    /// `playing: false`; returning forces one immediate seek to live time so
-    /// the lyric never sweeps across the missed interval.
+    /// page behind artwork in the foreground settles the controller to
+    /// `playing: false`; app background relies on MelismaKit's own UIScene
+    /// notification to stop the link/render queue and keeps its clock and
+    /// manual-scroll state so returning can re-anchor without a forced seek.
     private var surfacePresented: Bool { isPresented && scenePhase != .background }
 
     private func pauseIfHidden() {
         guard !surfacePresented else { return }
+        #if os(iOS)
+        // App background is different from the lyrics page being hidden
+        // behind the artwork page in the foreground: MelismaKit already stops
+        // its own display link on UIScene.didEnterBackground and pauses its
+        // render queue. Leave its clock/interaction state untouched instead
+        // of forcing playing:false + needsSeekOnNextSample, so returning can
+        // re-anchor without `seek:true` -> resumeFollowing(), preserving a
+        // manual scroll/browse position across backgrounding.
+        if scenePhase == .background || UIApplication.shared.applicationState == .background {
+            lastSyncedTime = nil
+            needsSeekOnNextSample = false
+            return
+        }
+        #endif
         controller.synchronize(
             time: player.livePlaybackTime + player.lyricsTimeOffset,
             playing: false,
@@ -727,12 +742,28 @@ final class LyricsFrameRateProbe {
         let gpuAvg = gpuMs.isEmpty ? 0 : gpuMs.reduce(0, +) / Double(gpuMs.count)
         let gpuMax = gpuMs.max() ?? 0
         let drawAvg = drawCalls.isEmpty ? 0 : drawCalls.reduce(0, +) / Double(drawCalls.count)
+        // Distinguish "system did not deliver display-link callbacks at 120"
+        // from "callbacks arrived but our CPU/GPU frame work missed the budget".
+        // Only a diagnostic hint; Instruments confirms the root cause.
+        let renderOverBudget = renderP95 > 4.0 || renderMax > (1000.0 / 120.0)
+        let gpuOverBudget = gpuAvg > 4.0 || gpuMax > (1000.0 / 120.0)
+        let verdict: String
+        if fps >= 118.0 {
+            verdict = "达标"
+        } else if renderOverBudget || gpuOverBudget {
+            verdict = "自家渲染或GPU超预算(看render/gpu)"
+        } else if p50 > 10.0 {
+            verdict = "回调不足(系统降档/仲裁或其他主线程任务阻塞，查Instruments)"
+        } else {
+            verdict = "混合/需Instruments确认"
+        }
         let line = String(
-            format: "[歌词帧率实测] 场景=%@ 窗口=%.1fs 帧数=%d 实际FPS=%.1f 帧间隔p50=%.2fms p95=%.2fms p99=%.2fms 超原生周期1.25倍=%d(%.1f%%) >8.33ms=%d(%.1f%%) >16.67ms=%d(%.1f%%) render p50=%.2fms p95=%.2fms max=%.2fms gpu均=%.2fms max=%.2fms drawCalls均=%.1f 屏幕最高刷新=%dHz 屏幕捕获=%@ fpsCap=%d（%@）",
+            format: "[歌词帧率实测] 场景=%@ 窗口=%.1fs 帧数=%d 实际FPS=%.1f 判定=%@ 帧间隔p50=%.2fms p95=%.2fms p99=%.2fms 超原生周期1.25倍=%d(%.1f%%) >8.33ms=%d(%.1f%%) >16.67ms=%d(%.1f%%) render p50=%.2fms p95=%.2fms max=%.2fms gpu均=%.2fms max=%.2fms drawCalls均=%.1f 屏幕最高刷新=%dHz 屏幕捕获=%@ fpsCap=%d（%@）",
             scene,
             span,
             framesInWindow,
             fps,
+            verdict,
             p50, p95, p99,
             slowNative,
             Double(slowNative) / Double(max(1, intervalsMs.count)) * 100,

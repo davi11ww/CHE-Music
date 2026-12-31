@@ -345,7 +345,13 @@ final class LoopingVideoView: UIView {
 
     private func apply() {
         if playing {
-            player.play()
+            // playing flips at scenePhase (foregroundInactive) and the
+            // didBecomeActive observer calls apply() again a moment later.
+            // Only start from paused so the foreground return does not issue a
+            // duplicate play() to the video pipeline.
+            if player.timeControlStatus == .paused {
+                player.play()
+            }
             startHealthTimer()
         } else {
             player.pause()
