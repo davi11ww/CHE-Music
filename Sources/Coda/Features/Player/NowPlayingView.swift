@@ -1797,17 +1797,19 @@ struct NowPlayingView: View {
                     }
                     registerPortraitControlsActivity()
                 } label: {
-                    Image("LyricsLanguages")
-                        .renderingMode(.template)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 26, height: 19)
-                        .foregroundStyle(.white.opacity(
-                            settings.showLyricsTranslation || showTranslationMenu ? 1 : 0.6))
+                    // AM redraw: pale disc with the dark double-bubble
+                    // glyph when translation/menu is on; frosted glass
+                    // with a white glyph when off.
+                    let active = settings.showLyricsTranslation || showTranslationMenu
+                    AMTranslationGlyph(
+                        ink: active ? Color.black.opacity(0.78) : .white.opacity(0.92),
+                        paper: active ? .white : Color.black.opacity(0.55))
                         .frame(width: 44, height: 44)
                         .background {
-                            Circle().fill(.white.opacity(
-                                settings.showLyricsTranslation || showTranslationMenu ? 0.30 : 0.14))
+                            Circle().fill(active
+                                ? Color.white.opacity(0.88)
+                                : Color.white.opacity(0.16))
+                                .shadow(color: .black.opacity(0.22), radius: 8, y: 2)
                         }
                         .contentShape(Circle())
                 }
@@ -1833,6 +1835,7 @@ struct NowPlayingView: View {
             if hasLyricsRomaji {
                 translationMenuRow(
                     title: settings.lyricsAnnotation == .romaji ? "隐藏发音" : "显示发音",
+                    icon: "text.bubble",
                     active: settings.lyricsAnnotation == .romaji) {
                     settings.lyricsAnnotation = settings.lyricsAnnotation == .romaji ? .off : .romaji
                 }
@@ -1840,6 +1843,7 @@ struct NowPlayingView: View {
             }
             translationMenuRow(
                 title: settings.showLyricsTranslation ? "隐藏翻译" : "显示翻译",
+                icon: "character.bubble",
                 active: settings.showLyricsTranslation) {
                 settings.showLyricsTranslation.toggle()
             }
@@ -1851,7 +1855,7 @@ struct NowPlayingView: View {
         .accessibilityIdentifier("lyricsTranslationGlassMenu")
     }
 
-    private func translationMenuRow(title: String, active: Bool,
+    private func translationMenuRow(title: String, icon: String, active: Bool,
                                     action: @escaping () -> Void) -> some View {
         Button {
             action()
@@ -1862,6 +1866,10 @@ struct NowPlayingView: View {
             }
         } label: {
             HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(width: 24)
                 Text(title)
                     .font(.body.weight(.medium))
                     .foregroundStyle(.white)

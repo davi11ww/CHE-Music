@@ -447,6 +447,15 @@ final class PlayerService: ObservableObject {
         #endif
         engine.volume = volume
         vocalLevel = UserDefaults.standard.object(forKey: "player.vocalLevel") as? Float ?? 1
+        // One-time unstick: builds <=237 could zero the vocal level on a
+        // plain tap of the sing button and persist it, leaving the song
+        // permanently vocal-less. Restore full vocal once.
+        if vocalLevel <= 0.02,
+           !UserDefaults.standard.bool(forKey: "player.vocalLevel.tapBugReset238") {
+            vocalLevel = 1
+            UserDefaults.standard.set(true, forKey: "player.vocalLevel.tapBugReset238")
+            UserDefaults.standard.set(vocalLevel, forKey: "player.vocalLevel")
+        }
         VocalLevel.set(vocalLevel)  // didSet does not fire during init
         repeatMode = UserDefaults.standard.string(forKey: "player.repeat")
             .flatMap(RepeatMode.init) ?? .off
