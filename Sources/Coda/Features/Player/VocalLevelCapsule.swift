@@ -14,29 +14,21 @@ struct VocalLevelCapsule: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             Capsule()
-                .fill(.white.opacity(0.10))
+                .fill(.white.opacity(0.16))
             Capsule()
-                .fill(.white.opacity(isDragging ? 0.78 : 0.68))
+                .fill(.white.opacity(0.95))
                 .frame(height: max(52, height * CGFloat(player.vocalLevel)))
                 .animation(.spring(response: 0.3, dampingFraction: 0.85),
                            value: player.vocalLevel)
             AMSingMicGlyph()
                 .frame(width: 26, height: 26)
                 .foregroundStyle(player.vocalLevel > 0.12 ? .black.opacity(0.65) : .white.opacity(0.85))
-                .scaleEffect(isDragging && !reduceMotion ? 1.22 : 1)
-                .offset(y: isDragging && !reduceMotion ? -3 : 0)
-                .animation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.55), value: isDragging)
                 .padding(.bottom, 13)
         }
         .frame(width: 54, height: height)
         .clipShape(Capsule(style: .continuous))
         .compatClearGlass(interactive: true, in: Capsule(style: .continuous))
         .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
-        // The capsule swells slightly under the finger and springs back
-        // on release; the fill itself already springs to the level.
-        .scaleEffect(isDragging && !reduceMotion ? 1.06 : 1)
-        .animation(reduceMotion ? nil
-            : .spring(response: 0.35, dampingFraction: 0.65), value: isDragging)
         .contentShape(Capsule())
         .gesture(
             DragGesture(minimumDistance: 0)
@@ -66,13 +58,13 @@ struct VocalLevelCapsule: View {
 }
 
 
-/// Apple Music Sing control as ONE persistent glass shape (the approach
-/// chenqi92/primuse uses in NowPlayingLyricsQuickControls, AGPL-3.0 like
-/// this app): the 44pt mic circle itself stretches into the vertical
-/// vocal capsule and shrinks back — no second view appearing above a
-/// button. Dragging widens/tallens the capsule, brightens the fill and
-/// rubber-bands past the ends; the mic glyph stays anchored at the
-/// bottom and is masked dark where the white fill covers it.
+/// Apple Music Sing control, copied from AM's own animation: the 44pt
+/// mic circle stretches straight up into a 44×140 capsule (width never
+/// changes, no jelly, mic never scales) with a solid white fill up to
+/// the vocal level; collapsing with a reduced level leaves a short
+/// 44×88 pill still showing the fill, full level returns to the circle.
+/// The mic glyph stays anchored at the bottom, dark where the white
+/// fill covers it, white above it.
 struct VocalMorphControl: View {
     @EnvironmentObject private var player: PlayerService
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -87,27 +79,29 @@ struct VocalMorphControl: View {
     @State private var collapseTask: Task<Void, Never>?
 
     private var level: CGFloat { CGFloat(min(1, max(0, player.vocalLevel))) }
-    private var width: CGFloat { expanded ? (isDragging ? 52 : 46) : 44 }
-    private var height: CGFloat { expanded ? (isDragging ? 190 : 184) : 44 }
+    private var width: CGFloat { 44 }
+    private var height: CGFloat {
+        if expanded { return 140 }
+        return level < 0.999 ? 88 : 44
+    }
     private var spring: Animation? {
         reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.78)
     }
 
     var body: some View {
         let shape = Capsule(style: .continuous)
-        let stretch = min(abs(overscroll) / 14, 1)
         ZStack(alignment: .bottom) {
             if expanded {
-                Color.white.opacity(0.04)
+                Color.white.opacity(0.16)
                 Rectangle()
-                    .fill(Color.white.opacity(isDragging ? 0.78 : 0.68))
+                    .fill(Color.white.opacity(0.95))
                     .frame(height: max(0, height * level))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             } else if level < 0.999 {
                 // Collapsed but reduced: AM keeps the level visible as a
                 // white fill inside the small pill/circle.
                 Rectangle()
-                    .fill(Color.white.opacity(0.68))
+                    .fill(Color.white.opacity(0.95))
                     .frame(height: max(0, height * level))
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             }
@@ -124,10 +118,6 @@ struct VocalMorphControl: View {
         .compatClearGlass(interactive: true, in: shape)
         .compatGlassEffectID("lyrics.quick.sing", in: glassNamespace)
         .shadow(color: .black.opacity(0.30), radius: 10, y: 3)
-        .scaleEffect(x: expanded && !reduceMotion ? 1 - stretch * 0.03 : 1,
-                     y: expanded && !reduceMotion ? 1 + stretch * 0.045 : 1,
-                     anchor: .bottom)
-        .scaleEffect(isPressing && !expanded && !reduceMotion ? 0.92 : 1)
         .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.72),
                    value: isPressing)
         .animation(spring, value: expanded)
@@ -188,9 +178,6 @@ struct VocalMorphControl: View {
             }
         }
         .foregroundStyle(ink)
-        .scaleEffect(isDragging && !reduceMotion ? 1.14 : 1)
-        .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.55),
-                   value: isDragging)
         .frame(width: 44, height: 44)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
     }
@@ -224,7 +211,7 @@ struct VocalMorphControl: View {
                     // bottom (AM), tapping the track does nothing.
                     if !expanded {
                         withAnimation(spring) { expanded = true }
-                    } else if value.startLocation.y > height - 56 {
+                    } else if value.startLocation.y > height - 44 {
                         withAnimation(spring) { expanded = false }
                     }
                 } else if expanded {
@@ -238,14 +225,14 @@ struct VocalMorphControl: View {
     }
 
     private func applyDrag(translationHeight: CGFloat) {
-        // 1:1 with the finger: fill height is level * 184, so dividing
+        // 1:1 with the finger: fill height is level * 140, so dividing
         // by the full expanded height makes the fill edge track the
         // finger exactly. The 6pt tap dead zone is subtracted so the
         // level does not jump when the drag engages.
         let dy = translationHeight
         let effective = dy - (dy > 0 ? 6 : -6)
         let unclamped = CGFloat(dragStartLevel ?? player.vocalLevel)
-            - effective / 184
+            - effective / 140
         player.vocalLevel = Float(min(1, max(0, unclamped)))
         // Jelly overscroll past either end, damped like Primuse's.
         if unclamped > 1 {

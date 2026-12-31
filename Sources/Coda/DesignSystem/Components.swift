@@ -252,11 +252,10 @@ struct PlayOverlayButton: View {
 enum NowPlayingSliderStyle {
     static let trackHeight: CGFloat = 5
     static let trackOpacity: Double = 0.25
+    /// Geometry only: AM sliders have no visible thumb, ever. The
+    /// native volume slider still needs a thumb size for its touch
+    /// mapping, so the value stays but nothing draws it.
     static let draggingThumbDiameter: CGFloat = 13
-    static let hoveringThumbDiameter: CGFloat = 11
-    static let thumbShadowOpacity: Double = 0.3
-    static let thumbShadowRadius: CGFloat = 2
-    static let thumbShadowOffset: CGFloat = 1
 }
 
 /// Shared drawing only; each control keeps its own playback/system-volume interaction.
@@ -266,8 +265,6 @@ struct PlayerSliderRail: View {
     var fillColor: Color = .white
     var trackColor: Color = .white.opacity(NowPlayingSliderStyle.trackOpacity)
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
-    var thumbDiameter: CGFloat = NowPlayingSliderStyle.draggingThumbDiameter
-    var showsThumb = false
 
     var body: some View {
         GeometryReader { geometry in
@@ -293,17 +290,6 @@ struct PlayerSliderRail: View {
                     .frame(width: horizontal ? length : thickness,
                            height: horizontal ? thickness : length)
                     .allowsHitTesting(false)
-                Circle()
-                    .fill(.white)
-                    .frame(width: thumbDiameter, height: thumbDiameter)
-                    // Animate the thumb size without springing its final position.
-                    .animation(.spring(response: 0.24, dampingFraction: 0.72), value: thumbDiameter)
-                    .shadow(color: .black.opacity(NowPlayingSliderStyle.thumbShadowOpacity),
-                            radius: NowPlayingSliderStyle.thumbShadowRadius,
-                            y: NowPlayingSliderStyle.thumbShadowOffset)
-                    .offset(x: horizontal ? filledLength - thumbDiameter / 2 : 0,
-                            y: horizontal ? 0 : -filledLength + thumbDiameter / 2)
-                    .opacity(showsThumb ? 1 : 0)
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
         }
@@ -323,7 +309,6 @@ struct PlayerSlider: View {
     var onEnded: (Double) -> Void = { _ in }
     var onCancelled: () -> Void = { }
 
-    @State private var isHovering = false
     @State private var isDragging = false
     @State private var acceptedGesture = false
     @GestureState private var gestureIsActive = false
@@ -332,10 +317,8 @@ struct PlayerSlider: View {
         GeometryReader { geometry in
             PlayerSliderRail(
                 fraction: fraction, axis: axis, fillColor: fillColor, trackColor: trackColor,
-                trackHeight: isDragging ? max(trackHeight * 1.9, 11) : trackHeight,
-                thumbDiameter: isDragging ? 15
-                    : NowPlayingSliderStyle.hoveringThumbDiameter,
-                showsThumb: isDragging || isHovering
+                // AM: no dot — the bar itself thickens under the finger.
+                trackHeight: isDragging ? max(trackHeight * 2.2, 11) : trackHeight
             )
             .contentShape(Rectangle())
             .animation(.spring(response: 0.30, dampingFraction: 0.78), value: isDragging)
@@ -384,7 +367,6 @@ struct PlayerSlider: View {
             )
             #endif
         }
-        .onHover { isHovering = $0 }
         .onChange(of: gestureIsActive) { active in
             guard !active else { return }
             DispatchQueue.main.async {

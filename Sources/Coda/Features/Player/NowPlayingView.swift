@@ -1803,62 +1803,63 @@ struct NowPlayingView: View {
         }
     }
 
-    /// Apple Music's translation toggle: a frosted circle at the
-    /// bottom-left, level with the mic button on the right, just
-    /// above the progress bar.
+    /// Apple Music's translation control, copied from AM's animation:
+    /// the bottom-left circle itself morphs into the glass menu card
+    /// (anchored bottom-left, growing up and right, button gone while
+    /// open) and shrinks back into the circle on close. No separate
+    /// card floating above a still-visible button.
     @ViewBuilder
     private var lyricsTranslationCircleButton: some View {
         if hasLyricsTranslation {
             ZStack(alignment: .bottomLeading) {
                 if showTranslationMenu {
                     translationGlassMenu
-                        .offset(y: -54)
-                        .transition(.scale(scale: 0.35, anchor: .bottomLeading)
-                            .combined(with: .opacity)
-                            .combined(with: .offset(y: 10)))
-                        .zIndex(1)
-                }
-                Button {
-                    withAnimation(reducePlayerMotion ? nil
-                        : .spring(response: 0.44, dampingFraction: 0.78)) {
-                        showTranslationMenu.toggle()
-                    }
-                    registerPortraitControlsActivity()
-                } label: {
-                    // AM redraw: pale disc with the dark double-bubble
-                    // glyph when translation/menu is on; frosted glass
-                    // with a white glyph when off.
-                    let active = settings.showLyricsTranslation || showTranslationMenu
-                    AMTranslationGlyph(
-                        ink: active ? Color.black.opacity(0.78) : .white.opacity(0.92),
-                        paper: active ? .white : Color.black.opacity(0.55))
-                        .frame(width: 44, height: 44)
-                        .background {
-                            if active {
-                                Circle().fill(Color.white.opacity(0.88))
-                                    .shadow(color: .black.opacity(0.22), radius: 8, y: 2)
-                            }
+                        .transition(.scale(scale: 0.18, anchor: .bottomLeading)
+                            .combined(with: .opacity))
+                } else {
+                    Button {
+                        withAnimation(reducePlayerMotion ? nil
+                            : .spring(response: 0.42, dampingFraction: 0.82)) {
+                            showTranslationMenu = true
                         }
-                        .compatClearGlass(interactive: true, in: Circle())
-                        .contentShape(Circle())
+                        registerPortraitControlsActivity()
+                    } label: {
+                        // AM: pale disc + dark double-bubble when on,
+                        // translucent dark glass + white glyph when off.
+                        let active = settings.showLyricsTranslation
+                        AMTranslationGlyph(
+                            ink: active ? Color.black.opacity(0.78) : .white.opacity(0.92),
+                            paper: active ? .white : Color.black.opacity(0.55))
+                            .frame(width: 44, height: 44)
+                            .background {
+                                if active {
+                                    Circle().fill(Color.white.opacity(0.82))
+                                }
+                            }
+                            .compatClearGlass(interactive: true, in: Circle())
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.pressable)
+                    .transition(.scale(scale: 0.6, anchor: .bottomLeading)
+                        .combined(with: .opacity))
+                    .accessibilityLabel("歌词翻译")
+                    .accessibilityValue(settings.showLyricsTranslation ? "已显示" : "已隐藏")
+                    .accessibilityHint("展开翻译菜单")
+                    .accessibilityIdentifier("iPadLyricsTranslationButton")
                 }
-                .buttonStyle(.pressable)
-                .animation(reducePlayerMotion ? nil : .spring(response: 0.34, dampingFraction: 0.78),
-                           value: settings.showLyricsTranslation)
-                .accessibilityLabel("歌词翻译")
-                .accessibilityValue(showTranslationMenu ? "菜单已展开"
-                    : settings.showLyricsTranslation ? "已显示" : "已隐藏")
-                .accessibilityHint("展开翻译菜单")
-                .accessibilityIdentifier("iPadLyricsTranslationButton")
             }
-            .animation(reducePlayerMotion ? nil : .spring(response: 0.44, dampingFraction: 0.78),
+            .animation(reducePlayerMotion ? nil
+                : .spring(response: 0.42, dampingFraction: 0.82),
                        value: showTranslationMenu)
+            .animation(reducePlayerMotion ? nil
+                : .spring(response: 0.34, dampingFraction: 0.82),
+                       value: settings.showLyricsTranslation)
         }
     }
 
-    /// AM's translation menu: a glass card that grows out of the
-    /// bottom-left circle (same spring as the sing capsule), rows for
-    /// 发音 / 翻译 with a check on the active one. Not a system Menu.
+    /// AM's translation menu: one wide glass card, two plain rows
+    /// （显示发音 / 隐藏翻译）, small outline-bubble icons, no divider,
+    /// no checkmark — the row title itself carries the state.
     private var translationGlassMenu: some View {
         VStack(alignment: .leading, spacing: 0) {
             if hasLyricsRomaji {
@@ -1868,7 +1869,6 @@ struct NowPlayingView: View {
                     active: settings.lyricsAnnotation == .romaji) {
                     settings.lyricsAnnotation = settings.lyricsAnnotation == .romaji ? .off : .romaji
                 }
-                Divider().overlay(Color.white.opacity(0.18)).padding(.leading, 16)
             }
             translationMenuRow(
                 title: settings.showLyricsTranslation ? "隐藏翻译" : "显示翻译",
@@ -1877,9 +1877,11 @@ struct NowPlayingView: View {
                 settings.showLyricsTranslation.toggle()
             }
         }
-        .frame(width: 196)
-        .compatGlass(interactive: true, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .shadow(color: .black.opacity(0.32), radius: 16, y: 6)
+        .padding(.vertical, 6)
+        .frame(width: 238)
+        .compatGlass(interactive: true,
+                     in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .shadow(color: .black.opacity(0.28), radius: 14, y: 5)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("lyricsTranslationGlassMenu")
     }
@@ -1890,27 +1892,21 @@ struct NowPlayingView: View {
             action()
             registerPortraitControlsActivity()
             withAnimation(reducePlayerMotion ? nil
-                : .spring(response: 0.30, dampingFraction: 0.84)) {
+                : .spring(response: 0.38, dampingFraction: 0.84)) {
                 showTranslationMenu = false
             }
         } label: {
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 Image(systemName: icon)
-                    .font(.system(size: 17, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .frame(width: 24)
+                    .font(.system(size: 15, weight: .regular))
+                    .frame(width: 20)
                 Text(title)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(.white)
+                    .font(.system(size: 15, weight: .medium))
                 Spacer()
-                if active {
-                    Image(systemName: "checkmark")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.white)
-                }
             }
-            .padding(.horizontal, 16)
-            .frame(height: 50)
+            .foregroundStyle(.white.opacity(active ? 0.95 : 0.62))
+            .padding(.horizontal, 18)
+            .frame(height: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)

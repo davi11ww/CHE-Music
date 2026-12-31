@@ -130,12 +130,12 @@ struct IOSSystemVolumeSlider: View {
             styledTrackHeight = height
             self.trackHeight = height
             let clearTrack = Self.clearTrackImage()
-            let thumb = Self.thumbImage(visible: true)
-            let hiddenThumb = Self.thumbImage(visible: false)
+            // AM: no thumb dot in any state — only the bar thickens.
+            let hiddenThumb = Self.thumbImage()
             for state: UIControl.State in [.normal, .highlighted, .disabled] {
                 setMinimumVolumeSliderImage(clearTrack, for: state)
                 setMaximumVolumeSliderImage(clearTrack, for: state)
-                setVolumeThumbImage(state == .highlighted ? thumb : hiddenThumb, for: state)
+                setVolumeThumbImage(hiddenThumb, for: state)
             }
             // Keep VoiceOver on the native adjustable control.
             volumeSlider?.accessibilityLabel = "音量"
@@ -165,7 +165,7 @@ struct IOSSystemVolumeSlider: View {
         private func updateRail(animated: Bool = false) {
             let width = bounds.width
             // AM: the rail swells under the finger for readability.
-            let height = min(isDragging ? max(trackHeight * 1.9, 11) : trackHeight,
+            let height = min(isDragging ? max(trackHeight * 2.2, 11) : trackHeight,
                              bounds.height)
             let y = (bounds.height - height) / 2
             // While dragging (and briefly after, until the session catches up) the
@@ -218,19 +218,12 @@ struct IOSSystemVolumeSlider: View {
                 .resizableImage(withCapInsets: UIEdgeInsets(top: 0, left: 1, bottom: 0, right: 1))
         }
 
-        private static func thumbImage(visible: Bool) -> UIImage {
+        /// Invisible thumb: sized for the native touch mapping only.
+        private static func thumbImage() -> UIImage {
             let diameter = NowPlayingSliderStyle.draggingThumbDiameter
-            let inset = thumbInset
-            let size = CGSize(width: diameter + inset * 2, height: diameter + inset * 2)
-            return UIGraphicsImageRenderer(size: size).image { renderer in
-                guard visible else { return }
-                renderer.cgContext.setShadow(
-                    offset: CGSize(width: 0, height: NowPlayingSliderStyle.thumbShadowOffset),
-                    blur: NowPlayingSliderStyle.thumbShadowRadius,
-                    color: UIColor.black.withAlphaComponent(NowPlayingSliderStyle.thumbShadowOpacity).cgColor)
-                UIColor.white.setFill()
-                UIBezierPath(ovalIn: CGRect(x: inset, y: inset, width: diameter, height: diameter)).fill()
-            }
+            let size = CGSize(width: diameter + thumbInset * 2,
+                              height: diameter + thumbInset * 2)
+            return UIGraphicsImageRenderer(size: size).image { _ in }
         }
     }
 }
