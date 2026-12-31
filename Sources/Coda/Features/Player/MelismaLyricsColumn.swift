@@ -9,6 +9,21 @@ import QuartzCore
 import SwiftUI
 #if os(iOS)
 import UIKit
+
+/// KTV only: reference to the active KTV MV model. A stable object reference
+/// (not a fresh closure) keeps the environment value equal across body passes;
+/// nil on the normal lyrics page and Selfie Sing, so their tap-to-seek
+/// behavior is unchanged.
+private struct KTVMusicVideoKey: EnvironmentKey {
+    static let defaultValue: MusicVideoModel? = nil
+}
+
+extension EnvironmentValues {
+    var ktvMusicVideo: MusicVideoModel? {
+        get { self[KTVMusicVideoKey.self] }
+        set { self[KTVMusicVideoKey.self] = newValue }
+    }
+}
 #endif
 
 /// Now-playing lyrics column backed by MelismaKit: word-by-word sweep,
@@ -41,6 +56,9 @@ struct MelismaLyricsColumn: View {
     @Environment(\.nowPlayingLyricsPresented) private var isPresented
     @Environment(\.scenePhase) private var scenePhase
     #if os(iOS)
+    /// KTV only: forwards the same media-time target to the MV model so the
+    /// music video jumps with the song. nil outside KTV.
+    @Environment(\.ktvMusicVideo) private var ktvMusicVideo
     @Environment(\.nowPlayingLyricsInterface) private var lyricsInterface
     @Environment(\.nowPlayingLyricsInitialFocusPrepared) private var onInitialFocusPrepared
     #endif
@@ -202,7 +220,14 @@ struct MelismaLyricsColumn: View {
             .onLineTap { event in
                 // event.seekTime is on the lyric timeline; convert back to
                 // media time before handing it to the player.
-                player.seek(to: event.seekTime - player.lyricsTimeOffset)
+                let mediaTarget = event.seekTime - player.lyricsTimeOffset
+                player.seek(to: mediaTarget)
+                #if os(iOS)
+                // KTV: ask the MV layer to follow the same lyric-positioned
+                // jump (existing syncOffset, clamped to MV duration, keeping
+                // its play/pause state). nil on normal lyrics / Selfie Sing.
+                ktvMusicVideo?.requestLyricSeek(audioTime: mediaTarget)
+                #endif
                 controller.synchronize(
                     time: event.seekTime,
                     playing: player.lyricsClockIsAdvancing,

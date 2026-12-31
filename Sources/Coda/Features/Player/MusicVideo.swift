@@ -6,6 +6,14 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
+/// One KTV lyric-tap seek target for the music video. `id` increases on every
+/// tap so a layer applies each request once, the latest tap wins while the MV
+/// is still loading, and an old target is never re-applied on view rebuilds.
+struct MusicVideoLyricSeekRequest: Equatable {
+    let id: Int
+    let target: TimeInterval
+}
+
 /// KTV music-video model: full-length MVs always come first, in native aspect
 /// ratio, locked to the song's playback clock. Preview clips (e.g. Apple Music
 /// ~30s `previews`) are ONLY a last-resort fallback, never looped as if they
@@ -19,6 +27,11 @@ final class MusicVideoModel: ObservableObject {
     /// silently loop to pose as a complete MV. (`replayCurrent()` replays.)
     @Published private(set) var loopsPreview = false
     @Published private(set) var syncOffset: TimeInterval = 0
+    /// Latest KTV lyric-tap request for the active MV layer. Cleared once the
+    /// layer has performed (or deliberately skipped) the seek, and on track
+    /// change / leaving KTV / background.
+    @Published private(set) var lyricSeekRequest: MusicVideoLyricSeekRequest?
+    private var lyricSeekSequence = 0
     @Published private(set) var candidates: [MVStreamCandidate] = []
     @Published private(set) var candidateIndex = 0
     @Published private(set) var isPreviewOnly = false
@@ -75,11 +88,16 @@ final class MusicVideoModel: ObservableObject {
             currentTrack = nil
             candidates = []
             failedCandidateURLs = []
+            clearLyricSeek()
             apply([], chosen: nil)
             lookupFinished = false
             return
         }
         let k = Self.key(track)
+        if let existing = currentTrack, Self.key(existing) != k {
+            // A real track change drops any pending tap from the old song.
+            clearLyricSeek()
+        }
         if currentTrack.map(Self.key) == k, lookupFinished || videoURL != nil {
             // Re-entering KTV on the same track: keep the already-loaded MV
             // (no refetch), only restart the end-to-end first-frame stopwatch.
@@ -143,6 +161,7 @@ final class MusicVideoModel: ObservableObject {
     /// scenePhase-keyed tasks, so no lookup progress is required to survive.
     /// Already-resolved video URLs/caches are kept untouched.
     func suspendBackgroundLookups() {
+        clearLyricSeek()
         let tasks = Array(lookupTasks.values) + Array(secondChanceTasks.values)
         lookupTasks.removeAll()
         lookupTokens.removeAll()
@@ -213,6 +232,7 @@ final class MusicVideoModel: ObservableObject {
         absorb(progress, for: key, track: track)
         if videoURL == nil {
             lookupFinished = true
+            clearLyricSeek()
             RunLog.info(.playback, String(format: "KTV MV 取流完成 未匹配到可播地址 耗时=%.2fs track=%@",
                                           elapsed, track.name))
         } else if candidates.indices.contains(candidateIndex) {
@@ -263,6 +283,7 @@ final class MusicVideoModel: ObservableObject {
 
     func retryLookup() async {
         guard let track = currentTrack else { return }
+        clearLyricSeek()
         let requestedKey = Self.key(track)
         cache[requestedKey] = nil
         progressByKey[requestedKey] = nil
@@ -317,6 +338,7 @@ final class MusicVideoModel: ObservableObject {
             Task { [weak self] in await self?.retryLookup() }
         } else {
             RunLog.warning(.playback, "KTV MV 无更多可播候选，显示明确无 MV 提示（不以静态/动态封面冒充 MV）")
+            clearLyricSeek()
             apply(candidates, chosen: nil)
             lookupFinished = true
         }
@@ -327,7 +349,36 @@ final class MusicVideoModel: ObservableObject {
     /// (used by the explicit replay button on preview fallbacks).
     func replayCurrent() {
         guard let url = videoURL else { return }
+        clearLyricSeek()
         SyncedMusicVideoView.PlayerLayerView.replaySharedPlayer(for: url)
+    }
+
+    // MARK: - KTV lyric-tap → MV seek
+
+    /// Called from a KTV lyric tap right after the audio seek. `audioTime` is
+    /// the song's media-time target; add the existing fixed MV `syncOffset`
+    /// (0 today) and let the active MV layer clamp to the video duration,
+    /// skip near-identical seeks (≤0.5 s) and hold the newest target until
+    /// AVPlayerItem is ready. Approximate position is fine by design.
+    func requestLyricSeek(audioTime: TimeInterval) {
+        let safeAudio = audioTime.isFinite ? max(0, audioTime) : 0
+        let target = max(0, safeAudio + syncOffset)
+        lyricSeekSequence &+= 1
+        lyricSeekRequest = MusicVideoLyricSeekRequest(id: lyricSeekSequence, target: target)
+    }
+
+    /// The active MV layer calls this (on the main queue) once it has issued
+    /// the seek or decided the picture is already within 0.5 s. Ignore stale
+    /// ids so a rapid second tap is never cleared by the first one.
+    func markLyricSeekHandled(id: Int) {
+        guard lyricSeekRequest?.id == id else { return }
+        lyricSeekRequest = nil
+    }
+
+    /// Drop any pending KTV lyric-tap seek (leaving KTV, changing track,
+    /// backgrounding, MV failure/exhaustion, replay).
+    func clearLyricSeek() {
+        if lyricSeekRequest != nil { lyricSeekRequest = nil }
     }
 
     private func apply(_ list: [MVStreamCandidate], chosen: MVStreamCandidate?) {
@@ -357,6 +408,10 @@ struct SyncedMusicVideoView: UIViewRepresentable {
     /// used only for the end-to-end "enter KTV → first frame visible" log.
     var since: CFTimeInterval = CACurrentMediaTime()
     var onFailure: () -> Void = {}
+    /// Latest lyric-tap MV seek from `MusicVideoModel` (nil when none).
+    var lyricSeekRequest: MusicVideoLyricSeekRequest? = nil
+    /// Called once the layer has applied or skipped a request (main queue).
+    var onLyricSeekHandled: (Int) -> Void = { _ in }
 
     func makeUIView(context: Context) -> PlayerLayerView {
         let view = PlayerLayerView()
@@ -364,7 +419,9 @@ struct SyncedMusicVideoView: UIViewRepresentable {
         view.loops = loops
         view.aspectFill = aspectFill
         view.onFailure = onFailure
+        view.onLyricSeekHandled = onLyricSeekHandled
         view.load(url: url, headers: headers, since: since)
+        view.applyLyricSeek(lyricSeekRequest)
         view.playing = playing
         return view
     }
@@ -374,9 +431,11 @@ struct SyncedMusicVideoView: UIViewRepresentable {
         view.loops = loops
         view.aspectFill = aspectFill
         view.onFailure = onFailure
+        view.onLyricSeekHandled = onLyricSeekHandled
         if view.loadedURL != url || view.loadedHeaders != headers {
             view.load(url: url, headers: headers, since: since)
         }
+        view.applyLyricSeek(lyricSeekRequest)
         view.playing = playing
     }
 
@@ -396,6 +455,10 @@ struct SyncedMusicVideoView: UIViewRepresentable {
         var aspectFill = true { didSet { applyGravity() } }
         var positionProvider: () -> TimeInterval = { 0 }
         var onFailure: () -> Void = {}
+        var onLyricSeekHandled: (Int) -> Void = { _ in }
+        private var pendingLyricSeekTarget: TimeInterval?
+        private var pendingLyricSeekID: Int?
+        private var lastAppliedLyricSeekID: Int?
         private var ownsSharedPlayer = false
         private var endObserver: NSObjectProtocol?
         private var readyObservation: NSKeyValueObservation?
@@ -441,6 +504,9 @@ struct SyncedMusicVideoView: UIViewRepresentable {
             initialSeekDone = false
             lastDriftSeekAt = 0
             reportedFailureForURL = false
+            pendingLyricSeekTarget = nil
+            pendingLyricSeekID = nil
+            lastAppliedLyricSeekID = nil
             let entry: (player: AVPlayer, layers: Int)
             if let existing = Self.sharedPlayers[url] {
                 entry = (existing.player, existing.layers + 1)
@@ -518,6 +584,15 @@ struct SyncedMusicVideoView: UIViewRepresentable {
             if item.preferredForwardBufferDuration != Self.steadyBufferSeconds {
                 item.preferredForwardBufferDuration = Self.steadyBufferSeconds
             }
+            // A lyric tap may have arrived before AVPlayerItem was ready:
+            // apply the newest pending target once, in place of the usual
+            // initial position seek, then keep the existing play/pause state.
+            if pendingLyricSeekTarget != nil {
+                initialSeekDone = true
+                performPendingLyricSeekIfPossible()
+                if playing { playerRef?.play() }
+                return
+            }
             guard !initialSeekDone, !loops else { return }
             initialSeekDone = true
             let target = positionProvider()
@@ -529,6 +604,70 @@ struct SyncedMusicVideoView: UIViewRepresentable {
                                 toleranceBefore: tolerance, toleranceAfter: tolerance)
             }
             if playing { playerRef?.play() }
+        }
+
+        // MARK: KTV lyric-tap seek
+
+        /// Applies a lyric-tap request from SwiftUI. If the item is not ready
+        /// yet the target is remembered (latest tap wins) and flushed from
+        /// `handleItemReady`; if it is ready the seek is performed now. Never
+        /// calls play()/pause(): the MV keeps its existing play/pause state.
+        func applyLyricSeek(_ request: MusicVideoLyricSeekRequest?) {
+            guard let request else {
+                pendingLyricSeekTarget = nil
+                pendingLyricSeekID = nil
+                return
+            }
+            if let last = lastAppliedLyricSeekID, request.id <= last { return }
+            lastAppliedLyricSeekID = request.id
+            let safe = request.target.isFinite ? max(0, request.target) : 0
+            pendingLyricSeekTarget = safe
+            pendingLyricSeekID = request.id
+            performPendingLyricSeekIfPossible()
+        }
+
+        private func performPendingLyricSeekIfPossible() {
+            guard let rawTarget = pendingLyricSeekTarget,
+                  let requestID = pendingLyricSeekID,
+                  let player = playerRef,
+                  let item = player.currentItem,
+                  item.status == .readyToPlay else { return }
+            let target = clampedLyricSeekTarget(rawTarget, item: item)
+            pendingLyricSeekTarget = nil
+            pendingLyricSeekID = nil
+            // Suppress the 1 Hz health check's immediate re-seek on the same
+            // position; it resumes its normal 2.5 s grace afterwards.
+            lastDriftSeekAt = CACurrentMediaTime()
+            let current = item.currentTime().seconds
+            if current.isFinite, abs(current - target) <= 0.5 {
+                reportLyricSeekHandled(requestID)
+                return
+            }
+            let tolerance = CMTime(seconds: 0.05, preferredTimescale: 600)
+            player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                        toleranceBefore: tolerance, toleranceAfter: tolerance)
+            reportLyricSeekHandled(requestID)
+        }
+
+        private func clampedLyricSeekTarget(_ target: TimeInterval, item: AVPlayerItem) -> TimeInterval {
+            let safe = target.isFinite ? max(0, target) : 0
+            let itemSeconds = item.duration.seconds
+            let assetSeconds = item.asset.duration.seconds
+            let duration: TimeInterval
+            if itemSeconds.isFinite, itemSeconds > 0 {
+                duration = itemSeconds
+            } else if assetSeconds.isFinite, assetSeconds > 0 {
+                duration = assetSeconds
+            } else {
+                duration = 0
+            }
+            guard duration > 0 else { return safe }
+            return min(safe, duration)
+        }
+
+        private func reportLyricSeekHandled(_ id: Int) {
+            let callback = onLyricSeekHandled
+            DispatchQueue.main.async { callback(id) }
         }
 
         private func logFirstFrameIfNeeded() {
@@ -620,6 +759,9 @@ struct SyncedMusicVideoView: UIViewRepresentable {
             releasePlayer()
             loadedURL = nil
             loadedHeaders = [:]
+            pendingLyricSeekTarget = nil
+            pendingLyricSeekID = nil
+            lastAppliedLyricSeekID = nil
         }
 
         static func sharedPlayer(for url: URL) -> AVPlayer? { sharedPlayers[url]?.player }

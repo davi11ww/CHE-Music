@@ -241,7 +241,18 @@ struct NowPlayingView: View {
             if playlistTrack != nil { playlistTrack = player.currentTrack }
             iPadComments = iPadPanel == .comments
                 ? player.currentTrack.map { SongCommentsStore(track: $0) } : nil
+            #if os(iOS)
+            musicVideo.clearLyricSeek()
+            #endif
         }
+        #if os(iOS)
+        .onChange(of: player.showNowPlaying) { shown in
+            if !shown { musicVideo.clearLyricSeek() }
+        }
+        .onChange(of: isKTVLyrics) { _ in
+            musicVideo.clearLyricSeek()
+        }
+        #endif
         #if os(macOS)
         .onExitCommand {
             close()
@@ -505,7 +516,11 @@ struct NowPlayingView: View {
                                      aspectFill: false,
                                      headers: musicVideo.videoHeaders,
                                      since: musicVideo.ktvEntryAt,
-                                     onFailure: { Task { @MainActor in musicVideo.advanceCandidate() } })
+                                     onFailure: { Task { @MainActor in musicVideo.advanceCandidate() } },
+                                     lyricSeekRequest: musicVideo.lyricSeekRequest,
+                                     onLyricSeekHandled: { id in
+                                         Task { @MainActor in musicVideo.markLyricSeekHandled(id: id) }
+                                     })
                     .transition(.opacity)
             } else {
                 // No MV: cover base with an explicit
@@ -2195,6 +2210,7 @@ struct NowPlayingView: View {
                             SingOverlayLyrics(lyricsHeight: landscapeLyricsHeight,
                                               showsTrackHeader: false,
                                               nativeEdgeFadeOnly: true)
+                                .environment(\.ktvMusicVideo, musicVideo)
                                 .clipped()
                                 .padding(.trailing, 76)
                                 .id(player.currentTrack?.id)
@@ -2217,6 +2233,7 @@ struct NowPlayingView: View {
                             // Metal pass (edgeFadeCompact); no outer SwiftUI mask.
                             SingOverlayLyrics(lyricsHeight: lyricsHeight, showsTrackHeader: false,
                                               nativeEdgeFadeOnly: true)
+                                .environment(\.ktvMusicVideo, musicVideo)
                                 .clipped()
                                 .padding(.top, gap)
                                 .padding(.trailing, 76)
