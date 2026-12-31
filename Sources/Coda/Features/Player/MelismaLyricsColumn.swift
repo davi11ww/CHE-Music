@@ -195,6 +195,10 @@ struct MelismaLyricsColumn: View {
         config.motion.focusesInterludeSlot = false
         config.motion.springDuration = 0.55
         config.motion.springBounce = 0.35
+        // Translation toggle: MelismaKit's contentToggle reflow animates
+        // translated rows in/out (height + slight shift + glyph fade)
+        // without resetting word sweep or scrolling.
+        config.motion.isSpringEnabled = true
         config.behavior.interaction.browseResumeDelay = 3.5
         return config
     }

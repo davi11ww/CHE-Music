@@ -88,7 +88,7 @@ struct NowPlayingView: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var playerVoiceOverEnabled
     @State private var showSelfieSing = false
     @State private var showVocalCapsule = false
-    @State private var showTranslationMenu = false
+    @State private var vocalInteractionResetToken = 0
     @State private var ktvRailShown = false
     @State private var ambientDrift = false
     #endif
@@ -981,18 +981,6 @@ struct NowPlayingView: View {
                 // it (they used to linger over the artwork), and they
                 // spring back on return to the lyrics.
                 let floatersHidden = portraitControlsCollapsed || showsArtwork
-                if showTranslationMenu && !floatersHidden {
-                    // Tap anywhere else closes the glass menu.
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(reducePlayerMotion ? nil
-                                : .spring(response: 0.30, dampingFraction: 0.84)) {
-                                showTranslationMenu = false
-                            }
-                        }
-                        .accessibilityHidden(true)
-                }
                 // Translation circle, bottom-left above the progress
                 // bar, mirroring the mic stack on the right.
                 lyricsTranslationCircleButton
@@ -1058,7 +1046,7 @@ struct NowPlayingView: View {
         }
         .onAppear { portraitArtworkWasShown = showsArtwork }
         .onChange(of: showsArtwork) { expanded in
-            if expanded { showTranslationMenu = false }
+            if expanded { vocalInteractionResetToken &+= 1; showVocalCapsule = false }
             portraitArtworkWasShown = expanded
             registerPortraitControlsActivity()
             if !expanded { portraitPageBehindArtwork = contentPage }
@@ -1660,11 +1648,12 @@ struct NowPlayingView: View {
             // 伴唱 entry floating with the annotation buttons: tap the mic
             // and the AM vocal capsule springs out above it; same state as
             // the … menu's 降低人声. KTV already carries its own capsule.
-            if !isKTVLyrics {
-                // One persistent glass shape: the mic circle stretches
-                // into the vocal capsule and shrinks back (AM Sing /
-                // Primuse morph), anchored at its bottom edge.
-                VocalMorphControl(expanded: $showVocalCapsule) {
+            if hasLyricsVocal {
+                // AM Sing: single tap toggles the capsule, long press
+                // enlarges it for adjustment (LyricsVocalControl).
+                LyricsVocalControl(isOpen: $showVocalCapsule,
+                                   resetToken: vocalInteractionResetToken,
+                                   isSingingActive: player.vocalLevel < 0.999) {
                     registerPortraitControlsActivity()
                 }
                 .environmentObject(player)
@@ -1687,7 +1676,7 @@ struct NowPlayingView: View {
                    value: showVocalCapsule)
         #if os(iOS)
         .onChange(of: portraitControlsCollapsed) { collapsed in
-            if collapsed { showTranslationMenu = false }
+            if collapsed { vocalInteractionResetToken &+= 1 }
             if collapsed, showVocalCapsule {
                 withAnimation(reducePlayerMotion ? nil
                     : .spring(response: 0.38, dampingFraction: 0.85)) {
@@ -1792,126 +1781,71 @@ struct NowPlayingView: View {
             .accessibilityIdentifier("iPadLyricsRomajiButton")
         }
         if hasLyricsTranslation {
-            iPadPanelButton("translate", label: "歌词翻译",
-                            selected: settings.showLyricsTranslation,
-                            customIcon: Image("LyricsLanguages").renderingMode(.template)) {
+            Button {
                 settings.showLyricsTranslation.toggle()
+            } label: {
+                AMTranslationGlyph(ink: .white.opacity(settings.showLyricsTranslation ? 1 : 0.72))
+                    .frame(width: 26, height: 24)
+                    .frame(width: 44, height: 44)
+                    .background {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(.white.opacity(settings.showLyricsTranslation ? 0.16 : 0))
+                            .padding(3)
+                    }
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.pressable)
+            .accessibilityLabel("歌词翻译")
             .accessibilityValue(settings.showLyricsTranslation ? "已显示" : "已隐藏")
             .accessibilityHint("切换歌词翻译的显示")
             .accessibilityIdentifier("iPadLyricsTranslationButton")
         }
     }
 
-    /// Apple Music's translation control, copied from AM's animation:
-    /// the bottom-left circle itself morphs into the glass menu card
-    /// (anchored bottom-left, growing up and right, button gone while
-    /// open) and shrinks back into the circle on close. No separate
-    /// card floating above a still-visible button.
+    /// Apple Music's translation toggle: a light circular button with the
+    /// overlapping A/文 speech-bubble glyph, bottom-left just above the
+    /// progress bar. Direct switch, no menu: tapping toggles the lyric
+    /// translation and MelismaKit's contentToggle reflow animates the
+    /// translated rows in/out. Hidden when the song has no translation.
     @ViewBuilder
     private var lyricsTranslationCircleButton: some View {
         if hasLyricsTranslation {
-            ZStack(alignment: .bottomLeading) {
-                if showTranslationMenu {
-                    translationGlassMenu
-                        .transition(.scale(scale: 0.18, anchor: .bottomLeading)
-                            .combined(with: .opacity))
-                } else {
-                    Button {
-                        withAnimation(reducePlayerMotion ? nil
-                            : .spring(response: 0.42, dampingFraction: 0.82)) {
-                            showTranslationMenu = true
-                        }
-                        registerPortraitControlsActivity()
-                    } label: {
-                        // AM: pale disc + dark double-bubble when on,
-                        // translucent dark glass + white glyph when off.
-                        let active = settings.showLyricsTranslation
-                        AMTranslationGlyph(
-                            ink: active ? Color.black.opacity(0.78) : .white.opacity(0.92),
-                            paper: active ? .white : Color.black.opacity(0.55))
-                            .frame(width: 44, height: 44)
-                            .background {
-                                if active {
-                                    Circle().fill(Color.white.opacity(0.82))
-                                }
-                            }
-                            .compatClearGlass(interactive: true, in: Circle())
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.pressable)
-                    .transition(.scale(scale: 0.6, anchor: .bottomLeading)
-                        .combined(with: .opacity))
-                    .accessibilityLabel("歌词翻译")
-                    .accessibilityValue(settings.showLyricsTranslation ? "已显示" : "已隐藏")
-                    .accessibilityHint("展开翻译菜单")
-                    .accessibilityIdentifier("iPadLyricsTranslationButton")
-                }
-            }
-            .animation(reducePlayerMotion ? nil
-                : .spring(response: 0.42, dampingFraction: 0.82),
-                       value: showTranslationMenu)
-            .animation(reducePlayerMotion ? nil
-                : .spring(response: 0.34, dampingFraction: 0.82),
-                       value: settings.showLyricsTranslation)
-        }
-    }
-
-    /// AM's translation menu: one wide glass card, two plain rows
-    /// （显示发音 / 隐藏翻译）, small outline-bubble icons, no divider,
-    /// no checkmark — the row title itself carries the state.
-    private var translationGlassMenu: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if hasLyricsRomaji {
-                translationMenuRow(
-                    title: settings.lyricsAnnotation == .romaji ? "隐藏发音" : "显示发音",
-                    icon: "text.bubble",
-                    active: settings.lyricsAnnotation == .romaji) {
-                    settings.lyricsAnnotation = settings.lyricsAnnotation == .romaji ? .off : .romaji
-                }
-            }
-            translationMenuRow(
-                title: settings.showLyricsTranslation ? "隐藏翻译" : "显示翻译",
-                icon: "character.bubble",
-                active: settings.showLyricsTranslation) {
+            let active = settings.showLyricsTranslation
+            Button {
                 settings.showLyricsTranslation.toggle()
+                registerPortraitControlsActivity()
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(.white.opacity(active ? 0.95 : 0.84))
+                    AMTranslationGlyph(ink: .black.opacity(active ? 0.82 : 0.66))
+                        .frame(width: 24, height: 24)
+                }
+                .frame(width: 38, height: 38)
+                .contentShape(Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
             }
+            .buttonStyle(.pressable)
+            .animation(reducePlayerMotion ? nil : .easeOut(duration: 0.16),
+                       value: active)
+            .accessibilityLabel("歌词翻译")
+            .accessibilityValue(active ? "已显示" : "已隐藏")
+            .accessibilityHint("切换歌词翻译的显示")
+            .accessibilityAddTraits(active ? [.isSelected] : [])
+            .accessibilityIdentifier("iPadLyricsTranslationButton")
         }
-        .padding(.vertical, 6)
-        .frame(width: 238)
-        .compatGlass(interactive: true,
-                     in: RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .shadow(color: .black.opacity(0.28), radius: 14, y: 5)
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("lyricsTranslationGlassMenu")
     }
 
-    private func translationMenuRow(title: String, icon: String, active: Bool,
-                                    action: @escaping () -> Void) -> some View {
-        Button {
-            action()
-            registerPortraitControlsActivity()
-            withAnimation(reducePlayerMotion ? nil
-                : .spring(response: 0.38, dampingFraction: 0.84)) {
-                showTranslationMenu = false
-            }
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: icon)
-                    .font(.system(size: 15, weight: .regular))
-                    .frame(width: 20)
-                Text(title)
-                    .font(.system(size: 15, weight: .medium))
-                Spacer()
-            }
-            .foregroundStyle(.white.opacity(active ? 0.95 : 0.62))
-            .padding(.horizontal, 18)
-            .frame(height: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.pressable)
-        .accessibilityAddTraits(active ? .isSelected : [])
+    #if os(iOS)
+    /// AM's "no empty button" rule for Sing: only with a real track and
+    /// non-instrumental lyrics, and never in KTV (its rail has a capsule).
+    private var hasLyricsVocal: Bool {
+        !isKTVLyrics && player.currentTrack != nil
+            && player.lyrics?.isEmpty == false
+            && player.lyrics?.isInstrumental != true
     }
+    #endif
 
     private var hasLyricsRomaji: Bool {
         // Annotations may exist only on the synchronized timeline
@@ -2944,9 +2878,14 @@ struct NowPlayingScrubber: View {
     @State private var dragDuration: TimeInterval = 0
     @State private var dragTrackID: Int?
     @State private var cancelledDuringGesture = false
+    @State private var sliderResetToken = 0
     @State private var tick: UInt = 0
     /// The quality badge's drawn capsule in the row; `.null` when hidden.
     @State private var qualityBadgeFrame: CGRect = .null
+
+    private var isSeekable: Bool {
+        player.duration.isFinite && player.duration > 0
+    }
 
     private var updatesContinuously: Bool {
         player.isPlaying && !player.isBuffering && !isDragging
@@ -3004,10 +2943,20 @@ struct NowPlayingScrubber: View {
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("nowPlayingProgress")
         .onChange(of: player.currentTrack?.id) { _ in
-            if isDragging {
+            if isDragging || cancelledDuringGesture {
                 cancelledDuringGesture = true
                 cancelScrubbing()
             }
+            sliderResetToken &+= 1
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase != .active { cancelScrubbing() }
+        }
+        .onChange(of: player.isPlaying) { _ in
+            if isDragging || cancelledDuringGesture { cancelScrubbing() }
+        }
+        .onChange(of: isSeekable) { seekable in
+            if !seekable { cancelScrubbing() }
         }
         .onDisappear { cancelScrubbing() }
     }
@@ -3016,7 +2965,9 @@ struct NowPlayingScrubber: View {
         VStack(spacing: 5) {
             PlayerSlider(fraction: fraction, fillColor: tint,
                          trackColor: tint.opacity(NowPlayingSliderStyle.trackOpacity),
-                         trackHeight: trackHeight, onChanged: { value in
+                         trackHeight: trackHeight,
+                         allowsScrubbing: isSeekable,
+                         resetToken: sliderResetToken, onChanged: { value in
                 guard !cancelledDuringGesture else { return }
                 if !isDragging {
                     guard player.duration.isFinite, player.duration > 0 else { return }
@@ -3084,7 +3035,7 @@ struct NowPlayingScrubber: View {
         }
         .font(Theme.Typography.caption.monospacedDigit().weight(isDragging ? .semibold : .regular))
         .foregroundStyle(tint.opacity(isDragging ? 0.95 : 0.55))
-        .animation(.spring(response: 0.30, dampingFraction: 0.78), value: isDragging)
+        .animation(.spring(response: 0.26, dampingFraction: 0.76), value: isDragging)
     }
 
     private func cancelScrubbing() {

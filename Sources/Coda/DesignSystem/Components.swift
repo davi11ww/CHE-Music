@@ -251,7 +251,7 @@ struct PlayOverlayButton: View {
 /// Visual values shared by the playback scrubber and the system volume rail.
 enum NowPlayingSliderStyle {
     static let trackHeight: CGFloat = 5
-    static let trackOpacity: Double = 0.25
+    static let trackOpacity: Double = 0.26
     /// Geometry only: AM sliders have no visible thumb, ever. The
     /// native volume slider still needs a thumb size for its touch
     /// mapping, so the value stays but nothing draws it.
@@ -283,13 +283,6 @@ struct PlayerSliderRail: View {
                     .frame(width: horizontal ? filledLength : thickness,
                            height: horizontal ? thickness : filledLength)
                     .opacity(value > 0 ? 1 : 0)
-                Capsule()
-                    .strokeBorder(LinearGradient(colors: [.white.opacity(0.45), .white.opacity(0.12)],
-                                                 startPoint: .top, endPoint: .bottom),
-                                  lineWidth: 0.6)
-                    .frame(width: horizontal ? length : thickness,
-                           height: horizontal ? thickness : length)
-                    .allowsHitTesting(false)
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
         }
@@ -305,12 +298,15 @@ struct PlayerSlider: View {
     var fillColor: Color = .white
     var trackColor: Color = .white.opacity(NowPlayingSliderStyle.trackOpacity)
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
+    var allowsScrubbing = true
+    var resetToken: Int = 0
     var onChanged: (Double) -> Void
     var onEnded: (Double) -> Void = { _ in }
     var onCancelled: () -> Void = { }
 
     @State private var isDragging = false
     @State private var acceptedGesture = false
+    @State private var gestureSuppressed = false
     @GestureState private var gestureIsActive = false
 
     var body: some View {
@@ -318,30 +314,36 @@ struct PlayerSlider: View {
             PlayerSliderRail(
                 fraction: fraction, axis: axis, fillColor: fillColor, trackColor: trackColor,
                 // AM: no dot — the bar itself thickens under the finger.
-                trackHeight: isDragging ? max(trackHeight * 2.2, 11) : trackHeight
+                trackHeight: isDragging && axis == .horizontal ? min(trackHeight * 1.7, trackHeight + 5.2) : trackHeight
             )
             .contentShape(Rectangle())
-            .animation(.spring(response: 0.30, dampingFraction: 0.78), value: isDragging)
+            .animation(.spring(response: 0.26, dampingFraction: 0.76), value: isDragging)
             #if os(macOS)
             .overlay {
                 PlayerSliderMouseInput(
                     onChanged: { point in
-                        guard let fraction = fraction(at: point, size: geometry.size) else { return }
+                        guard allowsScrubbing, !gestureSuppressed,
+                              let fraction = fraction(at: point, size: geometry.size) else { return }
                         acceptedGesture = true
                         isDragging = true
                         onChanged(fraction)
                     },
                     onEnded: { point in
-                        if acceptedGesture, let fraction = fraction(at: point, size: geometry.size) {
+                        if gestureSuppressed {
+                            onCancelled()
+                        } else if allowsScrubbing, acceptedGesture,
+                           let fraction = fraction(at: point, size: geometry.size) {
                             onEnded(fraction)
                         }
                         acceptedGesture = false
                         isDragging = false
+                        gestureSuppressed = false
                     },
                     onCancelled: {
-                        if acceptedGesture { onCancelled() }
+                        if acceptedGesture || gestureSuppressed { onCancelled() }
                         acceptedGesture = false
                         isDragging = false
+                        gestureSuppressed = false
                     }
                 )
             }
@@ -350,7 +352,8 @@ struct PlayerSlider: View {
                 DragGesture(minimumDistance: 0)
                     .updating($gestureIsActive) { _, active, _ in active = true }
                     .onChanged { value in
-                        guard acceptedGesture || CGRect(origin: .zero, size: geometry.size)
+                        guard allowsScrubbing, !gestureSuppressed,
+                              acceptedGesture || CGRect(origin: .zero, size: geometry.size)
                             .contains(value.startLocation),
                               let fraction = fraction(at: value.location, size: geometry.size) else { return }
                         acceptedGesture = true
@@ -358,29 +361,45 @@ struct PlayerSlider: View {
                         onChanged(fraction)
                     }
                     .onEnded { value in
-                        if acceptedGesture, let fraction = fraction(at: value.location, size: geometry.size) {
+                        if gestureSuppressed {
+                            onCancelled()
+                        } else if allowsScrubbing, acceptedGesture,
+                           let fraction = fraction(at: value.location, size: geometry.size) {
                             onEnded(fraction)
                         }
                         isDragging = false
                         acceptedGesture = false
+                        gestureSuppressed = false
                     }
             )
             #endif
         }
+        .onChange(of: resetToken) { _ in
+            guard acceptedGesture || isDragging else { return }
+            acceptedGesture = false
+            isDragging = false
+            gestureSuppressed = true
+        }
         .onChange(of: gestureIsActive) { active in
-            guard !active else { return }
+            if active {
+                gestureSuppressed = false
+                return
+            }
             DispatchQueue.main.async {
                 guard !gestureIsActive else { return }
-                if acceptedGesture { onCancelled() }
+                if acceptedGesture || gestureSuppressed { onCancelled() }
                 acceptedGesture = false
                 isDragging = false
+                gestureSuppressed = false
             }
         }
         .onDisappear {
-            if acceptedGesture { onCancelled() }
+            if acceptedGesture || gestureSuppressed { onCancelled() }
             acceptedGesture = false
             isDragging = false
+            gestureSuppressed = false
         }
+        .allowsHitTesting(allowsScrubbing)
     }
 
     private func fraction(at point: CGPoint, size: CGSize) -> Double? {

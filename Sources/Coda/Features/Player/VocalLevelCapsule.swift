@@ -1,259 +1,297 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
-/// The Apple Music Sing vocal capsule: a vertical pill, white fill up to
-/// the current level, mic glyph at the bottom. Drag to set how much of
-/// the original singer stays in the mix; applies live in the render path.
-/// Just the bar — no frame around it, no percentage text above it.
+// MARK: - Apple Music glyphs (redrawn in SwiftUI, one source for both controls)
+
+/// Four-point Apple Music "sparkle" used by the Sing glyph. Filled, with
+/// concave sides so it reads like the official icon instead of a plus sign.
+struct AMFourPointSparkle: Shape {
+    func path(in rect: CGRect) -> Path {
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let rx = rect.width / 2
+        let ry = rect.height / 2
+        var path = Path()
+        path.move(to: CGPoint(x: center.x, y: center.y - ry))
+        path.addQuadCurve(to: CGPoint(x: center.x + rx, y: center.y),
+                          control: center)
+        path.addQuadCurve(to: CGPoint(x: center.x, y: center.y + ry),
+                          control: center)
+        path.addQuadCurve(to: CGPoint(x: center.x - rx, y: center.y),
+                          control: center)
+        path.addQuadCurve(to: CGPoint(x: center.x, y: center.y - ry),
+                          control: center)
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// Apple Music Sing glyph: diagonal microphone (head, collar band, handle)
+/// with three sparkles. Matches the official `IL_Sing` silhouette: the
+/// microphone points to the upper-right and the sparkles sit upper-left,
+/// lower-right and below the handle.
+struct AMSingGlyph: View {
+    var color: Color = .white
+
+    var body: some View {
+        GeometryReader { geo in
+            let s = min(geo.size.width, geo.size.height)
+            ZStack {
+                // Microphone head (top-right).
+                RoundedRectangle(cornerRadius: s * 0.095, style: .continuous)
+                    .fill(color)
+                    .frame(width: s * 0.275, height: s * 0.335)
+                    .rotationEffect(.degrees(42))
+                    .position(x: s * 0.675, y: s * 0.285)
+                // Collar ring between head and handle.
+                RoundedRectangle(cornerRadius: s * 0.035, style: .continuous)
+                    .fill(color)
+                    .frame(width: s * 0.165, height: s * 0.075)
+                    .rotationEffect(.degrees(42))
+                    .position(x: s * 0.52, y: s * 0.44)
+                // Handle down to the lower-left.
+                Capsule(style: .continuous)
+                    .fill(color)
+                    .frame(width: s * 0.14, height: s * 0.43)
+                    .rotationEffect(.degrees(42))
+                    .position(x: s * 0.365, y: s * 0.60)
+                // Three sparkles.
+                AMFourPointSparkle()
+                    .fill(color)
+                    .frame(width: s * 0.27, height: s * 0.31)
+                    .position(x: s * 0.23, y: s * 0.30)
+                AMFourPointSparkle()
+                    .fill(color)
+                    .frame(width: s * 0.31, height: s * 0.36)
+                    .position(x: s * 0.745, y: s * 0.63)
+                AMFourPointSparkle()
+                    .fill(color)
+                    .frame(width: s * 0.18, height: s * 0.21)
+                    .position(x: s * 0.52, y: s * 0.84)
+            }
+            .frame(width: s, height: s)
+        }
+    }
+}
+
+/// Speech-bubble silhouette for the translation icon: rounded rectangle body
+/// plus a short tail at the chosen bottom corner.
+struct AMSpeechBubbleShape: Shape {
+    var tailAtLeading: Bool
+
+    func path(in rect: CGRect) -> Path {
+        let bodyHeight = rect.height * 0.80
+        let radius = min(rect.width, bodyHeight) * 0.22
+        let bodyRect = CGRect(x: rect.minX, y: rect.minY,
+                              width: rect.width, height: bodyHeight)
+        var path = Path(roundedRect: bodyRect, cornerRadius: radius, style: .continuous)
+        let tail = Path { p in
+            if tailAtLeading {
+                p.move(to: CGPoint(x: rect.minX + rect.width * 0.18, y: bodyHeight - 0.5))
+                p.addQuadCurve(to: CGPoint(x: rect.minX + rect.width * 0.10, y: rect.maxY),
+                               control: CGPoint(x: rect.minX + rect.width * 0.12, y: bodyHeight + rect.height * 0.12))
+                p.addQuadCurve(to: CGPoint(x: rect.minX + rect.width * 0.48, y: bodyHeight - 0.5),
+                               control: CGPoint(x: rect.minX + rect.width * 0.30, y: bodyHeight + rect.height * 0.02))
+            } else {
+                p.move(to: CGPoint(x: rect.maxX - rect.width * 0.18, y: bodyHeight - 0.5))
+                p.addQuadCurve(to: CGPoint(x: rect.maxX - rect.width * 0.10, y: rect.maxY),
+                               control: CGPoint(x: rect.maxX - rect.width * 0.12, y: bodyHeight + rect.height * 0.12))
+                p.addQuadCurve(to: CGPoint(x: rect.maxX - rect.width * 0.48, y: bodyHeight - 0.5),
+                               control: CGPoint(x: rect.maxX - rect.width * 0.30, y: bodyHeight + rect.height * 0.02))
+            }
+            p.closeSubpath()
+        }
+        path.addPath(tail)
+        return path
+    }
+}
+
+/// Apple Music translation/pronunciation glyph: an outlined upper-left speech
+/// bubble with "A" overlapping a filled lower-right bubble with a knocked-out
+/// "文". Redrawn from the official `IL_Translate` icon; the cutout is punched
+/// through with `destinationOut` so the button's circular material shows.
+struct AMTranslationGlyph: View {
+    var ink: Color = .white
+
+    var body: some View {
+        GeometryReader { geo in
+            let s = min(geo.size.width, geo.size.height)
+            let stroke = max(1.15, s * 0.064)
+            let bubbleSize = CGSize(width: s * 0.565, height: s * 0.52)
+            ZStack {
+                // Upper-left outlined bubble with "A".
+                ZStack {
+                    AMSpeechBubbleShape(tailAtLeading: true)
+                        .stroke(ink, style: StrokeStyle(lineWidth: stroke,
+                                                        lineCap: .round,
+                                                        lineJoin: .round))
+                    Text("A")
+                        .font(.system(size: s * 0.285, weight: .heavy))
+                        .foregroundStyle(ink)
+                        .offset(y: -s * 0.035)
+                }
+                .frame(width: bubbleSize.width, height: bubbleSize.height)
+                .position(x: s * 0.355, y: s * 0.36)
+
+                // Lower-right filled bubble with knocked-out "文".
+                ZStack {
+                    AMSpeechBubbleShape(tailAtLeading: false)
+                        .fill(ink)
+                    Text("文")
+                        .font(.system(size: s * 0.275, weight: .heavy))
+                        .foregroundStyle(.black)
+                        .blendMode(.destinationOut)
+                        .offset(y: -s * 0.055)
+                }
+                .compositingGroup()
+                .frame(width: bubbleSize.width, height: bubbleSize.height)
+                .position(x: s * 0.645, y: s * 0.60)
+            }
+            .frame(width: s, height: s)
+        }
+    }
+}
+
+// MARK: - Shared capsule face
+
+/// The visible AM Sing capsule: a flat translucent vertical pill with an
+/// opaque white fill from the bottom to the vocal level, the dark Sing glyph
+/// near the bottom, and — only while the finger is adjusting — a thicker
+/// highlighted rim, an enlarged glyph and a bright handle at the fill edge.
+/// No frosted-glass modifier, no shadow slab, no speaker/mic icons at the
+/// top (the old Coda capsule look is gone).
+struct AMVocalCapsuleFace: View {
+    let level: CGFloat
+    let width: CGFloat
+    let height: CGFloat
+    let isAdjusting: Bool
+    let glyphSize: CGFloat
+
+    private var clampedLevel: CGFloat {
+        min(max(level.isFinite ? level : 0, 0), 1)
+    }
+
+    var body: some View {
+        let fillHeight = height * clampedLevel
+        ZStack(alignment: .bottom) {
+            Capsule()
+                .fill(.white.opacity(isAdjusting ? 0.30 : 0.22))
+            Rectangle()
+                .fill(.white.opacity(0.94))
+                .frame(height: max(0, fillHeight))
+                .frame(maxWidth: .infinity, alignment: .bottom)
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+                AMSingGlyph(color: .black.opacity(isAdjusting ? 0.82 : 0.68))
+                    .frame(width: glyphSize, height: glyphSize)
+                    .scaleEffect(isAdjusting ? 1.14 : 1, anchor: .bottom)
+            }
+            .padding(.bottom, max(6, height * 0.085))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+
+            if isAdjusting && clampedLevel > 0.01 && clampedLevel < 0.99 {
+                GeometryReader { g in
+                    let y = min(max(g.size.height - fillHeight, 7), g.size.height - 7)
+                    Capsule()
+                        .fill(.white)
+                        .frame(width: width * 0.66, height: 7)
+                        .overlay {
+                            Capsule().strokeBorder(.black.opacity(0.14), lineWidth: 0.5)
+                        }
+                        .shadow(color: .white.opacity(0.55), radius: 6)
+                        .position(x: g.size.width / 2, y: y)
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
+        .frame(width: width, height: height)
+        .clipShape(Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(.white.opacity(isAdjusting ? 0.55 : 0), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - KTV / Selfie Sing capsule (existing direct-drag behaviour, restyled)
+
+/// The Apple Music Sing vocal capsule for KTV's right rail and Selfie Sing:
+/// the old 54pt glass pill is replaced by the AM-proportioned flat capsule
+/// (about 0.41 width/height ratio, flat translucent track, bottom-up white
+/// fill, dark Sing glyph at the bottom). Drag anywhere on the pill to set how
+/// much original singer stays in the mix; the fill tracks the finger
+/// continuously and applies live through `player.vocalLevel`. Just the bar —
+/// no frame around it, no percentage text above it.
 struct VocalLevelCapsule: View {
     @EnvironmentObject private var player: PlayerService
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDragging = false
-    @State private var dragStartLevel: Float?
     var height: CGFloat = 116
 
-    var body: some View {
-        ZStack(alignment: .bottom) {
-            Capsule()
-                .fill(.white.opacity(0.16))
-            Capsule()
-                .fill(.white.opacity(0.95))
-                .frame(height: max(52, height * CGFloat(player.vocalLevel)))
-                .animation(.spring(response: 0.3, dampingFraction: 0.85),
-                           value: player.vocalLevel)
-            AMSingMicGlyph()
-                .frame(width: 26, height: 26)
-                .foregroundStyle(player.vocalLevel > 0.12 ? .black.opacity(0.65) : .white.opacity(0.85))
-                .padding(.bottom, 13)
-        }
-        .frame(width: 54, height: height)
-        .clipShape(Capsule(style: .continuous))
-        .compatClearGlass(interactive: true, in: Capsule(style: .continuous))
-        .shadow(color: .black.opacity(0.35), radius: 10, y: 3)
-        .contentShape(Capsule())
-        .gesture(
-            DragGesture(minimumDistance: 0)
-                .onChanged { value in
-                    // Relative drag only: a plain tap must never jump the
-                    // level to the tap position (that muted the vocal).
-                    if dragStartLevel == nil { dragStartLevel = player.vocalLevel }
-                    guard abs(value.translation.height) > 6 else { return }
-                    isDragging = true
-                    // 1:1 with the finger: the fill edge moves exactly
-                    // as far as the finger does (dead zone subtracted
-                    // so crossing the threshold does not jump).
-                    let dy = value.translation.height
-                    let effective = dy - (dy > 0 ? 6 : -6)
-                    let level = (dragStartLevel ?? 1)
-                        - Float(effective / height)
-                    player.vocalLevel = min(1, max(0, level))
-                }
-                .onEnded { _ in
-                    isDragging = false
-                    dragStartLevel = nil
-                }
-        )
-        .accessibilityLabel("原唱人声大小")
-        .accessibilityValue("\(Int((player.vocalLevel * 100).rounded()))%")
+    init(height: CGFloat = 116) {
+        self.height = height
     }
-}
 
-
-/// Apple Music Sing control, copied from AM's own animation: the 44pt
-/// mic circle stretches straight up into a 44×140 capsule (width never
-/// changes, no jelly, mic never scales) with a solid white fill up to
-/// the vocal level; collapsing with a reduced level leaves a short
-/// 44×88 pill still showing the fill, full level returns to the circle.
-/// The mic glyph stays anchored at the bottom, dark where the white
-/// fill covers it, white above it.
-struct VocalMorphControl: View {
-    @EnvironmentObject private var player: PlayerService
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Binding var expanded: Bool
-    var onInteract: () -> Void = {}
-
-    @Namespace private var glassNamespace
-    @State private var isDragging = false
-    @State private var isPressing = false
-    @State private var dragStartLevel: Float?
-    @State private var overscroll: CGFloat = 0
-    @State private var collapseTask: Task<Void, Never>?
-
-    private var level: CGFloat { CGFloat(min(1, max(0, player.vocalLevel))) }
-    private var width: CGFloat { 44 }
-    private var height: CGFloat {
-        if expanded { return 140 }
-        return level < 0.999 ? 88 : 44
+    private var capsuleWidth: CGFloat {
+        min(54, max(34, height * 0.41))
     }
-    private var spring: Animation? {
-        reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.78)
+
+    private var level: CGFloat {
+        CGFloat(min(max(player.vocalLevel, 0), 1))
     }
 
     var body: some View {
-        let shape = Capsule(style: .continuous)
-        ZStack(alignment: .bottom) {
-            if expanded {
-                Color.white.opacity(0.16)
-                Rectangle()
-                    .fill(Color.white.opacity(0.95))
-                    .frame(height: max(0, height * level))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            } else if level < 0.999 {
-                // Collapsed but reduced: AM keeps the level visible as a
-                // white fill inside the small pill/circle.
-                Rectangle()
-                    .fill(Color.white.opacity(0.95))
-                    .frame(height: max(0, height * level))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            }
-            micGlyph
+        GeometryReader { geo in
+            let h = max(1, geo.size.height)
+            AMVocalCapsuleFace(level: level,
+                               width: geo.size.width,
+                               height: geo.size.height,
+                               isAdjusting: isDragging,
+                               glyphSize: min(24, geo.size.width * 0.58))
+                .contentShape(Capsule())
+                // High-priority, zero-distance drag: once the capsule is
+                // touched, the finger owns this pill and can never leak into
+                // the lyric scroll, track swipe or scrubber underneath.
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                        .onChanged { value in
+                            if !isDragging { isDragging = true }
+                            let raw = 1 - value.location.y / h
+                            player.vocalLevel = Float(min(1, max(0, raw)))
+                        }
+                        .onEnded { value in
+                            let raw = 1 - value.location.y / h
+                            player.vocalLevel = Float(min(1, max(0, raw)))
+                            isDragging = false
+                        }
+                )
         }
-        .frame(width: width, height: height, alignment: .bottom)
-        .clipShape(shape)
-        .overlay {
-            shape.stroke(LinearGradient(
-                colors: [.white.opacity(0.55), .white.opacity(0.08), .white.opacity(0.28)],
-                startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1)
-                .allowsHitTesting(false)
-        }
-        .compatClearGlass(interactive: true, in: shape)
-        .compatGlassEffectID("lyrics.quick.sing", in: glassNamespace)
-        .shadow(color: .black.opacity(0.30), radius: 10, y: 3)
-        .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.72),
-                   value: isPressing)
-        .animation(spring, value: expanded)
-        .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.76),
-                   value: isDragging)
-        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.74),
-                   value: overscroll == 0)
-        .contentShape(shape)
-        .gesture(dragGesture)
+        .frame(width: capsuleWidth, height: height)
+        .scaleEffect(isDragging && !reduceMotion ? 1.045 : 1, anchor: .bottom)
+        .animation(reduceMotion ? nil
+            : .spring(response: 0.32, dampingFraction: 0.74), value: isDragging)
         .accessibilityElement(children: .ignore)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityAddTraits(expanded || player.vocalLevel < 0.999 ? .isSelected : [])
-        .accessibilityLabel(expanded ? "原唱人声大小" : "伴唱人声调节")
-        .accessibilityValue("\(Int((player.vocalLevel * 100).rounded()))%")
-        .accessibilityHint(expanded ? "上下拖动调节，点话筒收起" : "点按展开人声滑杆")
-        .accessibilityIdentifier("lyricsVocalButton")
+        .accessibilityLabel("原唱人声大小")
+        .accessibilityValue("\(Int((level * 100).rounded()))%")
+        .accessibilityHint("上下拖动调节原唱人声，松手保留当前值")
         .accessibilityAdjustableAction { direction in
-            let step: Float = direction == .increment ? 0.1 : -0.1
-            player.vocalLevel = min(1, max(0, player.vocalLevel + step))
-            onInteract()
-        }
-        .accessibilityAction {
-            onInteract()
-            withAnimation(spring) { expanded.toggle() }
-            scheduleAutoCollapse()
-        }
-        .onDisappear { collapseTask?.cancel() }
-    }
-
-    /// Mic anchored in the bottom 44pt in both states, so it rides the
-    /// morph instead of swapping views. Expanded: white glyph, with a
-    /// dark copy masked to the fill height (AM's two-tone look), and a
-    /// speaker-slash at zero like AM/Primuse.
-    private var micGlyph: some View {
-        ZStack(alignment: .bottom) {
-            glyph(dark: false)
-            if expanded || level < 0.999 {
-                glyph(dark: true)
-                    .mask(alignment: .bottom) {
-                        Rectangle().frame(height: max(0, height * level))
-                    }
+            let step: Float = 0.05
+            switch direction {
+            case .increment: player.vocalLevel = min(1, player.vocalLevel + step)
+            case .decrement: player.vocalLevel = max(0, player.vocalLevel - step)
+            @unknown default: break
             }
         }
-        .frame(width: width, height: height, alignment: .bottom)
-        .allowsHitTesting(false)
-    }
-
-    private func glyph(dark: Bool) -> some View {
-        let ink: Color = dark ? .black.opacity(0.72)
-            : .white.opacity(expanded || player.vocalLevel < 0.999 ? 1 : 0.85)
-        return Group {
-            if expanded && level <= 0.02 {
-                Image(systemName: "speaker.slash.fill")
-                    .font(.system(size: 16, weight: .semibold))
-            } else {
-                AMSingMicGlyph()
-                    .frame(width: 27, height: 27)
-            }
-        }
-        .foregroundStyle(ink)
-        .frame(width: 44, height: 44)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-    }
-
-    private var dragGesture: some Gesture {
-        DragGesture(minimumDistance: 0)
-            .onChanged { value in
-                onInteract()
-                collapseTask?.cancel()
-                isPressing = true
-                if dragStartLevel == nil { dragStartLevel = player.vocalLevel }
-                // AM interaction: a tap only expands/collapses and NEVER
-                // changes the level. Only a real drag (>6pt) moves it,
-                // relative to where the finger started — the old
-                // absolute-position mapping muted the vocal on a tap
-                // near the bottom of the capsule.
-                guard abs(value.translation.height) > 6 else { return }
-                if !expanded {
-                    withAnimation(spring) { expanded = true }
-                }
-                isDragging = true
-                applyDrag(translationHeight: value.translation.height)
-            }
-            .onEnded { value in
-                let moved = hypot(value.translation.width, value.translation.height)
-                onInteract()
-                isPressing = false
-                if moved < 10 {
-                    // Pure tap: level untouched. Collapsed expands;
-                    // expanded collapses only from the mic zone at the
-                    // bottom (AM), tapping the track does nothing.
-                    if !expanded {
-                        withAnimation(spring) { expanded = true }
-                    } else if value.startLocation.y > height - 44 {
-                        withAnimation(spring) { expanded = false }
-                    }
-                } else if expanded {
-                    applyDrag(translationHeight: value.translation.height)
-                }
-                isDragging = false
-                dragStartLevel = nil
-                overscroll = 0
-                scheduleAutoCollapse()
-            }
-    }
-
-    private func applyDrag(translationHeight: CGFloat) {
-        // 1:1 with the finger: fill height is level * 140, so dividing
-        // by the full expanded height makes the fill edge track the
-        // finger exactly. The 6pt tap dead zone is subtracted so the
-        // level does not jump when the drag engages.
-        let dy = translationHeight
-        let effective = dy - (dy > 0 ? 6 : -6)
-        let unclamped = CGFloat(dragStartLevel ?? player.vocalLevel)
-            - effective / 140
-        player.vocalLevel = Float(min(1, max(0, unclamped)))
-        // Jelly overscroll past either end, damped like Primuse's.
-        if unclamped > 1 {
-            overscroll = 14 * (1 - exp(-(unclamped - 1) * 1.6))
-        } else if unclamped < 0 {
-            overscroll = -14 * (1 - exp(unclamped * 1.6))
-        } else {
-            overscroll = 0
-        }
-    }
-
-    private func scheduleAutoCollapse() {
-        collapseTask?.cancel()
-        guard expanded else { return }
-        collapseTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled, expanded, !isDragging else { return }
-            withAnimation(spring) { expanded = false }
-        }
+        .accessibilityIdentifier("lyricsVocalSlider")
     }
 }
+
 
 /// Standalone 降低人声 sheet from the … menu: just the capsule, AM-style,
 /// over a dimmed backdrop. The song keeps playing behind it.
@@ -284,106 +322,240 @@ struct VocalLevelSheet: View {
     }
 }
 
-/// Apple Music Sing mic, redrawn: a diagonal handheld mic (head at the
-/// upper right with its band, tapered handle to the lower left) flanked
-/// by two four-point sparkles. Drawn as vector shapes so it stays crisp
-/// at 44pt instead of the stock vertical `mic.fill`.
-struct AMSingMicGlyph: View {
-    var body: some View {
-        Canvas { context, size in
-            let u = min(size.width, size.height) / 28
-            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-                CGPoint(x: x * u, y: y * u)
-            }
-            // Sparkles: four-point stars, upper-left and lower-right.
-            for (cx, cy, r) in [(6.5, 8.0, 3.2), (20.5, 22.0, 2.6)] {
-                var star = Path()
-                star.move(to: pt(cx, cy - r))
-                star.addQuadCurve(to: pt(cx + r, cy), control: pt(cx, cy))
-                star.addQuadCurve(to: pt(cx, cy + r), control: pt(cx, cy))
-                star.addQuadCurve(to: pt(cx - r, cy), control: pt(cx, cy))
-                star.addQuadCurve(to: pt(cx, cy - r), control: pt(cx, cy))
-                context.fill(star, with: .foreground)
-            }
-            // Mic as ONE union path so head, neck and handle can never
-            // separate: the handle shaft runs deep INTO the head capsule
-            // (its top end is buried at the head's centre), and both are
-            // filled in a single pass with no groove/core strokes cutting
-            // across the joint.
-            var mic = Path()
-            // Handle: tapered shaft from lower-left up into the head.
-            mic.move(to: pt(5.4, 22.6))
-            mic.addLine(to: pt(17.8, 10.2))
-            mic.addLine(to: pt(20.1, 12.5))
-            mic.addLine(to: pt(7.7, 24.9))
-            mic.closeSubpath()
-            // Head: tilted capsule at the upper right, long axis along
-            // the handle direction (NE-SW), overlapping the shaft top.
-            let headRect = CGRect(x: 15.8 * u, y: 2.6 * u,
-                                  width: 7.6 * u, height: 11.6 * u)
-            var head = Path(roundedRect: headRect, cornerRadius: 3.8 * u)
-            head = head.applying(CGAffineTransform(translationX: -19.6 * u, y: -8.4 * u)
-                .concatenating(CGAffineTransform(rotationAngle: .pi / 4))
-                .concatenating(CGAffineTransform(translationX: 19.6 * u, y: 8.4 * u)))
-            mic.addPath(head)
-            context.fill(mic, with: .foreground)
-        }
-    }
-}
+// MARK: - Lyrics-page AM vocal control (single tap vs long press + adjust)
 
-/// Apple Music translation glyph, redrawn: two overlapping speech
-/// bubbles — an outlined bubble with "A" behind, a solid bubble with
-/// "文" in front, each with its little tail. `ink` draws the bubbles,
-/// `paper` is the circle colour showing through the front letter.
-struct AMTranslationGlyph: View {
-    var ink: Color
-    var paper: Color
+#if os(iOS)
+/// Apple Music-style Sing control for the portrait lyrics page.
+///
+/// Two strictly separate gesture paths:
+/// - **Single tap**: toggles between the compact AM mic button and the AM
+///   vertical capsule (the existing Coda open/close 伴唱 logic). It toggles on
+///   finger-up with no wait for the long-press threshold, never scales the
+///   control and never changes `player.vocalLevel`.
+/// - **Long press** (0.40 s, movement allowance 12 pt): after recognition the
+///   control opens (if needed) and smoothly enlarges in place — capsule
+///   thickens from 38→46 pt, glyph and handle grow, rim highlights — emits at
+///   most one light haptic, then continues tracking the same finger
+///   relatively around the level captured at recognition. Releasing shrinks
+///   back to the compact capsule and never fires a second single-tap toggle.
+///
+/// Cancellation (finger leaving the press allowance before recognition,
+/// system gesture cancellation, incoming call/background, track change,
+/// controls collapse, artwork page, leaving lyrics/KTV, VoiceOver focus loss)
+/// collapses the enlarged state without applying a tap; the level already
+/// dragged stays (same as releasing). No timers, display links or polling:
+/// recognition uses SwiftUI's `LongPressGesture` and updates only run in
+/// gesture callbacks, and playback/lyrics rendering stay untouched.
+struct LyricsVocalControl: View {
+    @EnvironmentObject private var player: PlayerService
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
-    var body: some View {
-        ZStack {
-            bubble(offset: CGSize(width: -4.5, height: -3), solid: false)
-            Text("A")
-                .font(.system(size: 10.5, weight: .heavy, design: .rounded))
-                .foregroundStyle(ink)
-                .offset(x: -4.5, y: -3.5)
-            bubble(offset: CGSize(width: 4.5, height: 3), solid: true)
-            Text("文")
-                .font(.system(size: 9.5, weight: .heavy))
-                .foregroundStyle(paper)
-                .offset(x: 4.5, y: 2.5)
-        }
-        .frame(width: 30, height: 24)
+    @Binding var isOpen: Bool
+    /// Parent bumps this on controls collapse, track change, background,
+    /// artwork page, panel change, KTV switch, etc.
+    let resetToken: Int
+    /// True when vocal has been pulled below the original mix.
+    let isSingingActive: Bool
+    var onInteraction: () -> Void = {}
+
+    // 0.40 s sits in the requested 0.35–0.45 s window: long enough that a
+    // normal tap never trips it, short enough that the capsule reacts while
+    // the finger is still down.
+    static let longPressDuration: Double = 0.40
+    private let exitDistance: CGFloat = 12
+    private let adjustTravel: CGFloat = 96
+
+    @State private var pressActive = false
+    @State private var longPressFired = false
+    @State private var movedTooFar = false
+    @State private var gestureSuppressed = false
+    @State private var isAdjusting = false
+    @State private var adjustStartLevel: Float = 1
+    @State private var adjustStartY: CGFloat = 0
+    @State private var lastGlobalLocation: CGPoint = .zero
+    @GestureState private var gestureActive = false
+
+    private var level: CGFloat {
+        CGFloat(min(max(player.vocalLevel, 0), 1))
     }
 
-    private func bubble(offset: CGSize, solid: Bool) -> some View {
-        SpeechBubbleShape()
-            .fill(solid ? ink : Color.clear)
-            .overlay {
-                if !solid {
-                    SpeechBubbleShape()
-                        .stroke(ink, lineWidth: 1.9)
+    private var motionDisabled: Bool {
+        reduceMotion
+    }
+
+    private var interactionAnimation: Animation? {
+        if motionDisabled { return nil }
+        return .spring(response: 0.34, dampingFraction: 0.78)
+    }
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            if isOpen {
+                AMVocalCapsuleFace(level: level,
+                                   width: isAdjusting ? 46 : 38,
+                                   height: isAdjusting ? 100 : 96,
+                                   isAdjusting: isAdjusting,
+                                   glyphSize: isAdjusting ? 25 : 22)
+                    .scaleEffect(isAdjusting ? 1.06 : 1, anchor: .bottom)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
+            } else {
+                closedMicButton
+                    .opacity(pressActive && !longPressFired ? 0.76 : 1)
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
+            }
+        }
+        // Closed: 44pt hit target. Open: 96pt layout height anchored at the
+        // bottom, so callers bottom-aligned (floater stack and split footer)
+        // grow only upward and never move the button, lyrics or scrubber.
+        .frame(width: 44, height: isOpen ? 96 : 44, alignment: .bottom)
+        .animation(interactionAnimation, value: isOpen)
+        .animation(interactionAnimation, value: isAdjusting)
+        .contentShape(Rectangle())
+        .highPriorityGesture(controlGesture)
+        .onChange(of: gestureActive) { active in
+            if !active {
+                if gestureSuppressed { gestureSuppressed = false }
+                if pressActive || longPressFired || movedTooFar || isAdjusting {
+                    finishPress()
                 }
             }
-            .frame(width: 17, height: 15)
-            .offset(offset)
+        }
+        .onChange(of: resetToken) { _ in cancelInteraction() }
+        .onChange(of: isOpen) { open in
+            if !open { cancelInteraction() }
+        }
+        .onChange(of: player.currentTrack?.id) { _ in cancelInteraction() }
+        .onChange(of: scenePhase) { phase in
+            if phase != .active { cancelInteraction() }
+        }
+        .onDisappear { cancelInteraction() }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("伴唱人声调节")
+        .accessibilityValue(accessibilityValueText)
+        .accessibilityHint(isOpen
+            ? "轻点收起；长按后上下拖动调节原唱人声，松手保留当前值"
+            : "轻点展开；长按后上下拖动调节原唱人声，松手保留当前值")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAddTraits(isSingingActive ? .isSelected : [])
+        .accessibilityAdjustableAction { direction in
+            let step: Float = 0.05
+            switch direction {
+            case .increment: player.vocalLevel = min(1, player.vocalLevel + step)
+            case .decrement: player.vocalLevel = max(0, player.vocalLevel - step)
+            @unknown default: break
+            }
+            onInteraction()
+        }
+        .accessibilityIdentifier(isOpen ? "lyricsVocalSlider" : "lyricsVocalButton")
     }
-}
 
-/// Rounded speech bubble with a tail dropping from its lower-left.
-struct SpeechBubbleShape: Shape {
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let r: CGFloat = 4.5
-        let body = CGRect(x: rect.minX, y: rect.minY,
-                          width: rect.width, height: rect.height - 3.5)
-        path.addRoundedRect(in: body, cornerSize: CGSize(width: r, height: r),
-                            style: .continuous)
-        var tail = Path()
-        tail.move(to: CGPoint(x: rect.minX + 3.5, y: body.maxY - 1))
-        tail.addLine(to: CGPoint(x: rect.minX + 3.5, y: rect.maxY))
-        tail.addLine(to: CGPoint(x: rect.minX + 8.5, y: body.maxY - 1))
-        tail.closeSubpath()
-        path.addPath(tail)
-        return path
+    private var closedMicButton: some View {
+        ZStack {
+            Circle()
+                .fill(.white.opacity(isSingingActive ? 0.30 : 0.20))
+            AMSingGlyph(color: .white.opacity(isSingingActive ? 1 : 0.92))
+                .frame(width: 22, height: 22)
+        }
+        .frame(width: 38, height: 38)
+        .frame(width: 44, height: 44)
+        .accessibilityHidden(true)
+    }
+
+    private var accessibilityValueText: String {
+        let percent = Int((level * 100).rounded())
+        let state = isOpen ? "已展开" : "已收起"
+        let singing = isSingingActive ? "伴唱生效" : "原唱完整"
+        return "\(state)，\(singing)，原唱人声\(percent)%"
+    }
+
+    private var controlGesture: some Gesture {
+        let drag = DragGesture(minimumDistance: 0, coordinateSpace: .global)
+            .updating($gestureActive) { _, active, _ in active = true }
+            .onChanged { value in
+                guard !gestureSuppressed else { return }
+                if isAdjusting {
+                    lastGlobalLocation = value.location
+                    updateLevel(atY: value.location.y)
+                    return
+                }
+                if !pressActive {
+                    pressActive = true
+                    movedTooFar = false
+                    longPressFired = false
+                }
+                lastGlobalLocation = value.location
+                if !longPressFired {
+                    let dx = value.translation.width
+                    let dy = value.translation.height
+                    if (dx * dx + dy * dy).squareRoot() > exitDistance { movedTooFar = true }
+                }
+            }
+            .onEnded { value in
+                if gestureSuppressed {
+                    gestureSuppressed = false
+                    return
+                }
+                if isAdjusting {
+                    lastGlobalLocation = value.location
+                    updateLevel(atY: value.location.y)
+                } else if pressActive && !longPressFired && !movedTooFar {
+                    toggleOpen()
+                }
+                finishPress()
+            }
+
+        let longPress = LongPressGesture(minimumDuration: Self.longPressDuration,
+                                         maximumDistance: exitDistance)
+            .onEnded { _ in
+                guard pressActive, !gestureSuppressed, !movedTooFar, !longPressFired else { return }
+                longPressFired = true
+                adjustStartLevel = player.vocalLevel
+                adjustStartY = lastGlobalLocation.y
+                onInteraction()
+                #if os(iOS)
+                // At most one light haptic at recognition; never on tap, never
+                // repeating while the finger drags.
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                #endif
+                withAnimation(interactionAnimation) {
+                    if !isOpen { isOpen = true }
+                    isAdjusting = true
+                }
+            }
+
+        return drag.simultaneously(with: longPress)
+    }
+
+    private func updateLevel(atY y: CGFloat) {
+        guard adjustTravel > 0 else { return }
+        let delta = Float(-(y - adjustStartY) / adjustTravel)
+        player.vocalLevel = min(1, max(0, adjustStartLevel + delta))
+    }
+
+    private func toggleOpen() {
+        let next = !isOpen
+        withAnimation(interactionAnimation) { isOpen = next }
+        onInteraction()
+    }
+
+    private func finishPress() {
+        let wasAdjusting = isAdjusting
+        pressActive = false
+        longPressFired = false
+        movedTooFar = false
+        if wasAdjusting {
+            withAnimation(interactionAnimation) { isAdjusting = false }
+        }
+    }
+
+    private func cancelInteraction() {
+        // A reset can arrive while the finger is still down (track change,
+        // background, controls collapsing). Suppress the rest of that gesture
+        // so its eventual finger-up cannot toggle or seek; the next touch is
+        // accepted normally once `gestureActive` drops to false.
+        if gestureActive { gestureSuppressed = true }
+        finishPress()
     }
 }
+#endif
