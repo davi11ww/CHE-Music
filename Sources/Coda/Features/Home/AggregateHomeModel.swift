@@ -104,6 +104,10 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
                               radars: radarValues, playlists: playlistMap)
     }
 
+    /// The Apple Music plugin shares Apple's per-account amp-api quota
+    /// with the host's own lookups; its home modules must never burst.
+    var isAppleMusic: Bool { provider.rawValue == "applemusic" }
+
     var dailyTitle: String { Self.dailyTitle(of: provider) }
 
     /// Bodian calls its daily songs 「潮趣日推」.
@@ -166,11 +170,27 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
                 // 后续 catalog / scenes / suggestions 继续等这三块收尾后再串行。
                 let signedIn = isSignedIn
                 let discoveryModel = discovery
-                await withTaskGroup(of: Void.self) { group in
-                    group.addTask { await self.loadDaily(force: force) }
-                    group.addTask { await discoveryModel.load(loggedIn: signedIn, force: force) }
-                    group.addTask { await self.loadRadars(force: force) }
-                    await group.waitForAll()
+                if isAppleMusic {
+                    // AM: strictly serial with breathing room. Daily +
+                    // discovery shelves + radars in parallel (on top of
+                    // the plugin's own explore fan-out and the host's
+                    // amp-api lookups) is what kept eating Apple's 429
+                    // and showing 限流冷却. Cache seeds already put cards
+                    // on screen, so serial costs nothing visible.
+                    await loadDaily(force: force)
+                    guard !Task.isCancelled else { return }
+                    try? await Task.sleep(for: .milliseconds(300))
+                    await discoveryModel.load(loggedIn: signedIn, force: force)
+                    guard !Task.isCancelled else { return }
+                    try? await Task.sleep(for: .milliseconds(300))
+                    await loadRadars(force: force)
+                } else {
+                    await withTaskGroup(of: Void.self) { group in
+                        group.addTask { await self.loadDaily(force: force) }
+                        group.addTask { await discoveryModel.load(loggedIn: signedIn, force: force) }
+                        group.addTask { await self.loadRadars(force: force) }
+                        await group.waitForAll()
+                    }
                 }
                 guard !Task.isCancelled else { return }
                 saveFeatureCache()
@@ -178,10 +198,12 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
                 let playlistCount = featuredPlaylists.count
                 DiagFlags.mark("home.featured.loaded \(provider.rawValue) elapsed=\(featuredMs)ms daily=\(daily.count) radars=\(radars.count) playlists=\(playlistCount)")
             }
+            if isAppleMusic { try? await Task.sleep(for: .milliseconds(400)) }
             await loadCatalog(force: force)
             guard !Task.isCancelled else { return }
             if !picksOnly { await loadScenes(force: force) }
             guard !Task.isCancelled else { return }
+            if isAppleMusic { try? await Task.sleep(for: .milliseconds(400)) }
             await loadSuggestions(force: force)
             DiagFlags.mark("home.load.finished \(provider.rawValue) total=\(Self.milliseconds(since: totalBegan))ms picksOnly=\(picksOnly)")
         }
@@ -583,7 +605,10 @@ final class AggregateHomeModel: ObservableObject {
             liveHomes = homesOverride.filter { $0.isLiveBrowsingHome }
         } else {
             let candidates = self.homes.filter { $0.isLiveBrowsingHome }
-            liveHomes = platformLimit.map { Array(candidates.prefix($0)) } ?? candidates
+            // Apple Music last: other platforms' cards land first, and
+            // AM's quota-sensitive load runs after the launch burst.
+            let ordered = candidates.filter { !$0.isAppleMusic } + candidates.filter(\.isAppleMusic)
+            liveHomes = platformLimit.map { Array(ordered.prefix($0)) } ?? ordered
         }
         guard !liveHomes.isEmpty else { return }
         DiagFlags.mark("首页聚合加载 平台=\(liveHomes.map(\.provider.rawValue)) force=\(force) selected=\(liveHomes.count) total=\(self.homes.count)")
@@ -714,9 +739,12 @@ final class AggregateHomeModel: ObservableObject {
         }
         var mixSlots = mixes.map(AggregateFeatureSlot.card)
         if home.awaitsDaily { mixSlots.insert(.placeholder(id: "daily:\(home.id)"), at: 0) }
-        // Radars come before playlists: until they answer, no cover has a settled place.
-        var coverSlots = home.awaitsRadars ? [] : covers.map(AggregateFeatureSlot.card)
-        if home.awaitsRadars || home.awaitsFeaturedPlaylists {
+        // Show playlist covers as soon as they exist instead of holding
+        // the whole row hostage to the radar answer; when radars land
+        // they take the front slots and the row re-flies in. Waiting
+        // for every source was the "精选卡加载慢" feel.
+        var coverSlots = covers.map(AggregateFeatureSlot.card)
+        if coverSlots.isEmpty && (home.awaitsRadars || home.awaitsFeaturedPlaylists) {
             for index in coverSlots.count..<max(coverSlots.count, 4) {
                 coverSlots.append(.placeholder(id: "cover\(index):\(home.id)"))
             }

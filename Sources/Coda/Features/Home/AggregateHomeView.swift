@@ -176,7 +176,7 @@ private struct AggregateFeaturedRow: View, Equatable {
 }
 
 /// 「专属精选推荐」横滑无缝循环（#5 帧率 + #12 匀速连续）：
-/// - iOS 用原生 `UIScrollView` + `CADisplayLink` 匀速积分 `contentOffset`（线速度恒定 34pt/s），
+/// - iOS 用原生 `UIScrollView` + `CADisplayLink` 匀速积分 `contentOffset`（线速度恒定 20pt/s），
 ///   渲染由滚动图层合成，不触发 SwiftUI body 重算、不用 `LazyHStack` 重建、不反复解码封面。
 /// - 只读 UIKit 真实触摸标志 `isTracking / isDragging / isDecelerating` 判断手指让位：
 ///   程序性 `setContentOffset` 绝不会把这些标志置真，彻底消灭旧版 `onScrollPhaseChange`
@@ -247,12 +247,20 @@ private struct LoopingFeaturedScroll: View {
     /// the viewport so card bodies never decode images mid-scroll. Runs only
     /// while the card row is actually visible in the foreground.
     private func preloadCovers() async {
-        let urls = slots.compactMap { $0.feature?.coverURL }.prefix(18)
+        let urls = Array(slots.compactMap { $0.feature?.coverURL }.prefix(18))
         guard !urls.isEmpty else { return }
-        for url in urls {
+        // Four at a time: serial preloading left later cards decoding
+        // on screen; unbounded would fight the home data load.
+        var index = 0
+        while index < urls.count {
             if Task.isCancelled { return }
-            if ImageCache.shared.cachedImage(for: url) != nil { continue }
-            _ = await ImageCache.shared.image(for: url)
+            let batch = Array(urls[index..<min(index + 4, urls.count)])
+            index += batch.count
+            await withTaskGroup(of: Void.self) { group in
+                for url in batch where ImageCache.shared.cachedImage(for: url) == nil {
+                    group.addTask { _ = await ImageCache.shared.image(for: url) }
+                }
+            }
         }
     }
 
@@ -353,10 +361,11 @@ private struct LoopingFeaturedCarousel: UIViewRepresentable {
         private var lastInset: CGFloat = -1
         private var lastLoggedCapture: Bool?
         private var fadePlayed = false
+        private var enteredIndices: Set<Int> = []
 
         /// Constant linear speed (points per second): fast enough to read clearly,
         /// slow enough to look editorial; continuous 30s+ with zero stops.
-        private let velocity: CGFloat = 34
+        private let velocity: CGFloat = 20
 
         func attach(to view: CarouselContainerView) {
             container = view
@@ -406,11 +415,12 @@ private struct LoopingFeaturedCarousel: UIViewRepresentable {
             let pitch = FeaturedCard.width + Theme.Spacing.control
             let sequenceWidth = CGFloat(perSequence) * pitch
             currentSequenceWidth = sequenceWidth
-            allReady = slots.count >= 3 && slots.allSatisfy { $0.feature != nil }
+            allReady = slots.filter { $0.feature != nil }.count >= 3
 
             // Only rebuild hosting controllers when tile count changes.
             if slotCountInControllers != perSequence * 3 {
                 tearDownControllers()
+                enteredIndices = []
                 slotCountInControllers = perSequence * 3
                 didCenterInitial = false
                 guard let parent = parentVC ?? container.codaParentViewController else { return }
@@ -441,6 +451,33 @@ private struct LoopingFeaturedCarousel: UIViewRepresentable {
                         let slot = slots[i % slots.count]
                         let animated = (copy == 1 && i == 0) // at most one animated cover on screen
                         controllers[index].rootView = cardContent(slot, animated)
+                    }
+                }
+                // Cards fly in from the right, staggered by position,
+                // the first time each slot turns real. All three loop
+                // copies animate identically so the wrap stays seamless.
+                let fresh = (0..<perSequence).filter { i in
+                    !slots.isEmpty && slots[i % slots.count].feature != nil
+                        && !enteredIndices.contains(i)
+                }
+                if !fresh.isEmpty {
+                    enteredIndices.formUnion(fresh)
+                    for i in fresh {
+                        for copy in 0..<3 {
+                            let index = copy * perSequence + i
+                            guard controllers.indices.contains(index) else { continue }
+                            let view = controllers[index].view!
+                            view.alpha = 0
+                            view.transform = CGAffineTransform(translationX: 72, y: 0)
+                            UIView.animate(withDuration: 0.55,
+                                           delay: Double(i) * 0.07,
+                                           usingSpringWithDamping: 0.82,
+                                           initialSpringVelocity: 0.4,
+                                           options: [.allowUserInteraction, .beginFromCurrentState]) {
+                                view.alpha = 1
+                                view.transform = .identity
+                            }
+                        }
                     }
                 }
             }

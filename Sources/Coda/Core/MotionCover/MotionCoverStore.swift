@@ -504,114 +504,94 @@ struct MotionCoverFetcher: Sendable {
 // MARK: - Apple amp-api editorialVideo (direct)
 
 extension MotionCoverFetcher {
-    private static let ampTokenCache = AmpTokenCache()
-
-    actor AmpTokenCache {
-        var token: String?
-        var expiry = Date.distantPast
-        func get() -> String? { expiry > Date() ? token : nil }
-        func set(_ value: String, expiry: Date) { token = value; self.expiry = expiry }
-    }
-
     /// iTunes Search (multi-storefront) finds album IDs, then the web
     /// catalog API returns editorialVideo with only the anonymous web
     /// token. Far higher hit rate than scraping album pages: editions
     /// and other storefronts' releases are all candidates.
     func appleAmpArtwork(_ track: Track) async throws -> MotionCoverMatcher.Outcome? {
         guard let artist = track.artists.first?.name, !artist.isEmpty,
-              !track.album.name.isEmpty, let token = await ampWebToken() else { return nil }
+              !track.album.name.isEmpty else { return nil }
+        // Optional lookup: never add to an amp-api rate-limit pile-up.
+        if await AppleCatalogClient.shared.isCoolingDown { return nil }
         let baseAlbum = track.album.name.replacingOccurrences(
             of: #"(?i)\s*[-–(\[]\s*(deluxe|single|ep|remaster(ed)?|explicit).*$"#,
             with: "", options: .regularExpression)
 
-        // Round 1: album search across 4 storefronts concurrently (not 6 serial round-trips).
+        // Round 1: album search across storefronts, serially (see below).
         var candidates: [(id: Int, storefront: String)] = []
         var seen = Set<String>()
         func add(_ id: Int, _ country: String) {
             let code = country.lowercased()
             if seen.insert("\(code)-\(id)").inserted { candidates.append((id, code)) }
         }
-        await withTaskGroup(of: (String, [[String: Any]]).self) { group in
-            for country in ["CN", "US", "HK", "TW"] {
-                group.addTask { (country, await self.itunesSearch(term: "\(artist) \(track.album.name)", entity: "album", country: country)) }
+        // Serial storefronts, stop early: four parallel searches plus
+        // eight parallel amp-api fetches was exactly the burst shape
+        // that trips Apple's per-account 429 (and starves the AM
+        // plugin sharing the quota).
+        var storefrontsWithCandidates = 0
+        for country in ["CN", "US", "HK", "TW"] {
+            if Task.isCancelled || storefrontsWithCandidates >= 2 { break }
+            let before = candidates.count
+            let items = await itunesSearch(term: "\(artist) \(track.album.name)", entity: "album", country: country)
+            for item in items {
+                guard let id = (item["collectionId"] as? NSNumber)?.intValue,
+                      Self.sameName(item["collectionName"] as? String ?? "", track.album.name),
+                      Self.sameName(item["artistName"] as? String ?? "", artist)
+                else { continue }
+                add(id, country)
             }
-            for await (country, items) in group {
+            if candidates.count > before { storefrontsWithCandidates += 1 }
+        }
+
+        // Round 2 (single/EP editions): reverse lookup via song in parallel.
+        if candidates.isEmpty {
+            for (country, albumTerm) in [("CN", track.album.name), ("US", track.album.name), ("HK", baseAlbum), ("TW", baseAlbum)] {
+                if Task.isCancelled || !candidates.isEmpty { break }
+                let items = await itunesSearch(term: "\(artist) \(albumTerm)", entity: "song", country: country)
                 for item in items {
                     guard let id = (item["collectionId"] as? NSNumber)?.intValue,
-                          Self.sameName(item["collectionName"] as? String ?? "", track.album.name),
+                          Self.sameName(item["trackName"] as? String ?? "", track.name),
                           Self.sameName(item["artistName"] as? String ?? "", artist)
                     else { continue }
                     add(id, country)
                 }
             }
         }
-
-        // Round 2 (single/EP editions): reverse lookup via song in parallel.
-        if candidates.isEmpty {
-            await withTaskGroup(of: (String, [[String: Any]]).self) { group in
-                for (country, albumTerm) in [("CN", track.album.name), ("US", track.album.name), ("HK", baseAlbum), ("TW", baseAlbum)] {
-                    group.addTask { (country, await self.itunesSearch(term: "\(artist) \(albumTerm)", entity: "song", country: country)) }
-                }
-                for await (country, items) in group {
-                    for item in items {
-                        guard let id = (item["collectionId"] as? NSNumber)?.intValue,
-                              Self.sameName(item["trackName"] as? String ?? "", track.name),
-                              Self.sameName(item["artistName"] as? String ?? "", artist)
-                        else { continue }
-                        add(id, country)
-                    }
-                }
-            }
-        }
         guard !candidates.isEmpty else { return nil }
 
-        // Fetch editorialVideo for up to 8 album/storefront pairs concurrently; first hit wins.
-        let slice = Array(candidates.prefix(8))
-        return await withTaskGroup(of: MotionCoverMatcher.Outcome?.self) { group in
-            for candidate in slice {
-                group.addTask {
-                    guard let url = URL(string: "https://amp-api.music.apple.com/v1/catalog/\(candidate.storefront)/albums/\(candidate.id)?extend=editorialVideo")
-                    else { return nil }
-                    var request = URLRequest(url: url, timeoutInterval: 7)
-                    request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                    request.setValue("https://music.apple.com", forHTTPHeaderField: "Origin")
-                    request.setValue("https://music.apple.com/", forHTTPHeaderField: "Referer")
-                    guard let (data, response) = try? await self.session.data(for: request),
-                          (response as? HTTPURLResponse)?.statusCode == 200,
-                          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let first = (json["data"] as? [[String: Any]])?.first,
-                          let attributes = first["attributes"] as? [String: Any],
-                          let editorial = attributes["editorialVideo"] as? [String: Any]
-                    else { return nil }
-                    func video(_ keys: [String]) -> URL? {
-                        for key in keys {
-                            if let text = (editorial[key] as? [String: Any])?["video"] as? String,
-                               let url = URL(string: text), url.scheme == "https" { return url }
-                        }
-                        return nil
-                    }
-                    var tall = video(["motionTallVideo3x4", "motionDetailTall"])
-                    var square = video(["motionSquareVideo1x1", "motionDetailSquare"])
-                    if tall == nil && square == nil {
-                        for (key, value) in editorial {
-                            guard let text = (value as? [String: Any])?["video"] as? String,
-                                  let url = URL(string: text), url.scheme == "https" else { continue }
-                            if key.lowercased().contains("tall") { tall = tall ?? url }
-                            else { square = square ?? url }
-                        }
-                    }
-                    guard tall != nil || square != nil else { return nil }
-                    return .video(albumID: "\(candidate.id)", tall: tall, square: square) as MotionCoverMatcher.Outcome
+        // Serial through the shared amp-api gate, first hit wins —
+        // never eight concurrent editorialVideo fetches again.
+        for candidate in candidates.prefix(6) {
+            if Task.isCancelled { return nil }
+            guard let json = await AppleCatalogClient.shared.get(
+                path: "/v1/catalog/\(candidate.storefront)/albums/\(candidate.id)",
+                query: [URLQueryItem(name: "extend", value: "editorialVideo")]),
+                  let first = (json["data"] as? [[String: Any]])?.first,
+                  let attributes = first["attributes"] as? [String: Any],
+                  let editorial = attributes["editorialVideo"] as? [String: Any]
+            else { continue }
+            func video(_ keys: [String]) -> URL? {
+                for key in keys {
+                    if let text = (editorial[key] as? [String: Any])?["video"] as? String,
+                       let url = URL(string: text), url.scheme == "https" { return url }
+                }
+                return nil
+            }
+            var tall = video(["motionTallVideo3x4", "motionDetailTall"])
+            var square = video(["motionSquareVideo1x1", "motionDetailSquare"])
+            if tall == nil && square == nil {
+                for (key, value) in editorial {
+                    guard let text = (value as? [String: Any])?["video"] as? String,
+                          let url = URL(string: text), url.scheme == "https" else { continue }
+                    if key.lowercased().contains("tall") { tall = tall ?? url }
+                    else { square = square ?? url }
                 }
             }
-            for await outcome in group {
-                if case .video = outcome {
-                    group.cancelAll()
-                    return outcome
-                }
+            if tall != nil || square != nil {
+                return .video(albumID: "\(candidate.id)", tall: tall, square: square)
             }
-            return nil
         }
+        return nil
     }
 
     private func itunesSearch(term: String, entity: String, country: String) async -> [[String: Any]] {
@@ -637,50 +617,4 @@ extension MotionCoverFetcher {
         return json["results"] as? [[String: Any]] ?? []
     }
 
-    private func ampWebToken() async -> String? {
-        if let cached = await Self.ampTokenCache.get() { return cached }
-        guard let pageURL = URL(string: "https://music.apple.com/us/browse"),
-              let (pageData, _) = try? await session.data(from: pageURL),
-              let page = String(data: pageData, encoding: .utf8),
-              let scriptPath = Self.firstRegexMatch(in: page, pattern: "/assets/index~[^\"']+\\.js"),
-              let scriptURL = URL(string: "https://music.apple.com" + scriptPath),
-              let (scriptData, _) = try? await session.data(from: scriptURL),
-              let script = String(data: scriptData, encoding: .utf8)
-        else { return nil }
-        for token in Self.allRegexMatches(in: script,
-                                          pattern: "eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+") {
-            let parts = token.split(separator: ".")
-            guard parts.count == 3,
-                  let header = Self.decodeJWTSegment(String(parts[0])),
-                  header["kid"] as? String == "WebPlayKid" else { continue }
-            var expiry = Date().addingTimeInterval(3600)
-            if let payload = Self.decodeJWTSegment(String(parts[1])),
-               let exp = payload["exp"] as? TimeInterval {
-                expiry = Date(timeIntervalSince1970: exp - 3600)
-            }
-            await Self.ampTokenCache.set(token, expiry: expiry)
-            return token
-        }
-        return nil
-    }
-
-    private static func firstRegexMatch(in text: String, pattern: String) -> String? {
-        allRegexMatches(in: text, pattern: pattern).first
-    }
-
-    private static func allRegexMatches(in text: String, pattern: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
-        let range = NSRange(text.startIndex..., in: text)
-        return regex.matches(in: text, range: range).compactMap {
-            Range($0.range, in: text).map { String(text[$0]) }
-        }
-    }
-
-    private static func decodeJWTSegment(_ part: String) -> [String: Any]? {
-        var base64 = part.replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        while base64.count % 4 != 0 { base64 += "=" }
-        guard let data = Data(base64Encoded: base64) else { return nil }
-        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    }
 }

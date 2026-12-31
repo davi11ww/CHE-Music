@@ -87,6 +87,7 @@ struct NowPlayingView: View {
     @Environment(\.accessibilityVoiceOverEnabled) private var playerVoiceOverEnabled
     @State private var showSelfieSing = false
     @State private var showVocalCapsule = false
+    @State private var showTranslationMenu = false
     @State private var ktvRailShown = false
     @State private var ambientDrift = false
     #endif
@@ -953,6 +954,18 @@ struct NowPlayingView: View {
                 // it (they used to linger over the artwork), and they
                 // spring back on return to the lyrics.
                 let floatersHidden = portraitControlsCollapsed || showsArtwork
+                if showTranslationMenu && !floatersHidden {
+                    // Tap anywhere else closes the glass menu.
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(reducePlayerMotion ? nil
+                                : .spring(response: 0.30, dampingFraction: 0.84)) {
+                                showTranslationMenu = false
+                            }
+                        }
+                        .accessibilityHidden(true)
+                }
                 // Translation circle, bottom-left above the progress
                 // bar, mirroring the mic stack on the right.
                 lyricsTranslationCircleButton
@@ -1018,7 +1031,7 @@ struct NowPlayingView: View {
         }
         .onAppear { portraitArtworkWasShown = showsArtwork }
         .onChange(of: showsArtwork) { expanded in
-            if expanded { showVocalCapsule = false }
+            if expanded { showTranslationMenu = false }
             portraitArtworkWasShown = expanded
             registerPortraitControlsActivity()
             if !expanded { portraitPageBehindArtwork = contentPage }
@@ -1620,24 +1633,13 @@ struct NowPlayingView: View {
             // and the AM vocal capsule springs out above it; same state as
             // the … menu's 降低人声. KTV already carries its own capsule.
             if !isKTVLyrics {
-                if showVocalCapsule {
-                    // The bare bar only — no frame, no label.
-                    VocalLevelCapsule(height: 150)
-                        .environmentObject(player)
-                        .transition(.scale(scale: 0.6, anchor: .bottom)
-                            .combined(with: .opacity)
-                            .combined(with: .offset(y: 18)))
-                }
-                iPadPanelButton("music.mic", label: "伴唱人声调节",
-                                selected: showVocalCapsule || player.vocalLevel < 0.999) {
-                    withAnimation(reducePlayerMotion ? nil
-                        : .spring(response: 0.42, dampingFraction: 0.78)) {
-                        showVocalCapsule.toggle()
-                    }
+                // One persistent glass shape: the mic circle stretches
+                // into the vocal capsule and shrinks back (AM Sing /
+                // Primuse morph), anchored at its bottom edge.
+                VocalMorphControl(expanded: $showVocalCapsule) {
                     registerPortraitControlsActivity()
                 }
-                .accessibilityValue(showVocalCapsule ? "已展开" : "已收起")
-                .accessibilityIdentifier("lyricsVocalButton")
+                .environmentObject(player)
             }
             #endif
             // Translation lives in its own bottom-left circle, as in
@@ -1657,6 +1659,7 @@ struct NowPlayingView: View {
                    value: showVocalCapsule)
         #if os(iOS)
         .onChange(of: portraitControlsCollapsed) { collapsed in
+            if collapsed { showTranslationMenu = false }
             if collapsed, showVocalCapsule {
                 withAnimation(reducePlayerMotion ? nil
                     : .spring(response: 0.38, dampingFraction: 0.85)) {
@@ -1778,45 +1781,103 @@ struct NowPlayingView: View {
     @ViewBuilder
     private var lyricsTranslationCircleButton: some View {
         if hasLyricsTranslation {
-            Menu {
-                if hasLyricsRomaji {
-                    Button {
-                        settings.lyricsAnnotation = settings.lyricsAnnotation == .romaji ? .off : .romaji
-                        registerPortraitControlsActivity()
-                    } label: {
-                        Label(settings.lyricsAnnotation == .romaji ? "隐藏发音" : "显示发音",
-                              systemImage: settings.lyricsAnnotation == .romaji ? "checkmark" : "textformat.abc")
-                    }
+            ZStack(alignment: .bottomLeading) {
+                if showTranslationMenu {
+                    translationGlassMenu
+                        .offset(y: -54)
+                        .transition(.scale(scale: 0.55, anchor: .bottomLeading)
+                            .combined(with: .opacity)
+                            .combined(with: .offset(y: 10)))
+                        .zIndex(1)
                 }
                 Button {
-                    settings.showLyricsTranslation.toggle()
+                    withAnimation(reducePlayerMotion ? nil
+                        : .spring(response: 0.34, dampingFraction: 0.78)) {
+                        showTranslationMenu.toggle()
+                    }
                     registerPortraitControlsActivity()
                 } label: {
-                    Label(settings.showLyricsTranslation ? "隐藏翻译" : "显示翻译",
-                          systemImage: settings.showLyricsTranslation ? "checkmark" : "translate")
+                    Image("LyricsLanguages")
+                        .renderingMode(.template)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 26, height: 19)
+                        .foregroundStyle(.white.opacity(
+                            settings.showLyricsTranslation || showTranslationMenu ? 1 : 0.6))
+                        .frame(width: 44, height: 44)
+                        .background {
+                            Circle().fill(.white.opacity(
+                                settings.showLyricsTranslation || showTranslationMenu ? 0.30 : 0.14))
+                        }
+                        .contentShape(Circle())
                 }
-            } label: {
-                Image("LyricsLanguages")
-                    .renderingMode(.template)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 26, height: 19)
-                    .foregroundStyle(.white.opacity(settings.showLyricsTranslation ? 1 : 0.6))
-                    .frame(width: 44, height: 44)
-                    .background {
-                        Circle().fill(.white.opacity(settings.showLyricsTranslation ? 0.28 : 0.14))
-                    }
-                    .contentShape(Circle())
+                .buttonStyle(.pressable)
+                .animation(reducePlayerMotion ? nil : .spring(response: 0.34, dampingFraction: 0.78),
+                           value: settings.showLyricsTranslation)
+                .accessibilityLabel("歌词翻译")
+                .accessibilityValue(showTranslationMenu ? "菜单已展开"
+                    : settings.showLyricsTranslation ? "已显示" : "已隐藏")
+                .accessibilityHint("展开翻译菜单")
+                .accessibilityIdentifier("iPadLyricsTranslationButton")
             }
-            .buttonStyle(.pressable)
-            .menuIndicator(.hidden)
-            .animation(reducePlayerMotion ? nil : .spring(response: 0.38, dampingFraction: 0.82),
-                       value: settings.showLyricsTranslation)
-            .accessibilityLabel("歌词翻译")
-            .accessibilityValue(settings.showLyricsTranslation ? "已显示" : "已隐藏")
-            .accessibilityHint("切换歌词翻译的显示")
-            .accessibilityIdentifier("iPadLyricsTranslationButton")
+            .animation(reducePlayerMotion ? nil : .spring(response: 0.34, dampingFraction: 0.78),
+                       value: showTranslationMenu)
         }
+    }
+
+    /// AM's translation menu: a glass card that grows out of the
+    /// bottom-left circle (same spring as the sing capsule), rows for
+    /// 发音 / 翻译 with a check on the active one. Not a system Menu.
+    private var translationGlassMenu: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if hasLyricsRomaji {
+                translationMenuRow(
+                    title: settings.lyricsAnnotation == .romaji ? "隐藏发音" : "显示发音",
+                    active: settings.lyricsAnnotation == .romaji) {
+                    settings.lyricsAnnotation = settings.lyricsAnnotation == .romaji ? .off : .romaji
+                }
+                Divider().overlay(Color.white.opacity(0.18)).padding(.leading, 16)
+            }
+            translationMenuRow(
+                title: settings.showLyricsTranslation ? "隐藏翻译" : "显示翻译",
+                active: settings.showLyricsTranslation) {
+                settings.showLyricsTranslation.toggle()
+            }
+        }
+        .frame(width: 196)
+        .compatGlass(interactive: true, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .shadow(color: .black.opacity(0.32), radius: 16, y: 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("lyricsTranslationGlassMenu")
+    }
+
+    private func translationMenuRow(title: String, active: Bool,
+                                    action: @escaping () -> Void) -> some View {
+        Button {
+            action()
+            registerPortraitControlsActivity()
+            withAnimation(reducePlayerMotion ? nil
+                : .spring(response: 0.30, dampingFraction: 0.84)) {
+                showTranslationMenu = false
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Text(title)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.white)
+                Spacer()
+                if active {
+                    Image(systemName: "checkmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.white)
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 50)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.pressable)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     private var hasLyricsRomaji: Bool {

@@ -1177,29 +1177,26 @@ enum MusicVideoLookup {
     static func appleMVPreviews(title: String, artist: String) async -> [MVStreamCandidate] {
         let asciiRatio = Double(artist.unicodeScalars.filter { $0.isASCII }.count) / Double(max(artist.unicodeScalars.count, 1))
         let storefronts = asciiRatio > 0.9 ? ["us", "cn"] : ["cn", "us"]
-        return await withTaskGroup(of: [MVStreamCandidate].self) { group in
-            for sf in storefronts {
-                group.addTask {
-                    guard let json = await AppleCatalogClient.shared.get(
-                        path: "/v1/catalog/\(sf)/search",
-                        query: [
-                            URLQueryItem(name: "term", value: "\(artist) \(title)"),
-                            URLQueryItem(name: "types", value: "music-videos"),
-                            URLQueryItem(name: "limit", value: "6"),
-                        ]
-                    ) else { return [] }
-                    return MVStreamCatalog.parseAppleMVPreviews(json: json, title: title, artist: artist).map { c in
-                        MVStreamCandidate(url: c.url, isHLS: c.isHLS, source: c.source, qualityLabel: "官方预览片段",
-                                          hasAudio: c.hasAudio, isPreview: true, referer: nil, expiresAt: c.expiresAt)
-                    }
-                }
+        // Serial through the shared amp-api gate, first hit wins: two
+        // parallel storefront searches per song was part of the burst
+        // shape tripping Apple's 429 for the AM plugin.
+        for sf in storefronts {
+            if Task.isCancelled { return [] }
+            guard let json = await AppleCatalogClient.shared.get(
+                path: "/v1/catalog/\(sf)/search",
+                query: [
+                    URLQueryItem(name: "term", value: "\(artist) \(title)"),
+                    URLQueryItem(name: "types", value: "music-videos"),
+                    URLQueryItem(name: "limit", value: "6"),
+                ]
+            ) else { continue }
+            let found = MVStreamCatalog.parseAppleMVPreviews(json: json, title: title, artist: artist).map { c in
+                MVStreamCandidate(url: c.url, isHLS: c.isHLS, source: c.source, qualityLabel: "官方预览片段",
+                                  hasAudio: c.hasAudio, isPreview: true, referer: nil, expiresAt: c.expiresAt)
             }
-            var out: [MVStreamCandidate] = []
-            for await part in group {
-                for c in part where !out.contains(where: { $0.url == c.url }) { out.append(c) }
-            }
-            return out
+            if !found.isEmpty { return found }
         }
+        return []
     }
 
     // MARK: - YouTube best-effort fallback (5s budget, only when no full MV found)
