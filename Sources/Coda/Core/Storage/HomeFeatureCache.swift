@@ -14,11 +14,61 @@ struct CachedHomeFeatureSnapshot: Codable {
         let subtitle: String?
         let coverURL: String?
     }
+    /// 「新发现」板块的展示快照：只保存已经从平台接口真实拿到的歌/专辑/现场录音，
+    /// 不含任何编造条目、播放 URL 或播放量。AlbumSummary 只实现 Decodable，
+    /// 这里保存展示所需的最小字段并在读取时重建同一个 AlbumSummary。
+    struct Discover: Codable {
+        struct Album: Codable {
+            let id: Int
+            let name: String
+            let picUrl: String?
+            let artistName: String
+            let publishTime: Int
+            let size: Int
+            let subType: String?
+            let alias: [String]
+
+            init(_ album: AlbumSummary) {
+                id = album.id
+                name = album.name
+                picUrl = album.picUrl
+                artistName = album.artistName
+                publishTime = album.publishTime
+                size = album.size
+                subType = album.subType
+                alias = album.alias
+            }
+
+            var summary: AlbumSummary {
+                AlbumSummary(id: id, name: name, picUrl: picUrl, artistName: artistName,
+                             publishTime: publishTime, size: size, subType: subType, alias: alias)
+            }
+        }
+        var songs: [Track]
+        var albums: [Album]
+        var liveTracks: [Track]
+        /// 以下为「新发现」主动接口补充字段；Optional 让旧快照解码不丢。
+        var liveAlbums: [Album]? = nil
+        var livePlaylists: [PlaylistSummary]? = nil
+        var interviews: [PlaylistSummary]? = nil
+        var savedAt: Date
+    }
     var daily: [Track]
     var radars: [Radar]
     /// 歌单 slot 的 rawValue → 该 slot 的歌单（只存非空的 playlist slot）。
     var playlists: [String: [PlaylistSummary]]
     var savedAt: Date
+    /// 旧版快照没有这个字段；Optional 让解码自动走 decodeIfPresent，旧缓存不丢。
+    var discover: Discover? = nil
+
+    init(daily: [Track], radars: [Radar], playlists: [String: [PlaylistSummary]],
+         savedAt: Date, discover: Discover? = nil) {
+        self.daily = daily
+        self.radars = radars
+        self.playlists = playlists
+        self.savedAt = savedAt
+        self.discover = discover
+    }
 }
 
 enum HomeFeatureCache {
@@ -72,7 +122,7 @@ enum HomeFeatureCache {
             let count = loaded.count
             Task { @MainActor in
                 DiagFlags.mark("home.cache.preload snapshots=\(count)")
-                AggregateHomeModel.shared.refreshCachedFeatureSeeds()
+                AggregateHomeModel.shared.cachePreloadDidFinish()
             }
         }
     }
@@ -88,6 +138,9 @@ enum HomeFeatureCache {
             return decoded
         }
     }
+
+    /// 预加载（磁盘读 + 解码）是否已经有结果；空文件也会把 memory 置为 `[:]`。
+    static var isLoaded: Bool { lock.withLock { memory != nil } }
 
     /// 主线程只读内存；预加载完成前返回 nil（不会阻塞/读盘）。
     static func snapshot(provider: MusicProvider, userID: String) -> CachedHomeFeatureSnapshot? {
@@ -106,23 +159,78 @@ enum HomeFeatureCache {
         }
     }
 
+    /// 内存中已有「新发现」展示快照的账号键（实时数据就绪前先摆上次真实卡片）。
+    static func discoverSlices() -> [(provider: MusicProvider, userID: String, discover: CachedHomeFeatureSnapshot.Discover)] {
+        let entries: [(String, CachedHomeFeatureSnapshot)] = lock.withLock {
+            (memory ?? [:]).map { ($0.key, $0.value) }
+        }
+        return entries.compactMap { raw, snapshot in
+            guard let separator = raw.firstIndex(of: ":") else { return nil }
+            let providerRaw = String(raw[..<separator])
+            let userID = String(raw[raw.index(after: separator)...])
+            guard let provider = MusicProvider(rawValue: providerRaw), !userID.isEmpty,
+                  let discover = snapshot.discover else { return nil }
+            return (provider, userID, discover)
+        }
+    }
+
     static func save(provider: MusicProvider, userID: String, daily: [Track],
                      radars: [CachedHomeFeatureSnapshot.Radar],
                      playlists: [String: [PlaylistSummary]]) {
         guard !daily.isEmpty || !radars.isEmpty || !playlists.isEmpty else { return }
+        let cacheKey = key(provider: provider, userID: userID)
+        // 首页快照和「新发现」快照共用同一个文件与账号键；写回首页字段时
+        // 必须保留仍在 pending 或内存里的 discover，避免后写的一方抹掉对方。
+        // 读 existing、组装、写入 pending 必须在同一次持锁内完成：分开持锁时
+        // saveDiscover 可能在中间插入，随后这里用读到的旧 discover 覆盖掉它。
+        lock.lock()
+        let existingDiscover = pendingBatch[cacheKey]?.discover ?? memory?[cacheKey]?.discover
         let snapshot = CachedHomeFeatureSnapshot(
             daily: Array(daily.prefix(15)),
             radars: Array(radars.prefix(12)),
             playlists: playlists.mapValues { Array($0.prefix(15)) },
-            savedAt: Date())
-        let cacheKey = key(provider: provider, userID: userID)
-        lock.lock()
+            savedAt: Date(),
+            discover: existingDiscover)
         pendingBatch[cacheKey] = snapshot
         let shouldSchedule = !flushScheduled
         flushScheduled = true
         lock.unlock()
         guard shouldSchedule else { return }
-        saveQueue.asyncAfter(deadline: .now() + 0.8) { flushPending() }
+        saveQueue.asyncAfter(deadline: .now() + 0.25) { flushPending() }
+    }
+
+    /// 「新发现」成功拿到真实数据后，沿用同一个异步节流写盘队列保存展示快照。
+    static func saveDiscover(provider: MusicProvider, userID: String,
+                             songs: [Track], albums: [AlbumSummary], liveTracks: [Track],
+                             liveAlbums: [AlbumSummary] = [], livePlaylists: [PlaylistSummary] = [],
+                             interviews: [PlaylistSummary] = []) {
+        guard !songs.isEmpty || !albums.isEmpty || !liveTracks.isEmpty
+                || !liveAlbums.isEmpty || !livePlaylists.isEmpty || !interviews.isEmpty else { return }
+        // discover 只做冷启动首屏垫底，上限砍小：每类十来张足够首屏横滑，
+        // 其余靠主动接口补齐，不把整页加载更多结果都塞进磁盘快照。
+        let discover = CachedHomeFeatureSnapshot.Discover(
+            songs: Array(songs.prefix(12)),
+            albums: Array(albums.prefix(12).map { CachedHomeFeatureSnapshot.Discover.Album($0) }),
+            liveTracks: Array(liveTracks.prefix(10)),
+            liveAlbums: Array(liveAlbums.prefix(8).map { CachedHomeFeatureSnapshot.Discover.Album($0) }),
+            livePlaylists: Array(livePlaylists.prefix(8)),
+            interviews: Array(interviews.prefix(8)),
+            savedAt: Date())
+        let cacheKey = key(provider: provider, userID: userID)
+        lock.lock()
+        let existing = pendingBatch[cacheKey] ?? memory?[cacheKey]
+        let snapshot = CachedHomeFeatureSnapshot(
+            daily: existing?.daily ?? [],
+            radars: existing?.radars ?? [],
+            playlists: existing?.playlists ?? [:],
+            savedAt: Date(),
+            discover: discover)
+        pendingBatch[cacheKey] = snapshot
+        let shouldSchedule = !flushScheduled
+        flushScheduled = true
+        lock.unlock()
+        guard shouldSchedule else { return }
+        saveQueue.asyncAfter(deadline: .now() + 0.25) { flushPending() }
     }
 
     private static func flushPending() {
@@ -140,7 +248,14 @@ enum HomeFeatureCache {
             let keep = all.sorted { $0.value.savedAt > $1.value.savedAt }.prefix(16)
             all = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
         }
-        lock.withLock { memory = all }
+        // flush 期间可能有更新的 save 落进 pendingBatch：内存里叠上 pending，
+        // 避免 snapshot() 读到被这次 flush 回退的旧值（磁盘仍写本批，pending
+        // 由下一轮 flush 落盘）。
+        lock.withLock {
+            var merged = all
+            for (cacheKey, value) in pendingBatch { merged[cacheKey] = value }
+            memory = merged
+        }
         try? FileManager.default.createDirectory(
             at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(all) {
@@ -152,7 +267,7 @@ enum HomeFeatureCache {
             return true
         }
         if needsAnother {
-            saveQueue.asyncAfter(deadline: .now() + 0.3) { flushPending() }
+            saveQueue.asyncAfter(deadline: .now() + 0.2) { flushPending() }
         }
     }
 }

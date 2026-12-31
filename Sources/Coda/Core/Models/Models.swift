@@ -569,33 +569,6 @@ struct RecentSongPlayRecord: Decodable, Hashable, Identifiable {
 // MARK: - Formatting helpers
 
 enum Formatters {
-    private static var usesChineseUnits: Bool {
-        Locale.current.language.languageCode?.identifier == "zh"
-    }
-
-    static func playCount(_ count: Int) -> String {
-        if usesChineseUnits {
-            switch count {
-            case 100_000_000...:
-                return String(format: "%.1f亿", Double(count) / 100_000_000)
-            case 10_000...:
-                return String(format: "%.1f万", Double(count) / 10_000)
-            default:
-                return String(count)
-            }
-        }
-        switch count {
-        case 1_000_000_000...:
-            return String(format: "%.1fB", Double(count) / 1_000_000_000)
-        case 1_000_000...:
-            return String(format: "%.1fM", Double(count) / 1_000_000)
-        case 10_000...:
-            return String(format: "%.1fK", Double(count) / 1_000)
-        default:
-            return String(count)
-        }
-    }
-
     static func duration(_ seconds: TimeInterval) -> String {
         let total = Int(seconds.rounded())
         // The player's time labels redraw 30 times a second; avoid `String(format:)`.

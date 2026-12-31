@@ -32,6 +32,8 @@ struct ExploreShelves: View {
                     .pageSection(kind: "explore-hot-songs", estimatedHeight: 300)
             }
         }
+        // 分类/榜单分批到达时淡入，不让整页在异步回包那一帧重组蹦出。
+        .contentCrossfade(on: catalog.categories.map(\.id))
         .task(id: ExploreCatalog.providers) { await catalog.load() }
     }
 }

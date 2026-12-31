@@ -17,11 +17,18 @@ struct ReplaceableDestination<Content: View>: View {
     let destination: Destination
     @ViewBuilder let content: (Destination) -> Content
     @State private var replacement: Destination?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var reduced: Bool { reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled }
 
     var body: some View {
         let shown = replacement ?? destination
         content(shown)
             .id(shown)
+            // 切换音源平台时是同一页原地替换：短渐显 + 轻微归位，不留旧页/半透明层。
+            .transition(reduced ? .opacity : AppAnimation.Board.contentTransition)
+            .animation(reduced ? AppAnimation.Board.contentReducedAnimation
+                               : AppAnimation.Board.contentAnimation,
+                       value: shown)
             .environment(\.replaceDestination) { replacement = $0 }
     }
 }

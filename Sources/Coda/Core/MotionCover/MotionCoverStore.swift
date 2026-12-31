@@ -27,7 +27,9 @@ final class MotionCoverStore {
         var isEmpty: Bool { tall == nil && square == nil }
     }
 
-    enum Failure: Error { case badResponse, unusablePlaylist, tooLarge }
+    /// `unavailable`: no dynamic-cover source could answer (offline, no
+    /// login, WAF/rate-limit, token failure). Never a negative cache entry.
+    enum Failure: Error { case badResponse, unusablePlaylist, tooLarge, unavailable }
 
     nonisolated static let maximumBytes: Int64 = 300 * 1024 * 1024
     nonisolated static let maximumFileBytes: Int64 = 120 * 1024 * 1024
@@ -192,35 +194,137 @@ final class MotionCoverStore {
     /// already downloaded, otherwise remote URLs that pass a live probe (HLS
     /// `#EXTM3U` or MP4 byte-range 200/206). Playback starts on the remote URL
     /// immediately; a background task also persists the local cuts for lock
-    /// screen and next launch. Never returns a negative-cached "none" quickly
-    /// without asking the live catalog.
+    /// screen and next launch. Confirmed negatives and failure cooldowns are
+    /// honoured here too, so a song with no motion cover does not hit every
+    /// catalog again on every track change — but an unavailable lookup
+    /// (offline / no login / rate-limited) is only cooled down in memory,
+    /// never written as a "no motion cover" negative.
     func playableCandidates(for track: Track, excluding excluded: Set<URL> = []) async -> [URL] {
         let local = cached(for: track)
         if let local, !excluded.contains(local) { return [local] }
-        let album = Self.albumKey(track)
-        let remote = await fetcher.remoteVideoURLs(for: track)
-        let filtered = remote.filter { !excluded.contains($0) }
-        guard !filtered.isEmpty else {
-            if let local { return [local] }
+        guard let album = Self.albumKey(track) else { return [] }
+        let song = Self.songKey(track, album: album)
+        if isCurrent(entries[album]) || isCurrent(entries[song]) { return [] }
+        if let failed = failures[song], now().timeIntervalSince(failed) < Self.failureLifetime { return [] }
+
+        let lookup = await fetcher.remoteLookup(for: track, excluding: excluded)
+        guard let albumID = lookup.albumID else {
+            switch lookup.negative {
+            case .noVideo:
+                // A matched release definitively has no motion artwork.
+                if entries[album]?.file == nil, entries[album]?.squareFile == nil {
+                    entries[album] = Entry(file: nil, variantsChecked: true,
+                                           matched: true, checkedAt: now())
+                    save()
+                }
+            case .unmatched:
+                // Catalogs answered; no release matched this song.
+                if entries[song]?.file == nil, entries[song]?.squareFile == nil {
+                    entries[song] = Entry(file: nil, matched: false, checkedAt: now())
+                    save()
+                }
+            default:
+                // No negative classification: either every found URL was
+                // excluded by the caller (nothing to remember) or no
+                // source was reachable (unavailable: cool down briefly,
+                // in memory only, so being offline is never cached as
+                // "no cover").
+                if lookup.negative == nil, !lookup.sawExcludedVideo {
+                    failures[song] = now()
+                }
+            }
             return []
         }
-        let verified = await fetcher.probeVideoURLs(Array(filtered.prefix(6)))
+        // Tall first for the in-app header, square as its fallback; the
+        // identity of each cut is kept alongside for the local persist.
+        let urls = [lookup.tall, lookup.square].compactMap { $0 }
+            .filter { !excluded.contains($0) }
+        guard !urls.isEmpty else { return [] }
+        let verified = await fetcher.probeVideoURLs(Array(urls.prefix(6)))
         if !verified.isEmpty {
             RunLog.info(.playback, "动态封面在线流式候选就绪 \(verified.count) 个（首候选 \(verified[0].host ?? "")）")
-            // Persist local files in the background for lock screen & next cold start.
-            if album != nil {
-                let store = self
-                Task { @MainActor in
-                    _ = await store.videos(for: track)
-                }
+            failures[song] = nil
+            // Persist the already-found streams locally in the background;
+            // do not run a second catalog search through videos(for:).
+            // Only probe-verified cuts are persisted, each under its own
+            // tall/square identity — never by position in `verified`,
+            // whose first element is the square cut when the tall probe
+            // failed.
+            let verifiedSet = Set(verified)
+            let tall = lookup.tall.flatMap { url -> URL? in
+                verifiedSet.contains(url) && !excluded.contains(url) ? url : nil
+            }
+            let square = lookup.square.flatMap { url -> URL? in
+                verifiedSet.contains(url) && !excluded.contains(url) ? url : nil
+            }
+            let store = self
+            Task { @MainActor in
+                await store.persistStreamingVideos(album: album, albumID: albumID,
+                                                   tall: tall, square: square)
             }
             return verified
         }
-        if let local { return [local] }
         // Probe failed for every URL (e.g. flaky network): still give AVPlayer the
-        // first Apple/m8tec remote URLs to try directly — AVPlayer's own HLS stack
-        // is often more resilient than a short probe.
-        return Array(filtered.prefix(2))
+        // first remote URLs to try directly — AVPlayer's own HLS stack
+        // is often more resilient than a short probe. Nothing is persisted
+        // or negative-cached on a probe failure.
+        return Array(urls.prefix(2))
+    }
+
+    /// Downloads the streaming cuts that were already found and verified,
+    /// labelled by the cut each URL actually is. A cut that fails to
+    /// download leaves `variantsChecked` unset so a later lookup can fill
+    /// it in, and never starts a failure cooldown: the stream itself
+    /// worked, so the next play must be allowed to stream again.
+    private func persistStreamingVideos(album: String, albumID: String,
+                                        tall: URL?, square: URL?) async {
+        let started = generation
+        var names: [String] = []
+        var tallFile: String?
+        var squareFile: String?
+        if let tall {
+            let name = "\(albumID).mp4"
+            if let saved = try? await download(tall, named: name) {
+                tallFile = saved.lastPathComponent
+                names.append(name)
+            }
+        }
+        if let square {
+            let name = "\(albumID)-square.mp4"
+            if let saved = try? await download(square, named: name) {
+                squareFile = saved.lastPathComponent
+                names.append(name)
+            }
+        }
+        guard tallFile != nil || squareFile != nil else {
+            RunLog.warning(.playback, "动态封面流式回写失败，保留在线播放")
+            return
+        }
+        // Cleared meanwhile: leave nothing behind.
+        guard generation == started else {
+            for name in names {
+                try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+            }
+            return
+        }
+        // Keep a cut downloaded earlier that this lookup did not replace.
+        let existing = entries[album]
+        func kept(_ file: String?) -> String? {
+            guard let file,
+                  FileManager.default.fileExists(atPath: directory.appendingPathComponent(file).path)
+            else { return nil }
+            return file
+        }
+        let mergedTall = tallFile ?? kept(existing?.file)
+        let mergedSquare = squareFile ?? kept(existing?.squareFile)
+        let everyKnownCutSaved = (tall == nil || tallFile != nil)
+            && (square == nil || squareFile != nil)
+        entries[album] = Entry(file: mergedTall, squareFile: mergedSquare,
+                               variantsChecked: existing?.variantsChecked == true || everyKnownCutSaved,
+                               matched: true, checkedAt: now())
+        trim(keeping: Set(names + [mergedTall, mergedSquare].compactMap { $0 }))
+        save()
+        RunLog.info(.playback, "动态封面已缓存到本地（流式回写）")
     }
 
     func clear() {
@@ -287,27 +391,86 @@ struct MotionCoverFetcher: Sendable {
         return URLSession(configuration: configuration)
     }()
 
-    func find(_ track: Track) async throws -> MotionCoverMatcher.Outcome {
-        // Race all sources concurrently instead of waiting for a slow web HTML
-        // scrape (up to 15s) before trying amp-api. First `.video` wins.
-        let first = await raceVideoOutcomes(track)
-        if let first { return first }
-        return .unmatched
+    /// The classified result of asking every dynamic-cover source.
+    /// Exactly one of these holds:
+    /// - `albumID != nil`: a verified video, with its tall/square cuts
+    ///   identified (either may be absent, never both);
+    /// - `negative == .noVideo`: a matched release has no motion artwork;
+    /// - `negative == .unmatched`: sources answered, no release matched;
+    /// - all nil: unavailable — no source could answer (offline, missing
+    ///   login, WAF, token/rate-limit failure). This must never be cached
+    ///   as a negative; callers only cool down briefly in memory.
+    /// `sawExcludedVideo` separates "found, but the caller excluded every
+    /// URL" from unavailable, so it starts no cooldown either.
+    struct RemoteLookup: Sendable {
+        var albumID: String?
+        var tall: URL?
+        var square: URL?
+        var negative: MotionCoverMatcher.Outcome?
+        var sawExcludedVideo = false
+
+        var urls: [URL] { [tall, square].compactMap { $0 } }
     }
 
-    func remoteVideoURLs(for track: Track) async -> [URL] {
-        async let apple = try? appleAmpArtwork(track)
-        async let m8 = try? m8tecArtwork(track)
-        async let ne = try? neteaseDynamicCover(track)
-        var ordered: [URL] = []
-        var seen = Set<URL>()
-        for outcome in await [apple, m8, ne] {
-            guard case .video(_, let tall, let square) = outcome else { continue }
-            for url in [tall, square].compactMap({ $0 }) where seen.insert(url).inserted {
-                ordered.append(url)
-            }
+    func find(_ track: Track) async throws -> MotionCoverMatcher.Outcome {
+        let lookup = await remoteLookup(for: track)
+        if let albumID = lookup.albumID {
+            return .video(albumID: albumID, tall: lookup.tall, square: lookup.square)
         }
-        return ordered
+        if let negative = lookup.negative { return negative }
+        // All sources returned nil: unavailable, not a confirmed miss.
+        throw MotionCoverStore.Failure.unavailable
+    }
+
+    /// Races all sources; first usable `.video` wins and cancels the rest.
+    /// Without a video, the strongest classification wins: `.noVideo`
+    /// (a matched release proved there is no artwork) over `.unmatched`
+    /// (sources answered, nothing matched) over unavailable (every source
+    /// returned nil/threw — e.g. NetEase without a login cookie, Apple
+    /// cooling down after a 429, or the network being down).
+    func remoteLookup(for track: Track, excluding excluded: Set<URL> = []) async -> RemoteLookup {
+        await withTaskGroup(of: MotionCoverMatcher.Outcome?.self,
+                            returning: RemoteLookup.self) { group in
+            group.addTask { try? await self.appleAmpArtwork(track) }
+            group.addTask { try? await self.m8tecArtwork(track) }
+            group.addTask { try? await self.neteaseDynamicCover(track) }
+            group.addTask {
+                let matcher = MotionCoverMatcher(
+                    searchPage: { term in try await self.page("search", query: [URLQueryItem(name: "term", value: term)]) },
+                    albumPage: { id in try await self.page("album/\(id)") }
+                )
+                return try? await matcher.find(track)
+            }
+            var noVideo = false
+            var unmatched = false
+            var sawExcludedVideo = false
+            for await outcome in group {
+                guard let outcome else { continue }
+                switch outcome {
+                case .video(let albumID, let tall, let square):
+                    let usable = [tall, square].compactMap { $0 }
+                        .contains { !excluded.contains($0) }
+                    guard usable else {
+                        sawExcludedVideo = true
+                        continue
+                    }
+                    group.cancelAll()
+                    return RemoteLookup(albumID: albumID, tall: tall, square: square)
+                case .noVideo:
+                    noVideo = true
+                case .unmatched:
+                    unmatched = true
+                }
+            }
+            if noVideo { return RemoteLookup(negative: .noVideo, sawExcludedVideo: sawExcludedVideo) }
+            if unmatched { return RemoteLookup(negative: .unmatched, sawExcludedVideo: sawExcludedVideo) }
+            return RemoteLookup(sawExcludedVideo: sawExcludedVideo)
+        }
+    }
+
+    /// URL-only helper over the classified lookup.
+    func remoteVideoURLs(for track: Track) async -> [URL] {
+        await remoteLookup(for: track).urls
     }
 
     func probeVideoURLs(_ urls: [URL]) async -> [URL] {
@@ -338,31 +501,6 @@ struct MotionCoverFetcher: Sendable {
               !data.isEmpty else { return false }
         let type = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
         return !type.contains("text/html")
-    }
-
-    private func raceVideoOutcomes(_ track: Track) async -> MotionCoverMatcher.Outcome? {
-        await withTaskGroup(of: MotionCoverMatcher.Outcome?.self) { group in
-            group.addTask { try? await self.appleAmpArtwork(track) }
-            group.addTask { try? await self.m8tecArtwork(track) }
-            group.addTask { try? await self.neteaseDynamicCover(track) }
-            group.addTask {
-                let matcher = MotionCoverMatcher(
-                    searchPage: { term in try await self.page("search", query: [URLQueryItem(name: "term", value: term)]) },
-                    albumPage: { id in try await self.page("album/\(id)") }
-                )
-                return try? await matcher.find(track)
-            }
-            var fallback: MotionCoverMatcher.Outcome?
-            for await outcome in group {
-                guard let outcome else { continue }
-                if case .video = outcome {
-                    group.cancelAll()
-                    return outcome
-                }
-                if fallback == nil { fallback = outcome }
-            }
-            return fallback
-        }
     }
 
     /// the caller then keeps the still cover.
@@ -504,72 +642,161 @@ struct MotionCoverFetcher: Sendable {
 // MARK: - Apple amp-api editorialVideo (direct)
 
 extension MotionCoverFetcher {
-    /// iTunes Search (multi-storefront) finds album IDs, then the web
-    /// catalog API returns editorialVideo with only the anonymous web
-    /// token. Far higher hit rate than scraping album pages: editions
-    /// and other storefronts' releases are all candidates.
+    /// iTunes Search finds song/album candidates across storefronts; every
+    /// hit is strictly verified before its album's `editorialVideo` is
+    /// fetched: song hits on title + artist + album + duration with the
+    /// shared `RecordingMatcher`, album hits by proving the recording is
+    /// on the release's track list at the right length. Loose name
+    /// similarity (`sameName`) is not enough here — the wrong release's
+    /// motion cover is worse than none.
+    ///
+    /// Everything is serial with early stops, never a concurrent fan-out:
+    /// storefront searches run one at a time and stop once two storefronts
+    /// yielded candidates, and `editorialVideo` fetches go one at a time
+    /// through `AppleCatalogClient`'s shared gate (strictly serial, at
+    /// least 800ms apart), skipping entirely while it is cooling down
+    /// after a 429. Parallel searches plus parallel amp-api fetches was
+    /// exactly the burst shape that trips Apple's per-account limit and
+    /// starves the AM plugin sharing the quota.
+    ///
+    /// Classification: verified release without artwork is `.noVideo`;
+    /// searches that answered but matched nothing are `.unmatched`;
+    /// unreachable searches, a cooling-down/failed amp-api call, or album
+    /// candidates whose track list could not prove the recording are nil
+    /// (unavailable), never a negative.
     func appleAmpArtwork(_ track: Track) async throws -> MotionCoverMatcher.Outcome? {
         guard let artist = track.artists.first?.name, !artist.isEmpty,
               !track.album.name.isEmpty else { return nil }
         // Optional lookup: never add to an amp-api rate-limit pile-up.
         if await AppleCatalogClient.shared.isCoolingDown { return nil }
-        let baseAlbum = track.album.name.replacingOccurrences(
-            of: #"(?i)\s*[-–(\[]\s*(deluxe|single|ep|remaster(ed)?|explicit).*$"#,
-            with: "", options: .regularExpression)
+        let target = RecordingTarget(track: track)
 
-        // Round 1: album search across storefronts, serially (see below).
-        var candidates: [(id: Int, storefront: String)] = []
-        var seen = Set<String>()
-        func add(_ id: Int, _ country: String) {
-            let code = country.lowercased()
-            if seen.insert("\(code)-\(id)").inserted { candidates.append((id, code)) }
+        struct Candidate {
+            let id: Int
+            let storefront: String
+            let score: Double
+            let verifiedBySong: Bool
+            let albumName: String
         }
-        // Serial storefronts, stop early: four parallel searches plus
-        // eight parallel amp-api fetches was exactly the burst shape
-        // that trips Apple's per-account 429 (and starves the AM
-        // plugin sharing the quota).
+        var candidates: [Candidate] = []
+        var seenIDs = Set<String>()
+        var anySearchSucceeded = false
+
+        func add(_ id: Int, _ country: String, score: Double,
+                 verifiedBySong: Bool, albumName: String) {
+            let storefront = country.lowercased()
+            let key = "\(storefront)-\(id)"
+            if let existing = candidates.firstIndex(where: { "\($0.storefront)-\($0.id)" == key }) {
+                if score > candidates[existing].score
+                    || (verifiedBySong && !candidates[existing].verifiedBySong) {
+                    candidates[existing] = Candidate(id: id, storefront: storefront, score: score,
+                                                     verifiedBySong: verifiedBySong, albumName: albumName)
+                }
+            } else if seenIDs.insert(key).inserted {
+                candidates.append(Candidate(id: id, storefront: storefront, score: score,
+                                            verifiedBySong: verifiedBySong, albumName: albumName))
+            }
+        }
+
+        // Pass 1: song search, serially per storefront with an early stop.
+        // Supplies trackName, artistName, collectionName and
+        // trackTimeMillis, so the recording itself is verified before any
+        // editorialVideo request.
         var storefrontsWithCandidates = 0
         for country in ["CN", "US", "HK", "TW"] {
             if Task.isCancelled || storefrontsWithCandidates >= 2 { break }
             let before = candidates.count
-            let items = await itunesSearch(term: "\(artist) \(track.album.name)", entity: "album", country: country)
+            guard let items = await itunesSearch(term: "\(track.name) \(artist)",
+                                                 entity: "song", country: country, limit: 25)
+            else { continue }
+            anySearchSucceeded = true
             for item in items {
-                guard let id = (item["collectionId"] as? NSNumber)?.intValue,
-                      Self.sameName(item["collectionName"] as? String ?? "", track.album.name),
-                      Self.sameName(item["artistName"] as? String ?? "", artist)
-                else { continue }
-                add(id, country)
+                guard let id = (item["collectionId"] as? NSNumber)?.intValue, id > 0,
+                      let album = item["collectionName"] as? String,
+                      MotionCoverMatcher.sameRelease(album, track.album.name),
+                      let title = item["trackName"] as? String else { continue }
+                let credits = RecordingMatcher.credits(in: item["artistName"] as? String ?? "")
+                let millis = (item["trackTimeMillis"] as? NSNumber)?.doubleValue ?? 0
+                let seconds = millis > 0 ? millis / 1000 : 0
+                guard let score = RecordingMatcher.score(
+                    title: title, artists: credits, album: album, duration: seconds,
+                    target: target, policy: .playback) else { continue }
+                add(id, country, score: score, verifiedBySong: true, albumName: album)
             }
             if candidates.count > before { storefrontsWithCandidates += 1 }
         }
 
-        // Round 2 (single/EP editions): reverse lookup via song in parallel.
+        // Pass 2: album search only when the song lookup found nothing
+        // usable, again serially with the same early stop. These
+        // candidates are verified by the album's track list below before
+        // being accepted.
         if candidates.isEmpty {
-            for (country, albumTerm) in [("CN", track.album.name), ("US", track.album.name), ("HK", baseAlbum), ("TW", baseAlbum)] {
-                if Task.isCancelled || !candidates.isEmpty { break }
-                let items = await itunesSearch(term: "\(artist) \(albumTerm)", entity: "song", country: country)
+            storefrontsWithCandidates = 0
+            for country in ["CN", "US", "HK", "TW"] {
+                if Task.isCancelled || storefrontsWithCandidates >= 2 { break }
+                let before = candidates.count
+                guard let items = await itunesSearch(term: "\(artist) \(track.album.name)",
+                                                     entity: "album", country: country, limit: 20)
+                else { continue }
+                anySearchSucceeded = true
                 for item in items {
-                    guard let id = (item["collectionId"] as? NSNumber)?.intValue,
-                          Self.sameName(item["trackName"] as? String ?? "", track.name),
-                          Self.sameName(item["artistName"] as? String ?? "", artist)
+                    guard let id = (item["collectionId"] as? NSNumber)?.intValue, id > 0,
+                          let album = item["collectionName"] as? String,
+                          MotionCoverMatcher.sameRelease(album, track.album.name),
+                          let artistName = item["artistName"] as? String,
+                          RecordingMatcher.creditsMainArtist(
+                            RecordingMatcher.credits(in: artistName), target: target)
                     else { continue }
-                    add(id, country)
+                    add(id, country, score: 1, verifiedBySong: false, albumName: album)
                 }
+                if candidates.count > before { storefrontsWithCandidates += 1 }
             }
         }
-        guard !candidates.isEmpty else { return nil }
+        guard !candidates.isEmpty else { return anySearchSucceeded ? .unmatched : nil }
 
-        // Serial through the shared amp-api gate, first hit wins —
-        // never eight concurrent editorialVideo fetches again.
-        for candidate in candidates.prefix(6) {
+        // Serial through the shared amp-api gate, first hit wins — never
+        // concurrent editorialVideo fetches. Song-verified candidates
+        // first, then by match score.
+        let ranked = candidates.sorted {
+            if $0.verifiedBySong != $1.verifiedBySong { return $0.verifiedBySong }
+            return $0.score > $1.score
+        }
+        var sawNoVideo = false
+        for candidate in ranked.prefix(6) {
             if Task.isCancelled { return nil }
+            // A 429 cooldown may have started meanwhile (host or plugin
+            // traffic): stop instead of queueing more amp-api work.
+            if await AppleCatalogClient.shared.isCoolingDown { break }
+            var query = [URLQueryItem(name: "extend", value: "editorialVideo")]
+            if !candidate.verifiedBySong {
+                query.append(URLQueryItem(name: "include", value: "tracks"))
+            }
             guard let json = await AppleCatalogClient.shared.get(
                 path: "/v1/catalog/\(candidate.storefront)/albums/\(candidate.id)",
-                query: [URLQueryItem(name: "extend", value: "editorialVideo")]),
+                query: query),
                   let first = (json["data"] as? [[String: Any]])?.first,
-                  let attributes = first["attributes"] as? [String: Any],
-                  let editorial = attributes["editorialVideo"] as? [String: Any]
+                  let attributes = first["attributes"] as? [String: Any]
             else { continue }
+            // Album-search candidates must prove the recording is on the
+            // release at the right length; song-search candidates already
+            // passed the same RecordingMatcher check. An unproven
+            // candidate is discarded, not counted as `.noVideo`.
+            if !candidate.verifiedBySong {
+                let tracks = ((first["relationships"] as? [String: Any])?["tracks"] as? [String: Any])?["data"] as? [[String: Any]] ?? []
+                let matched = tracks.contains { item in
+                    guard let attrs = item["attributes"] as? [String: Any],
+                          let title = attrs["name"] as? String else { return false }
+                    let artists = RecordingMatcher.credits(in: attrs["artistName"] as? String ?? "")
+                    let seconds = ((attrs["durationInMillis"] as? NSNumber)?.doubleValue ?? 0) / 1000
+                    return RecordingMatcher.score(
+                        title: title,
+                        artists: artists.isEmpty ? [artist] : artists,
+                        album: candidate.albumName, duration: seconds,
+                        target: target, policy: .playback) != nil
+                }
+                guard matched else { continue }
+            }
+            let editorial = attributes["editorialVideo"] as? [String: Any] ?? [:]
             func video(_ keys: [String]) -> URL? {
                 for key in keys {
                     if let text = (editorial[key] as? [String: Any])?["video"] as? String,
@@ -580,41 +807,48 @@ extension MotionCoverFetcher {
             var tall = video(["motionTallVideo3x4", "motionDetailTall"])
             var square = video(["motionSquareVideo1x1", "motionDetailSquare"])
             if tall == nil && square == nil {
+                // Unknown editorial keys are ignored rather than guessed
+                // into a cut: only a key naming its shape may fill it.
                 for (key, value) in editorial {
                     guard let text = (value as? [String: Any])?["video"] as? String,
                           let url = URL(string: text), url.scheme == "https" else { continue }
                     if key.lowercased().contains("tall") { tall = tall ?? url }
-                    else { square = square ?? url }
+                    else if key.lowercased().contains("square") { square = square ?? url }
                 }
             }
             if tall != nil || square != nil {
                 return .video(albumID: "\(candidate.id)", tall: tall, square: square)
             }
+            // Verified release, amp-api answered, no motion artwork.
+            sawNoVideo = true
         }
-        return nil
+        return sawNoVideo ? .noVideo : nil
     }
 
-    private func itunesSearch(term: String, entity: String, country: String) async -> [[String: Any]] {
+    /// Nil when the search could not be answered (network failure,
+    /// non-200, undecodable body) so callers can tell unavailable from a
+    /// search that answered with no matching release.
+    private func itunesSearch(term: String, entity: String, country: String,
+                              limit: Int = 10) async -> [[String: Any]]? {
         var address = URLComponents(string: "https://itunes.apple.com/search")!
         address.queryItems = [
             URLQueryItem(name: "term", value: term),
             URLQueryItem(name: "media", value: "music"),
             URLQueryItem(name: "entity", value: entity),
-            URLQueryItem(name: "limit", value: "10"),
+            URLQueryItem(name: "limit", value: "\(limit)"),
             URLQueryItem(name: "country", value: country),
         ]
-        guard let url = address.url else { return [] }
+        guard let url = address.url else { return nil }
         var req = URLRequest(url: url, timeoutInterval: 6)
         req.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         return await parseItunes(req)
     }
 
-    private func parseItunes(_ req: URLRequest) async -> [[String: Any]] {
+    private func parseItunes(_ req: URLRequest) async -> [[String: Any]]? {
         guard let (data, response) = try? await session.data(for: req),
               (response as? HTTPURLResponse)?.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return [] }
+        else { return nil }
         return json["results"] as? [[String: Any]] ?? []
     }
-
 }

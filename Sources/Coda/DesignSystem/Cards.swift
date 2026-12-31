@@ -6,7 +6,6 @@ struct CoverCard: View {
     let coverURL: URL?
     let title: String
     var subtitle: String?
-    var playCount: Int = 0
     var size: CGFloat = Theme.Layout.cardSize
     var onPlay: (() -> Void)?
     let onOpen: () -> Void
@@ -24,11 +23,6 @@ struct CoverCard: View {
                             RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous)
                                 .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
                         )
-                    if playCount > 0 {
-                        PlayCountBadge(count: playCount)
-                            .padding(Theme.Spacing.small)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                    }
                     if let onPlay {
                         PlayOverlayButton(visible: isHovering, action: onPlay)
                             .padding(Theme.Spacing.small)
@@ -70,7 +64,7 @@ struct PlaylistCoverCard: View {
     var body: some View {
         CoverCardBody(coverURL: playlist.coverURL?.resizedImageURL(384),
                       playlistID: playlist.id, title: playlist.name, subtitle: subtitle,
-                      playCount: playlist.playCount, size: size, cornerRadius: cornerRadius,
+                      size: size, cornerRadius: cornerRadius,
                       reservesTitleSpace: true, badge: badge, badgeLabel: badgeLabel, onPlay: onPlay)
     }
 }

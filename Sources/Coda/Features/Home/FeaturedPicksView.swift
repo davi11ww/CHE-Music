@@ -9,6 +9,7 @@ import AVKit
 /// 只驱动已激活平台（基准先行、其他错峰到达后渐进补齐），不拖启动。
 struct FeaturedPicksView: View {
     @StateObject private var model = AggregateHomeModel.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var phoneLayout = PhonePageLayout()
     /// 首屏只揭示 3 个分区，其余滚到附近再逐个揭示（错峰 120ms），
     /// 打开精选不一次性构建全部平台的 cell 与图片任务。
@@ -131,20 +132,22 @@ struct FeaturedPicksView: View {
                 AppTabRootTitleHeader(pageGapBelow: HomeLayout.sectionSpacing + 8)
                 PageSectionStack(spacing: HomeLayout.sectionSpacing) {
                 if !hasAnyContent {
-                    // 明确的加载中/空状态，不空白。
-                    VStack(spacing: 12) {
-                        if isLoadingPicks {
-                            ProgressView()
-                            Text("正在逐个连接各平台、加载精选…")
-                        } else if model.homes.isEmpty {
-                            Text("连接音乐软件后，这里会展示各平台为你精选的歌曲、专辑与 MV")
-                        } else {
-                            Text("暂无精选内容，下拉刷新试试")
-                        }
+                    // 与首页「专属精选」共用同一份 HomeFeatureCache / 模型快照：
+                    // 首帧先摆出标题 + 骨架（不白屏、不先空后蹦），缓存或网络到达后
+                    // 原位渐显成真实分区；其余平台仍由 revealedSections 增量揭示。
+                    if isLoadingPicks {
+                        PicksLoadingSkeleton()
+                    } else if model.homes.isEmpty {
+                        Text("连接音乐软件后，这里会展示各平台为你精选的歌曲、专辑与 MV")
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 240)
+                            .padding(.horizontal, phoneLayout.contentInset)
+                    } else {
+                        Text("暂无精选内容，下拉刷新试试")
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 240)
+                            .padding(.horizontal, phoneLayout.contentInset)
                     }
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 240)
-                    .padding(.horizontal, phoneLayout.contentInset)
                 } else {
                     // 歌曲 → 专辑 → MV → 歌单混合，每区标注来源平台；
                     // 首屏只揭示 3 区，哨兵滚到附近（约 1.5 屏内由
@@ -152,6 +155,7 @@ struct FeaturedPicksView: View {
                     let sections = picksSections
                     ForEach(Array(sections.prefix(revealedSections))) { section in
                         picksSectionView(section)
+                            .transition((reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled) ? .opacity : AppAnimation.Board.contentTransition)
                     }
                     if revealedSections < sections.count {
                         Color.clear.frame(height: 1)
@@ -179,6 +183,11 @@ struct FeaturedPicksView: View {
                 AuroraBackdropView(coverURLs: model.ambientCoverURLs, vivid: true)
             }
         }
+        .contentCrossfade(on: hasAnyContent)
+        .animation((reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled)
+                        ? AppAnimation.Board.contentReducedAnimation
+                        : AppAnimation.Board.contentAnimation,
+                   value: revealedSections)
         .onAppear { DiagFlags.mark("精选页 appear") }
         .appTabRootNavigationTitle(String(localized: "精选"))
         // 本页自己的加载触发（之前没有，只靠首页加载，首页开关关时
@@ -205,7 +214,6 @@ struct FeaturedPicksView: View {
         } message: {
             Text("这首歌暂时没有抓到可播的 MV 流（部分 MV 需登录或受地区版权限制），可稍后重试。")
         }
-        .task { await mvFeed.loadIfNeeded() }
         #endif
     }
 
@@ -296,6 +304,9 @@ struct FeaturedPicksView: View {
                 .padding(.horizontal, Theme.Layout.contentInset)
             }
         }
+        // 非首屏工作：MV feed 请求移到 MV 区真正进入懒加载视口时才发起，
+        // 打开精选页首帧不再与歌曲/专辑/歌单抢网络与解码。
+        .task { await mvFeed.loadIfNeeded() }
     }
 
     private func mvFeedCard(_ item: MVFeedItem) -> some View {
@@ -488,5 +499,40 @@ private struct PicksPlaylistsSection: View, Equatable {
                 }
             }
         }
+    }
+}
+
+
+/// 精选页首帧骨架：仅作为缓存/首包到达前的内容占位，不另建缓存层；
+/// 复用首页同一份 `AggregateHomeModel` / `HomeFeatureCache` 预加载结果。
+/// 「新发现」板块冷启动复用同一个骨架组件，保证两页首帧观感一致。
+struct PicksLoadingSkeleton: View {
+    private var phoneLayout = PhonePageLayout()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: HomeLayout.sectionSpacing) {
+            ForEach(0..<2, id: \.self) { _ in
+                VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
+                    SkeletonView(cornerRadius: 4)
+                        .frame(width: 108, height: 20)
+                        .padding(.horizontal, phoneLayout.contentInset)
+                    HStack(alignment: .top, spacing: Theme.Spacing.control) {
+                        ForEach(0..<3, id: \.self) { _ in
+                            VStack(alignment: .leading, spacing: 8) {
+                                SkeletonView(cornerRadius: HomeLayout.coverCornerRadius)
+                                    .aspectRatio(1, contentMode: .fit)
+                                SkeletonView(cornerRadius: 4)
+                                    .frame(height: 12)
+                                SkeletonView(cornerRadius: 4)
+                                    .frame(width: 72, height: 10)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(.horizontal, phoneLayout.contentInset)
+                }
+            }
+        }
+        .accessibilityHidden(true)
     }
 }

@@ -30,6 +30,7 @@ struct SidebarView: View {
         Group {
             SidebarSection {
                 row(.home, title: "推荐", icon: "house.fill")
+                row(.discover, title: "新发现", icon: "sparkle")
                 // One 探索 entry, as in the tab bar: search with the 精选 shelves under it.
                 row(.search, title: "探索", icon: "safari.fill")
                 row(.account, title: "音乐库", icon: NavigationSymbol.library)
@@ -148,7 +149,10 @@ struct SidebarView: View {
                     sections
                 }
                 // The selection highlight slides between rows (matchedGeometryEffect in SidebarRowStyle).
-                .animation(reduceMotion ? nil : AppAnimation.snappy, value: selection)
+                .animation((reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled)
+                                ? AppAnimation.Board.reducedAnimation
+                                : AppAnimation.Board.selectionSpring,
+                           value: selection)
                 .padding(.horizontal, SidebarLayout.rowInset)
                 .padding(.top, 4)
                 .padding(.bottom, 16)

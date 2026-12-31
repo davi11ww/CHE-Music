@@ -404,9 +404,8 @@ struct PlaylistDetailView: View {
     }
 
     private func metadataText(_ detail: PlaylistDetail) -> String {
-        detail.playCount > 0
-            ? String(localized: "\(detail.trackCount) 首歌曲 · \(Formatters.playCount(detail.playCount)) 次播放")
-            : String(localized: "\(detail.trackCount) 首歌曲")
+        // 播放量只保留在模型/缓存/接口层，不再在歌单头展示。
+        String(localized: "\(detail.trackCount) 首歌曲")
     }
 
     private func playlistHeader(_ detail: PlaylistDetail) -> some View {

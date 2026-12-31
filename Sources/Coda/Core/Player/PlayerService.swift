@@ -739,22 +739,36 @@ final class PlayerService: ObservableObject {
     func play(tracks: [Track], source: PlaySource, startAt track: Track? = nil,
               context: PlayContext? = nil) {
         guard !tracks.isEmpty else { return }
-        RunLog.info(.playback, "播放列表 \(tracks.count) 首，从 \(PlaybackDiagnostics.name(track ?? tracks[0])) 开始")
         tracks.forEach { PlatformCatalogStore.shared.restore($0) }
         if let context { recordRecent(context) }
         isFMMode = false
         queue = tracks
         self.source = source
         playNextList.removeAll()
-        let startTrack = track ?? tracks[0]
-        if shuffleEnabled {
-            reshuffle(keeping: startTrack)
+        if shuffleEnabled, track == nil {
+            // 真随机：整队均匀洗牌，首曲也随机，不锚定列表第一首。
+            shuffledQueue = PlaybackQueuePlan.shuffled(tracks)
+            currentIndex = 0
+        } else if shuffleEnabled, let track {
+            // 点了具体一首：仍以它为首，其余随机。
+            reshuffle(keeping: track)
             currentIndex = 0
         } else {
+            let startTrack = track ?? tracks[0]
             currentIndex = tracks.firstIndex(where: { $0.id == startTrack.id }) ?? 0
         }
-        startPlaying(activeQueue[currentIndex])
+        let firstTrack = activeQueue[currentIndex]
+        RunLog.info(.playback, "播放列表 \(tracks.count) 首，从 \(PlaybackDiagnostics.name(firstTrack)) 开始")
+        startPlaying(firstTrack)
         qishuiContinuation.reset()
+    }
+
+    /// 随机播放整个列表：先打开随机，再以无锚定首曲的方式播放，
+    /// 首曲由整队洗牌决定。
+    func playShuffled(tracks: [Track], source: PlaySource, context: PlayContext? = nil) {
+        guard !tracks.isEmpty else { return }
+        shuffleEnabled = true
+        play(tracks: tracks, source: source, startAt: nil, context: context)
     }
 
     func playQishuiScene(_ scene: QishuiListeningScene) {
@@ -3144,8 +3158,7 @@ final class PlayerService: ObservableObject {
     private func reshuffle(keeping first: Track) {
         var rest = queue
         if let index = rest.firstIndex(where: { $0.id == first.id }) { rest.remove(at: index) }
-        rest.shuffle()
-        shuffledQueue = [first] + rest
+        shuffledQueue = [first] + PlaybackQueuePlan.shuffled(rest)
     }
 
     // MARK: - Persistence

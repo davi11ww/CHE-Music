@@ -50,6 +50,7 @@ struct CollectionsView: View {
     @ObservedObject private var mode = AggregateMode.shared
     @EnvironmentObject private var settings: SettingsManager
     @Environment(\.openDestination) private var openDestination
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(iOS)
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     #endif
@@ -181,8 +182,10 @@ struct CollectionsView: View {
 
     @ViewBuilder
     private var content: some View {
+        let branchTransition: AnyTransition = (reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled) ? .opacity : AppAnimation.Board.contentTransition
         if isLoading {
             MusicLibraryCardLoadingView()
+                .transition(branchTransition)
         } else {
             switch page.tab {
             case .albums:
@@ -190,18 +193,20 @@ struct CollectionsView: View {
                     if collections.failures.isEmpty {
                         EmptyStateView(icon: "square.stack", title: "还没有收藏专辑")
                             .frame(maxWidth: .infinity, minHeight: 300)
+                            .transition(branchTransition)
                     }
                 } else {
-                    albumWall
+                    albumWall.transition(branchTransition)
                 }
             case .artists:
                 if artists.isEmpty {
                     if collections.failures.isEmpty {
                         EmptyStateView(icon: "music.microphone", title: "还没有关注歌手")
                             .frame(maxWidth: .infinity, minHeight: 300)
+                            .transition(branchTransition)
                     }
                 } else {
-                    artistWall
+                    artistWall.transition(branchTransition)
                 }
             }
         }

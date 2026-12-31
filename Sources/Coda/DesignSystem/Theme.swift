@@ -235,6 +235,51 @@ enum AppAnimation {
         static var timing: CAMediaTimingFunction { CAMediaTimingFunction(controlPoints: 0.32, 0.72, 0, 1) }
     }
 
+    /// 板块切换（底部主栏、精选/探索等页面进出、页内子板块）：照 Apple Music
+    /// 的克制观感做「新页在上层渐显 + 8–12pt 轻微位移 + 0.992 轻微缩放」，
+    /// 旧页保持不透明留在下层，新页盖住后再卸下，因此过程不会露出黑底/白底。
+    /// 所有值只驱动 opacity/scale/offset，无 Timer/display link；可被下一次
+    /// 切换从当前 presentation 值打断并从该值连续过渡。
+    enum Board {
+        /// 常规板块切换时长（秒）。
+        static let duration: Double = 0.30
+        /// Reduce Motion / 低性能档：只做短渐显，不做位移与缩放。
+        static let reducedDuration: Double = 0.16
+        /// 新板块进入时的位移（pt）：方向跟随底栏左右顺序，幅度保持克制。
+        static let translation: CGFloat = 12
+        /// 新板块进入时的起始缩放；旧板块退出的结束缩放更轻（0.996）。
+        static let enterScale: CGFloat = 0.992
+        static let exitScale: CGFloat = 0.996
+        /// 子板块/骨架切换时内容上移的轻微位移（pt）。
+        static let contentOffset: CGFloat = 6
+
+        static var animation: Animation {
+            .timingCurve(0.22, 0.80, 0.24, 1, duration: duration)
+        }
+        /// Reduce Motion 下不能硬切：保留 0.16s 线性渐显。
+        static var reducedAnimation: Animation {
+            .easeOut(duration: reducedDuration)
+        }
+        /// 侧栏/底栏选中指示器使用与页面同起点的柔和弹簧（0.32s），避免指示器
+        /// 先到、内容后到造成的割裂感。
+        static var selectionSpring: Animation {
+            .spring(response: duration + 0.02, dampingFraction: 0.86)
+        }
+        static var timing: CAMediaTimingFunction {
+            CAMediaTimingFunction(controlPoints: 0.22, 0.80, 0.24, 1)
+        }
+        /// 内容分支（骨架→内容、子板块）切换用；只做透明度 + 极轻位移，不缩放整页。
+        static var contentAnimation: Animation {
+            .timingCurve(0.22, 0.80, 0.24, 1, duration: 0.26)
+        }
+        static var contentReducedAnimation: Animation {
+            .easeOut(duration: 0.14)
+        }
+        static var contentTransition: AnyTransition {
+            .opacity.combined(with: .offset(y: contentOffset))
+        }
+    }
+
     /// 界面切换：Mac 上分区切换、Cover Flow 进出与换行一律原地淡入淡出，不左右推入；
     /// iPhone / iPad 仍沿用 `PageSlide`。SwiftUI 与 Core Animation 两边共用同一时长和曲线。
     enum PageSwitch {

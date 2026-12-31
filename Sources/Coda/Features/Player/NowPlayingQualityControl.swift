@@ -1,4 +1,9 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#else
+import AppKit
+#endif
 
 /// The served-quality badge under the scrubber. Tapping it opens 音源优选,
 /// where the quality preference, the platform's tiers and every custom
@@ -8,6 +13,13 @@ struct NowPlayingQualityControl: View {
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var autoMix = PlayerService.shared.autoMixStatus
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    /// Bloom amount: 1 at the bloom peak, settling back to the resting
+    /// glow at 0. Retargeting mid-flight is interruptible.
+    @State private var glowBloom: CGFloat = 0
+    @State private var glowGeneration = 0
+    /// Short fade-in on returning to the foreground.
+    @State private var glowForegroundFade: Double = 0
 
     private var currentQuality: AudioQuality? {
         player.servedQuality.flatMap(AudioQuality.init(rawValue:))
@@ -49,11 +61,29 @@ struct NowPlayingQualityControl: View {
                 AutoMixStatusPill(status: autoMix)
                     .transition(.opacity.combined(with: .scale(scale: 0.92)))
             } else if !title.isEmpty {
-                // Keep the trigger separate from the scrubber gesture.
-                qualityButton
-                    .id(title + (player.isSwitchingAudioQuality ? "-switching" : ""))
-                    .transition(.opacity.combined(with: .scale(scale: 0.94)).combined(with: .offset(y: 4)))
+                ZStack {
+                    qualityGlow
+                    // Keep the trigger separate from the scrubber gesture.
+                    qualityButton
+                        .id(title + (player.isSwitchingAudioQuality ? "-switching" : ""))
+                        .transition(.opacity.combined(with: .scale(scale: 0.94)).combined(with: .offset(y: 4)))
+                }
+                .transition(.opacity)
             }
+        }
+        .onAppear {
+            fadeGlowIn()
+            bloomGlow()
+        }
+        .onChange(of: title) { _ in bloomGlow() }
+        .onChange(of: player.isSwitchingAudioQuality) { switching in
+            if !switching { bloomGlow() }
+        }
+        .onChange(of: autoMix.isActive) { active in
+            if !active { bloomGlow() }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { fadeGlowIn() }
         }
         .animation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.85), value: autoMix.isActive)
         .animation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.85), value: title)
@@ -64,6 +94,10 @@ struct NowPlayingQualityControl: View {
     static let rowSpace = "nowPlayingScrubberRow"
     /// The overlay slot the badge is centred in at the row's bottom edge.
     static let slotSize = CGSize(width: 148, height: 24)
+
+    /// Artwork accent (colors.accent) for the badge glow; desaturated
+    /// locally so the halo never out-shouts the cover.
+    var glowColor: Color = .white
 
     /// The drawn capsule's frame in `rowSpace`, so the scrubber row's finger
     /// fallback can match the visible badge exactly.
@@ -78,6 +112,80 @@ struct NowPlayingQualityControl: View {
         guard let track = player.currentTrack, !player.isSwitchingAudioQuality,
               !player.autoMixStatus.isActive else { return }
         MeteredDownloadCenter.shared.playbackSourceRequest = DownloadSourceRequest(track: track)
+    }
+
+    /// Constant dual radial glow behind the badge: a tight inner halo
+    /// plus a wide soft bloom, both centred on the capsule. It blooms
+    /// (scale + opacity) on appear / title change, then settles to its
+    /// resting level; under Reduce Motion it only fades.
+    private var qualityGlow: some View {
+        let base = desaturatedGlowColor
+        return ZStack {
+            Ellipse()
+                .fill(RadialGradient(colors: [base.opacity(0.36), base.opacity(0)],
+                                     center: .center, startRadius: 0, endRadius: 59))
+                .frame(width: 118, height: 34)
+                .scaleEffect(reduceMotion ? 1 : 1 + 0.10 * glowBloom)
+            Ellipse()
+                .fill(RadialGradient(colors: [base.opacity(0.16), base.opacity(0)],
+                                     center: .center, startRadius: 0, endRadius: 74))
+                .frame(width: 148, height: 46)
+                .scaleEffect(reduceMotion ? 1 : 1 + 0.16 * glowBloom)
+                .blur(radius: 6)
+        }
+        // Layout stays inside the 148x24 slot so the badge never shifts;
+        // the ellipses and blur overflow visually, unclipped.
+        .frame(width: Self.slotSize.width, height: Self.slotSize.height)
+        .opacity((0.82 + 0.18 * Double(glowBloom)) * glowForegroundFade)
+        .animation(.easeInOut(duration: 0.45), value: glowColor)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private var desaturatedGlowColor: Color {
+        var h: CGFloat = 0, sat: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        #if os(iOS)
+        let ok = UIColor(glowColor).getHue(&h, saturation: &sat, brightness: &b, alpha: &a)
+        #else
+        let ok: Bool
+        if let rgb = NSColor(glowColor).usingColorSpace(.sRGB) {
+            rgb.getHue(&h, saturation: &sat, brightness: &b, alpha: &a)
+            ok = true
+        } else {
+            ok = false
+        }
+        #endif
+        guard ok, h.isFinite, sat.isFinite, b.isFinite else { return .white }
+        if sat < 0.08 { return Color(white: 0.96) }
+        return Color(hue: h, saturation: min(sat * 0.55, 0.45),
+                     brightness: min(max(b, 0.82), 1.0))
+    }
+
+    /// Bloom, then settle. A newer trigger bumps the generation, so a
+    /// pending settle is dropped and the animation retargets from the
+    /// current presentation instead of snapping.
+    private func bloomGlow() {
+        glowGeneration &+= 1
+        let generation = glowGeneration
+        withAnimation(reduceMotion ? .easeInOut(duration: 0.22)
+                                   : .spring(response: 0.32, dampingFraction: 0.82)) {
+            glowBloom = 1
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(reduceMotion ? 220 : 340))
+            guard generation == glowGeneration else { return }
+            withAnimation(reduceMotion ? .easeInOut(duration: 0.30)
+                                       : .spring(response: 0.55, dampingFraction: 0.90)) {
+                glowBloom = 0
+            }
+        }
+    }
+
+    private func fadeGlowIn() {
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { glowForegroundFade = 0.2 }
+        withAnimation(.easeOut(duration: 0.4)) { glowForegroundFade = 1 }
     }
 
     private var qualityButton: some View {

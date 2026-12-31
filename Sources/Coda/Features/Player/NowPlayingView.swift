@@ -91,6 +91,8 @@ struct NowPlayingView: View {
     @State private var showTranslationMenu = false
     @State private var vocalInteractionResetToken = 0
     @State private var ktvRailShown = false
+    /// iPhone landscape (regular layout): AM three-key presentation.
+    @State private var isPhoneLandscape = false
     @State private var ambientDrift = false
     #endif
     @State private var showLyricsOnMobile = false
@@ -130,6 +132,10 @@ struct NowPlayingView: View {
             // Pin to the screen width so an intrinsically-wide child can never
             // stretch the ZStack and push the corner overlays off-screen.
             .frame(width: geo.size.width)
+            #if os(iOS)
+            .onAppear { isPhoneLandscape = isPhoneLandscapeLayout(size: geo.size) }
+            .onChange(of: isPhoneLandscapeLayout(size: geo.size)) { isPhoneLandscape = $0 }
+            #endif
             .environment(\.playlistPanelSelected, playlistTrack != nil)
             #if os(macOS)
             .overlay(alignment: .top) {
@@ -155,7 +161,7 @@ struct NowPlayingView: View {
         .overlay(alignment: .topTrailing) {
             #if os(iOS)
             if fpsOverlayEnabled {
-                FPSOverlayView(scene: isKTVLyrics ? "KTV伴唱" : "播放页",
+                FPSOverlayView(scene: showsKTVLyrics ? "KTV伴唱" : "播放页",
                                active: player.showNowPlaying && scenePhase != .background)
                     .padding(.top, 52)
                     .padding(.trailing, 10)
@@ -315,8 +321,13 @@ struct NowPlayingView: View {
     private func backdrop(size: CGSize) -> some View {
         #if os(iOS)
         let immersive = showsMotionCover(size: size)
+        // Landscape presents plain lyrics even in KTV style (MV loading
+        // continues for the portrait return); derive from size so a
+        // rotation never flashes the KTV backdrop.
+        let ktvDisplay = isKTVLyrics && !isPhoneLandscapeLayout(size: size)
         #else
         let immersive = false
+        let ktvDisplay = false
         #endif
         // Apple Music-style fluid backdrop from MelismaBackground: colours
         // drawn from the cover, slowly flowing, crossfading on track change.
@@ -328,11 +339,11 @@ struct NowPlayingView: View {
         // mounted; without the scene gate this second full-screen Metal view
         // kept drawing at 30 fps while the app was in the background.
         #if os(iOS)
-        let backdropPlaying = player.isPlaying && scenePhase != .background && !immersive && !isKTVLyrics
+        let backdropPlaying = player.isPlaying && scenePhase != .background && !immersive && !ktvDisplay
         // Let the renderer's pause-relax exhale finish only while this is the
         // visible foreground lyrics page; other hidden/background states stop
         // the backdrop timer immediately (zero per-frame wakeups).
-        let backdropSettleOnPause = scenePhase != .background && !immersive && !isKTVLyrics
+        let backdropSettleOnPause = scenePhase != .background && !immersive && !ktvDisplay
         // iOS uses the on-demand wrapper so the backdrop's 30 fps cadence is
         // driven by a main-run-loop Timer instead of a second MTKView/CADisplayLink
         // declaring 30 fps to Core Animation's refresh arbitration. Same
@@ -350,7 +361,7 @@ struct NowPlayingView: View {
                 fallbackColors: colors, settleOnPause: backdropSettleOnPause)
         }
         #else
-        let backdropPlaying = player.isPlaying && !immersive && !isKTVLyrics
+        let backdropPlaying = player.isPlaying && !immersive && !ktvDisplay
         let backdropArtwork: MelismaBackdropView
         if let artworkImage {
             backdropArtwork = MelismaBackdropView(artwork: artworkImage, configuration: backdropConfiguration,
@@ -361,7 +372,7 @@ struct NowPlayingView: View {
         }
         #endif
         return Group {
-            if isKTVLyrics {
+            if ktvDisplay {
                 // KTV: never mount the hidden MelismaBackdrop Metal pipeline;
                 // the shared-player blurred ambient layer + veil is sufficient.
                 NowPlayingFallbackGradient(colors: colors).opacity(0.88)
@@ -388,9 +399,9 @@ struct NowPlayingView: View {
                 // that same blurred continuation below.
                 GeometryReader { full in
                     ZStack(alignment: .top) {
-                        ktvAmbientBackdrop(size: full.size, immersive: immersive)
+                        ktvAmbientBackdrop(size: full.size, immersive: immersive, showsKTV: ktvDisplay)
                         if let cover = motionCover.cover, usesPortraitLayout(size: size),
-                           !isKTVLyrics {
+                           !ktvDisplay {
                             NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying && scenePhase != .background,
                                                   heightFraction: 1,
                                                   onReady: { motionCover.markReady(cover) },
@@ -419,8 +430,8 @@ struct NowPlayingView: View {
     /// Everything is Core Animation on the render server: zero per-frame main
     /// thread drawing, and the lyrics Metal renderer keeps its 120 Hz budget.
     @ViewBuilder
-    private func ktvAmbientBackdrop(size: CGSize, immersive: Bool) -> some View {
-        if isKTVLyrics {
+    private func ktvAmbientBackdrop(size: CGSize, immersive: Bool, showsKTV: Bool) -> some View {
+        if showsKTV {
             // The picture is laid out 320pt larger than the screen on
             // every side (centred, then clipped): a blur fades to
             // transparent at its layer's bounds, so a screen-sized
@@ -682,6 +693,15 @@ struct NowPlayingView: View {
             && UIDevice.current.userInterfaceIdiom == .phone
     }
 
+    /// KTV as actually presented. Landscape switches the display layer to
+    /// plain lyrics, but `isKTVLyrics` (and therefore MV prefetch/load)
+    /// stays on, so rotating back to portrait finds the MV ready.
+    private var showsKTVLyrics: Bool { isKTVLyrics && !isPhoneLandscape }
+
+    private func isPhoneLandscapeLayout(size: CGSize) -> Bool {
+        UIDevice.current.userInterfaceIdiom == .phone && !usesPortraitLayout(size: size)
+    }
+
     /// The artwork page is filled by the motion cover. Until its first frame
     /// is ready the still cover stays. KTV lyrics keep it full-screen too.
     private func showsMotionCover(size: CGSize) -> Bool {
@@ -752,7 +772,8 @@ struct NowPlayingView: View {
         return VStack(spacing: 0) {
             controlLayer(animated: animated, offset: 180, showDelay: 0.025, hideDelay: 0.075) {
                 NowPlayingScrubber(showsRemainingTime: true, rowHeight: metrics.progressHeight,
-                                   trackHeight: metrics.trackHeight)
+                                   trackHeight: metrics.trackHeight,
+                                   qualityGlowColor: colors.accent)
             }
             Color.clear.frame(height: metrics.progressGap)
             // KTV moves transport to the right-hand rail; the bottom
@@ -866,6 +887,7 @@ struct NowPlayingView: View {
                 if shown { registerPortraitControlsActivity() }
             }
             .onChange(of: iPadPanel) { _ in registerPortraitControlsActivity() }
+            .onChange(of: isPhoneLandscape) { _ in restartPortraitControlsIdleTimer() }
             .onChange(of: playlistTrack?.id) { _ in registerPortraitControlsActivity() }
             .onChange(of: usesPortraitLyricsInterface) { usesLyrics in
                 // A track change clears lyrics while the next ones load; keep
@@ -918,7 +940,8 @@ struct NowPlayingView: View {
                 // Pages crossfade only while the panel is on screen; a page
                 // chosen from the artwork is in place before the panel appears.
                 playbackContentPanel(page: displayedPage,
-                                     animated: !showsArtwork && !portraitArtworkWasShown)
+                                     animated: !showsArtwork && !portraitArtworkWasShown,
+                                     showsKTV: showsKTVLyrics)
                     .environment(\.nowPlayingLyricsPresented, !showsArtwork && scenePhase != .background)
                     .environment(\.nowPlayingLyricsInitialFocusPrepared, {
                         guard player.currentTrack?.id == trackID else { return }
@@ -984,7 +1007,7 @@ struct NowPlayingView: View {
             // controls layer, raised clear of its frosted backdrop — as a
             // panel overlay they were drawn under the frost and the
             // gradient swallowed the lower buttons.
-            if iPadPanel == .lyrics && playlistTrack == nil && !isKTVLyrics {
+            if iPadPanel == .lyrics && playlistTrack == nil && !showsKTVLyrics {
                 // The floaters belong to the lyrics layer: opening the
                 // full-screen artwork page fades/slides them out with
                 // it (they used to linger over the artwork), and they
@@ -1213,7 +1236,12 @@ struct NowPlayingView: View {
     }
 
     private var usesPortraitLyricsInterface: Bool {
-        iPadPanel == .lyrics && playlistTrack == nil && player.lyrics?.isEmpty == false
+        // Landscape forces the lyrics panel without mutating iPadPanel /
+        // playlistTrack, so its auto-hide and blank-tap toggle stay live
+        // even when portrait left another panel selected (and even with
+        // no lyrics to show).
+        isPhoneLandscape
+            || (iPadPanel == .lyrics && playlistTrack == nil && player.lyrics?.isEmpty == false)
     }
 
     /// Height the content panel yields to the floating playback
@@ -1222,7 +1250,7 @@ struct NowPlayingView: View {
     /// the full height again.
     private var lyricsControlsReserve: CGFloat {
         if usesPortraitLyricsInterface {
-            return portraitControlsCollapsed || isKTVLyrics ? 0 : portraitControlsHeight
+            return portraitControlsCollapsed || showsKTVLyrics ? 0 : portraitControlsHeight
         }
         return portraitControlsHeight
     }
@@ -1236,7 +1264,7 @@ struct NowPlayingView: View {
                                           metrics: ControlMetrics? = nil) -> some View {
         let controlsWidth = portraitControlsWidth(availableWidth: width)
         return playbackControls(width: controlsWidth, animated: true, metrics: metrics,
-                                showsTransport: !isKTVLyrics) {
+                                showsTransport: !showsKTVLyrics) {
             portraitUtilityBar(allowsArtwork: allowsArtwork)
         }
         // No backdrop slab behind the controls on any portrait page
@@ -1387,7 +1415,8 @@ struct NowPlayingView: View {
 
     /// Shows exactly one page. Only the outgoing and incoming pages take part
     /// in a switch; nothing else is mounted underneath.
-    private func playbackContentPanel(page: NowPlayingContentPage, animated: Bool) -> some View {
+    private func playbackContentPanel(page: NowPlayingContentPage, animated: Bool,
+                                      showsKTV: Bool? = nil) -> some View {
         ZStack {
             switch page {
             case .playlist(let track):
@@ -1405,7 +1434,7 @@ struct NowPlayingView: View {
                 IOSInlinePlaybackQueueView()
                     .transition(.opacity)
             case .lyrics:
-                lyricsPanelContent
+                lyricsPanelContent(showsKTV: showsKTV)
                     .transition(.opacity)
             }
         }
@@ -1414,13 +1443,18 @@ struct NowPlayingView: View {
     }
 
     @ViewBuilder
-    private var lyricsPanelContent: some View {
+    private func lyricsPanelContent(showsKTV: Bool? = nil) -> some View {
+        #if os(iOS)
+        let ktvDisplay = showsKTV ?? isKTVLyrics
+        #else
+        let ktvDisplay = false
+        #endif
         if hasLyricsColumn || player.lyrics?.isInstrumental == true {
-            lyricsColumn
+            lyricsColumn(showsKTV: ktvDisplay)
                 // KTV on/off crossfades like the system player.
                 .animation(reducePlayerMotion ? nil
                            : .spring(response: 0.55, dampingFraction: 0.88),
-                           value: isKTVLyrics)
+                           value: ktvDisplay)
         } else {
             VStack(spacing: Theme.Spacing.control) {
                 Image(systemName: "quote.bubble")
@@ -1470,9 +1504,9 @@ struct NowPlayingView: View {
     }
 
     #if os(iOS)
-    /// iPhone landscape: the left column only carries the artwork and song
-    /// actions; the right column mirrors portrait, with the playback controls
-    /// floating over the lyrics and fading out after 3s of inactivity.
+    /// iPhone landscape, AM-style: dynamic artwork and title/artist on the
+    /// left; forced lyrics with only previous / play-pause / next on the
+    /// right, auto-hiding after inactivity like portrait.
     private func phoneRegularLayout(size: CGSize) -> some View {
         // Same split rules as iPad and Mac: the halves meet at the centered
         // handle, and the cover keeps equal margins on both sides.
@@ -1488,10 +1522,10 @@ struct NowPlayingView: View {
         // Landscape height is scarce; size the controls by height so the
         // lyrics keep a usable band while the controls are showing.
         let metrics = ControlMetrics(scale: min(1, max(0.72, contentHeight * 0.62 / 280)))
-        // The song row shares its center line with the right column's bottom
-        // utility bar (device, comments, queue, lyrics), so the playlist and
-        // favorite buttons sit level with them. A taller row may reach into
-        // the bottom inset rather than shrink the cover.
+        // Keep the build-250 left-column geometry: the song row's centre
+        // line and the cover size are unchanged by the three-key right
+        // column. A taller row may reach into the bottom inset rather
+        // than shrink the cover.
         let rowBottomInset = max(-geometry(reserving: 0).verticalInset,
                                  (metrics.utilityHeight - iPadMetadataHeight) / 2)
         let rowHeight = iPadMetadataHeight + metadataSpacing + rowBottomInset
@@ -1501,55 +1535,41 @@ struct NowPlayingView: View {
         let coverSize = max(0, min(layout.playerWidth, contentHeight - rowHeight))
         let content = HStack(spacing: 0) {
             VStack(spacing: 0) {
-                // KTV in landscape: no cover — the MV card takes the
-                // cover's place (16:9, centred in the cover's square),
-                // crossfading/scaling with the cover on toggle and
-                // rotation. No MV shows the cover base + 无 MV note
-                // inside the card, clearly, not lost in the backdrop.
+                // AM landscape: dynamic artwork loads into the same left
+                // square (song row below, three keys right). KTV style
+                // presents the same way here — plain lyrics, no MV card —
+                // while the MV keeps loading for the portrait return.
+                // Still cover stays underneath until the video's first
+                // frame; pause shrinks both.
                 ZStack {
-                    if isKTVLyrics {
-                        ktvMVCard(width: coverSize, height: coverSize * 9 / 16)
-                            .transition(.opacity.combined(with: .scale(scale: 0.92)))
-                    } else {
-                        // AM landscape: dynamic artwork loads into the
-                        // same left square (song row below, controls
-                        // right — layout untouched, nothing else moves
-                        // or hides). Still cover stays underneath until
-                        // the video's first frame; pause shrinks both.
-                        ZStack {
-                            artworkView(size: coverSize, swipesTracks: true)
-                            if let cover = motionCover.cover,
-                               motionCover.isFor(player.currentTrack) {
-                                LoopingVideo(
-                                    url: cover.url,
-                                    playing: player.isPlaying && player.showNowPlaying
-                                        && scenePhase != .background,
-                                    onReady: { motionCover.markReady(cover) },
-                                    onFailure: { Task { @MainActor in
-                                        motionCover.advanceCandidate() } })
-                                    .frame(width: coverSize, height: coverSize)
-                                    .clipShape(RoundedRectangle(
-                                        cornerRadius: min(18, max(6, coverSize * 18 / 340)),
-                                        style: .continuous))
-                                    .scaleEffect(player.isPlaying ? 1 : 0.95)
-                                    .animation(AppAnimation.bouncy, value: player.isPlaying)
-                                    .allowsHitTesting(false)
-                                    .accessibilityHidden(true)
-                                    .id(cover.url)
-                                    .transition(.opacity)
-                            }
-                        }
-                        .accessibilityIdentifier("landscapePlayerArtwork")
-                        .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                    artworkView(size: coverSize, swipesTracks: true)
+                    if let cover = motionCover.cover,
+                       motionCover.isFor(player.currentTrack) {
+                        LoopingVideo(
+                            url: cover.url,
+                            playing: player.isPlaying && player.showNowPlaying
+                                && scenePhase != .background,
+                            onReady: { motionCover.markReady(cover) },
+                            onFailure: { Task { @MainActor in
+                                motionCover.advanceCandidate() } })
+                            .frame(width: coverSize, height: coverSize)
+                            .clipShape(RoundedRectangle(
+                                cornerRadius: min(18, max(6, coverSize * 18 / 340)),
+                                style: .continuous))
+                            .scaleEffect(player.isPlaying ? 1 : 0.95)
+                            .animation(AppAnimation.bouncy, value: player.isPlaying)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                            .id(cover.url)
+                            .transition(.opacity)
                     }
                 }
+                .accessibilityIdentifier("landscapePlayerArtwork")
                 .frame(width: coverSize, height: coverSize)
-                .animation(reducePlayerMotion ? nil
-                    : .spring(response: 0.55, dampingFraction: 0.85), value: isKTVLyrics)
                 Spacer(minLength: metadataSpacing)
                 NowPlayingTrackInfoRow(onOpenDestination: openTrackDestination,
                                        largeMetadata: true, movesMoreToDeviceRow: true,
-                                       showsMoreBesideFavorite: true,
+                                       showsMoreBesideFavorite: true, showsActions: false,
                                        onAddToPlaylist: togglePlaylistPanel)
                     .frame(width: coverSize, height: iPadMetadataHeight)
                     .offset(y: -rowBottomInset)
@@ -1578,73 +1598,95 @@ struct NowPlayingView: View {
         return portraitControlsAutoHide(content, showsArtwork: false)
     }
 
+    /// iPhone landscape, AM-style: the lyrics panel is forced (iPadPanel /
+    /// playlistTrack are never mutated, so portrait restores its panel)
+    /// and the only controls are previous / play-pause / next — no
+    /// scrubber, volume, shuffle/repeat, utility bar, translation or
+    /// sing-along floaters. portraitControlsAutoHide collapses the keys.
     private func landscapeLyricsColumn(width: CGFloat, metrics: ControlMetrics) -> some View {
-        // portraitControlsWidth subtracts 16pt on iPhone; add it back so the
-        // controls span the whole column.
-        let controlsWidth = width + 16
-        let showsFullControls = iPadPanel == .lyrics && playlistTrack == nil
+        let controlsWidth = width
         return ZStack(alignment: .bottom) {
-            playbackContentPanel
-                .environment(\.nowPlayingLyricsInterface, usesPortraitLyricsInterface ? NowPlayingLyricsInterface(
+            playbackContentPanel(page: .lyrics, animated: true, showsKTV: false)
+                .environment(\.nowPlayingLyricsInterface, NowPlayingLyricsInterface(
                     isVisible: !portraitControlsCollapsed,
-                    bottomOverlayHeight: portraitControlsHeight,
+                    bottomOverlayHeight: metrics.transportHeight,
                     onVisibilityChange: { setPortraitControlsVisible($0) },
                     onInteraction: togglePortraitControlsFromTap
-                ) : nil)
-                .padding(.bottom, lyricsControlsReserve)
+                ))
+                .padding(.bottom, portraitControlsCollapsed ? 0 : metrics.transportHeight)
                 .animation(portraitInterfaceAnimation(duration: 0.24),
                            value: portraitControlsCollapsed)
                 .environment(\.nowPlayingFlushPanelEdges, true)
-                .overlay {
-                    if showTranslationMenu && !portraitControlsCollapsed {
-                        Color.clear
-                            .contentShape(Rectangle())
-                            .onTapGesture { closeTranslationMenu() }
-                            .accessibilityHidden(true)
-                    }
-                }
-                .overlay(alignment: .bottomLeading) {
-                    if iPadPanel == .lyrics && playlistTrack == nil && !isKTVLyrics {
-                        lyricsTranslationCircleButton
-                            .offset(y: portraitControlsCollapsed ? 64 : -portraitControlsHeight - 18)
-                            .scaleEffect(portraitControlsCollapsed ? 0.82 : 1)
-                            .opacity(portraitControlsCollapsed ? 0 : 1)
-                            .allowsHitTesting(!portraitControlsCollapsed)
-                            .accessibilityHidden(portraitControlsCollapsed)
-                            .animation(portraitInterfaceAnimation(duration: 0.24,
-                                delay: portraitControlsCollapsed ? 0.10 : 0), value: portraitControlsCollapsed)
-                    }
-                }
-                .overlay(alignment: .bottomTrailing) {
-                    if iPadPanel == .lyrics && playlistTrack == nil && !isKTVLyrics {
-                        iPadLyricsAnnotationButtons
-                            .offset(y: portraitControlsCollapsed ? 64 : -portraitControlsHeight - 18)
-                            .scaleEffect(portraitControlsCollapsed ? 0.82 : 1)
-                            .opacity(portraitControlsCollapsed ? 0 : 1)
-                            .allowsHitTesting(!portraitControlsCollapsed)
-                            .accessibilityHidden(portraitControlsCollapsed)
-                            .animation(portraitInterfaceAnimation(duration: 0.24,
-                                delay: portraitControlsCollapsed ? 0.10 : 0), value: portraitControlsCollapsed)
-                    }
-                }
 
-            // Playlist, comments and queue panels keep only the bottom bar, as in portrait.
-            Group {
-                if showsFullControls {
-                    portraitPlaybackControls(width: controlsWidth, allowsArtwork: false, metrics: metrics)
-                } else {
-                    portraitUtilityBar(allowsArtwork: false)
-                        .frame(width: portraitControlsWidth(availableWidth: controlsWidth),
-                               height: metrics.utilityHeight)
+            landscapeTransportControls(width: controlsWidth, metrics: metrics)
+                .background {
+                    GeometryReader { controls in
+                        Color.clear.preference(key: PortraitControlsHeightKey.self,
+                                               value: controls.size.height)
+                    }
+                }
+                .allowsHitTesting(!portraitControlsCollapsed)
+                .accessibilityHidden(portraitControlsCollapsed)
+        }
+    }
+
+    /// The landscape three keys on MelismaControls, same glyph sizes and
+    /// loading/FM semantics as PlayerTransportControls: previous is
+    /// disabled in FM, play/pause gives way to a spinner while loading.
+    private func landscapeTransportControls(width: CGFloat, metrics: ControlMetrics) -> some View {
+        let glyphScale = min(1, width / 280)
+        let config = MelismaControls.ControlConfiguration.cheMusic(
+            hitSize: min(width / 3, metrics.transportHeight),
+            playSymbolSize: 38 * glyphScale,
+            skipSymbolSize: 52 * glyphScale)
+        return HStack(spacing: 0) {
+            MelismaControls.SkipButton(direction: .previous,
+                                       isEnabled: !player.isFMMode,
+                                       configuration: config) {
+                registerPortraitControlsActivity()
+                player.previous()
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: metrics.transportHeight)
+            ZStack {
+                MelismaControls.PlayPauseButton(isPlaying: player.isPlaying,
+                                                configuration: config) {
+                    registerPortraitControlsActivity()
+                    player.togglePlayPause()
+                }
+                .opacity(player.showsPlaybackLoading ? 0 : 1)
+                if player.showsPlaybackLoading {
+                    ProgressView().tint(.white)
                 }
             }
-            .background {
-                GeometryReader { controls in
-                    Color.clear.preference(key: PortraitControlsHeightKey.self, value: controls.size.height)
-                }
+            .frame(maxWidth: .infinity)
+            .frame(height: metrics.transportHeight)
+            .accessibilityIdentifier("landscapePlayPauseButton")
+            MelismaControls.SkipButton(direction: .next,
+                                       configuration: config) {
+                registerPortraitControlsActivity()
+                player.next()
             }
-            .allowsHitTesting(!showsFullControls || !portraitControlsCollapsed)
-            .accessibilityHidden(showsFullControls && portraitControlsCollapsed)
+            .frame(maxWidth: .infinity)
+            .frame(height: metrics.transportHeight)
+        }
+        .frame(width: width)
+        .offset(y: portraitControlsCollapsed && !reducePlayerMotion ? 64 : 0)
+        .opacity(portraitControlsCollapsed ? 0 : 1)
+        .animation(portraitInterfaceAnimation(duration: 0.24),
+                   value: portraitControlsCollapsed)
+        // Taps on the keys must not fall through to the blank-space toggle,
+        // and touching them cancels the pending auto-hide (as in portrait).
+        .background {
+            Color.clear.contentShape(Rectangle()).onTapGesture {}
+        }
+        .background {
+            NowPlayingControlsTouchObserver(isEnabled: !portraitControlsCollapsed) { active in
+                portraitControlsInteractionActive = active
+            }
+        }
+        .onChange(of: portraitControlsInteractionActive) { _ in
+            registerPortraitControlsActivity()
         }
     }
     #endif
@@ -1980,7 +2022,8 @@ struct NowPlayingView: View {
                     .frame(height: plan.metadataHeight)
                     .padding(.bottom, plan.metadataGap)
                 NowPlayingScrubber(showsRemainingTime: true, rowHeight: plan.progressHeight,
-                                   trackHeight: trackHeight)
+                                   trackHeight: trackHeight,
+                                   qualityGlowColor: colors.accent)
                     .padding(.bottom, plan.progressGap)
                 PlayerTransportControls(width: controlsWidth, height: plan.transportHeight,
                                         maxGlyphScale: plan.scale)
@@ -2052,7 +2095,8 @@ struct NowPlayingView: View {
                                        onAddToPlaylist: togglePlaylistPanel)
             }
             NowPlayingScrubber(showsRemainingTime: true, rowHeight: metrics.progressHeight,
-                               trackHeight: metrics.trackHeight)
+                               trackHeight: metrics.trackHeight,
+                               qualityGlowColor: colors.accent)
                 .frame(width: width)
             PlayerTransportControls(width: width)
             volumeControl(rowHeight: metrics.volumeHeight, trackHeight: metrics.trackHeight)
@@ -2161,10 +2205,10 @@ struct NowPlayingView: View {
     // MARK: - Lyrics column
 
     @ViewBuilder
-    private var lyricsColumn: some View {
+    private func lyricsColumn(showsKTV: Bool) -> some View {
         if let lyrics = player.lyrics, !lyrics.isEmpty {
             #if os(iOS)
-            if isKTVLyrics {
+            if showsKTV {
                 // KTV style: the MV / motion cover is the big picture in
                 // the middle (the song name lives only over it, in the
                 // page header), lyrics sit below it, and the transport
@@ -2427,6 +2471,8 @@ private struct NowPlayingTrackInfoRow: View {
     var usesPortraitHeaderSizing = false
     var movesMoreToDeviceRow = false
     var showsMoreBesideFavorite = false
+    /// Landscape hides favourite/more, keeping title and artist only.
+    var showsActions = true
     var metadataWidth: CGFloat? = nil
     /// Split player: metadata text follows the cover scale (Dynamic Type included).
     var metadataScale: CGFloat? = nil
@@ -2462,7 +2508,7 @@ private struct NowPlayingTrackInfoRow: View {
                         .clipped()
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    if let track = player.currentTrack {
+                    if showsActions, let track = player.currentTrack {
                         favoriteButton(for: track)
                         if !movesMoreToDeviceRow || showsMoreBesideFavorite {
                             NowPlayingTrackMoreMenu(track: track, onOpenDestination: onOpenDestination)
@@ -2940,6 +2986,8 @@ struct NowPlayingScrubber: View {
     var showsRemainingTime = false
     var rowHeight: CGFloat = 44
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
+    /// Artwork accent for the quality badge's glow (desaturated there).
+    var qualityGlowColor: Color? = nil
     var tint: Color = .white
     var showsQualityControl = true
     var alignsWithTrackSummary = false
@@ -3009,7 +3057,8 @@ struct NowPlayingScrubber: View {
         // Keep quality controls outside the seek gesture's subtree.
         .overlay(alignment: .bottom) {
             if showsQualityControl {
-                NowPlayingQualityControl(visibleFrame: $qualityBadgeFrame)
+                NowPlayingQualityControl(glowColor: qualityGlowColor ?? .white,
+                                         visibleFrame: $qualityBadgeFrame)
                     .frame(width: NowPlayingQualityControl.slotSize.width,
                            height: NowPlayingQualityControl.slotSize.height)
             }

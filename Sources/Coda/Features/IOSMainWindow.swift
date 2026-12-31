@@ -833,22 +833,33 @@ public struct IOSMainWindow: View {
     @State private var pagerTab: IOSTab = .home
     /// The tab being pushed out while the next is pushed in (iOS 16–25 tab stack).
     @State private var leavingTab: IOSTab?
+    /// Every tab still fading underneath the incoming one. Kept until the
+    /// latest transition settles, so rapid tab taps cannot drop an old page
+    /// out from under a half-faded new page (no show-through/flash).
+    @State private var departingTabs: Set<IOSTab> = []
     @State private var slideCount = 0
     /// The iOS 26 TabView's own selection. A plain `@State` binding, like the one 0.1.4
     /// gave it: with the computed `tabSelection` the Now Playing zoom lost the mini
     /// player as its source (see `iOS26TabInterface`).
     @State private var nativeTab: IOSTab = .home
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// 板块切换降级：系统 Reduce Motion 或低电量/低性能模式时只做短渐显，
+    /// 不做位移与缩放；不新增任何定时器，切换时按当前系统状态读取。
+    private var boardMotionReduced: Bool {
+        reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled
+    }
 
     /// One stable visibility signal per tab, injected into each tab
     /// stack. Without it the ambient backdrop fell back to a subject
     /// minted inside its body and rebuilt forever (build 187 freeze).
     @State private var tabVisibility: [IOSTab: TabVisibility] = [
-        .home: TabVisibility(), .picks: TabVisibility(visible: false),
+        .home: TabVisibility(), .discover: TabVisibility(visible: false),
+        .picks: TabVisibility(visible: false),
         .search: TabVisibility(visible: false), .library: TabVisibility(visible: false),
     ]
     @State private var showLogin = false
     @State private var homePath: [Destination] = []
+    @State private var discoverPath: [Destination] = []
     @State private var picksPath: [Destination] = []
     @State private var searchPath: [Destination] = []
     @State private var libraryPath: [Destination] = []
@@ -883,7 +894,7 @@ public struct IOSMainWindow: View {
             .environmentObject(player)
             .environmentObject(account)
         .onChange(of: account.sessionRevision) { _ in
-            homePath = []; picksPath = []; searchPath = []; libraryPath = []; iPadPath = []
+            homePath = []; discoverPath = []; picksPath = []; searchPath = []; libraryPath = []; iPadPath = []
         }
             .environmentObject(settings)
             .environmentObject(toasts)
@@ -1150,6 +1161,9 @@ public struct IOSMainWindow: View {
             Tab("推荐", systemImage: "house", value: .home) {
                 tabStack(.home) { HomeView() }
             }
+            Tab("新发现", systemImage: "sparkle", value: .discover) {
+                tabStack(.discover) { NewDiscoverView() }
+            }
             Tab("精选", systemImage: "sparkles", value: .picks) {
                 tabStack(.picks) { FeaturedPicksView() }
             }
@@ -1188,6 +1202,7 @@ public struct IOSMainWindow: View {
                 let width = proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing
                 ZStack {
                     page(.home, width: width) { tabStack(.home) { HomeView() } }
+                    page(.discover, width: width) { tabStack(.discover) { NewDiscoverView() } }
                     page(.picks, width: width) { tabStack(.picks) { FeaturedPicksView() } }
                     page(.search, width: width) { tabStack(.search) { SearchView(query: "").id(account.sessionRevision) } }
                     page(.library, width: width) { tabStack(.library) { LibraryView(showLogin: $showLogin) } }
@@ -1299,18 +1314,20 @@ public struct IOSMainWindow: View {
         PageSlideDirection.leavingForward = forward
         let from = selectedTab
         leavingTab = from
+        departingTabs.insert(from)
         // A tab chosen from code (the landscape bar): the native tab view would fade the
         // pages over each other, so the shown page is covered with its own picture first.
         var prepared: NativeTabPush.Prepared?
-        if #available(iOS 26.0, *), !reduceMotion, !tapped { prepared = NativeTabPush.prepare() }
+        if #available(iOS 26.0, *), !boardMotionReduced, !tapped { prepared = NativeTabPush.prepare() }
         let coverFlowBefore = isCoverFlowUp
         change()
         guard selectedTab != from else {
             prepared?.cancel()
             leavingTab = nil
+            departingTabs.remove(from)
             return settle()
         }
-        if #available(iOS 26.0, *), !reduceMotion {
+        if #available(iOS 26.0, *) {
             let tabForward = Self.order(of: selectedTab) > Self.order(of: from)
             // A page under Cover Flow is never shown in landscape: not the one it covered,
             // nor the one it is coming in over, which the tab view swaps in some frames
@@ -1318,18 +1335,29 @@ public struct IOSMainWindow: View {
             if let prepared {
                 prepared.run(forward: tabForward, tab: Self.order(of: selectedTab),
                              hidesOld: coverFlowBefore, hidesNew: isCoverFlowUp)
-            } else { NativeTabPush.push(forward: tabForward) }
+            } else {
+                // Native tab taps (and Reduce Motion) use a short cross-fade +
+                // subtle translation instead of the old full-width push.
+                NativeTabPush.push(forward: tabForward,
+                                   duration: boardMotionReduced ? AppAnimation.Board.reducedDuration
+                                                                : AppAnimation.Board.duration)
+            }
         }
-        withAnimation(reduceMotion ? nil : AppAnimation.PageSlide.animation) { pagerTab = selectedTab }
+        // Always animate the opacity cross-fade; Reduce Motion drops the
+        // translation/scale but keeps a 0.16s fade rather than a hard cut.
+        withAnimation(boardMotionReduced ? AppAnimation.Board.reducedAnimation : AppAnimation.Board.animation) {
+            pagerTab = selectedTab
+        }
         settle()
 
         func settle() {
             slideCount += 1
             let count = slideCount
-            // Well after the push has ended, so nothing still moving reads the reset.
-            DispatchQueue.main.asyncAfter(deadline: .now() + AppAnimation.PageSlide.duration + 0.3) {
+            // Well after the cross-fade has ended, so nothing still moving reads the reset.
+            DispatchQueue.main.asyncAfter(deadline: .now() + AppAnimation.Board.duration + 0.25) {
                 guard count == slideCount else { return }
                 leavingTab = nil
+                departingTabs.removeAll()
                 PageSlideDirection.forward = true
             }
         }
@@ -1353,6 +1381,7 @@ public struct IOSMainWindow: View {
     private func popToRoot(_ tab: IOSTab) {
         switch tab {
         case .home: homePath = []
+        case .discover: discoverPath = []
         case .picks: picksPath = []
         case .search: searchPath = []
         case .library: libraryPath = []
@@ -1388,13 +1417,13 @@ public struct IOSMainWindow: View {
         .environment(\.tabVisibility, tabVisibility[tab])
         .onAppear { syncTabVisibility() }
         .onChange(of: selectedTab) { _ in syncTabVisibility() }
-        .onChange(of: leavingTab) { _ in syncTabVisibility() }
+        .onChange(of: departingTabs) { _ in syncTabVisibility() }
     }
 
     private func syncTabVisibility() {
         let playerPresented = PlayerChromeState.shared.showNowPlaying
         for (tab, visibility) in tabVisibility {
-            visibility.set(!playerPresented && (tab == selectedTab || tab == leavingTab))
+            visibility.set(!playerPresented && (tab == selectedTab || departingTabs.contains(tab)))
         }
     }
 
@@ -1407,22 +1436,38 @@ public struct IOSMainWindow: View {
         @ViewBuilder _ content: () -> Content
     ) -> some View {
         let isShown = pagerTab == tab
+        let isDeparting = departingTabs.contains(tab) && !isShown
         let side: CGFloat = Self.order(of: tab) < Self.order(of: pagerTab) ? -1 : 1
+        // Incoming page fades in over the outgoing one (which stays opaque),
+        // with 12pt of directional drift and a 0.992 scale. All four pages
+        // stay mounted, so scroll offsets, navigation paths and first-load
+        // caches are never rebuilt by a tab change.
+        let reduced = boardMotionReduced
+        let shift: CGFloat = reduced ? 0 : side * (isDeparting ? AppAnimation.Board.translation * 0.5
+                                                                : AppAnimation.Board.translation)
+        let scale: CGFloat = reduced ? 1
+            : (isShown ? 1 : (isDeparting ? AppAnimation.Board.exitScale : AppAnimation.Board.enterScale))
         content()
             // Pages keep their last rows clear of the landscape bar.
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if isPhoneLandscape { Color.clear.frame(height: LandscapeChromeBar.height) }
             }
-            .offset(x: isShown ? 0 : side * width)
-            // A tab passing behind the two in motion stays out of sight.
-            .opacity(isShown || leavingTab == tab ? 1 : 0)
+            .scaleEffect(scale)
+            .offset(x: isShown ? 0 : shift)
+            // Departing pages stay opaque under the incoming page; only pages
+            // outside the transition are hidden.
+            .opacity(isShown || isDeparting ? 1 : 0)
             .allowsHitTesting(selectedTab == tab)
-            .zIndex(isShown ? 1 : 0)
+            // Most recently left page stays directly under the incoming page;
+            // older departing pages sit below it, so rapid taps never flash a
+            // page from two steps ago.
+            .zIndex(isShown ? 3 : (tab == leavingTab ? 2 : (isDeparting ? 1 : 0)))
     }
 
     private func binding(for tab: IOSTab) -> Binding<[Destination]> {
         switch tab {
         case .home: return $homePath
+        case .discover: return $discoverPath
         case .picks: return $picksPath
         case .search: return $searchPath
         case .library: return $libraryPath
@@ -1438,14 +1483,23 @@ public struct IOSMainWindow: View {
 enum NativeTabPush {
     /// A tab tapped in the native bar: the swap is still to be drawn, and a system push
     /// transition on the page container animates it.
-    static func push(forward: Bool) {
+    static func push(forward: Bool, duration: Double = AppAnimation.Board.duration) {
         guard let container = pageContainer() else { return }
+        // Fade cross-dissolve (no full-width slide): the outgoing page stays
+        // opaque underneath while the incoming one fades in, so the aurora /
+        // page background can never flash black or white mid-switch.
         let transition = CATransition()
-        transition.type = .push
-        transition.subtype = forward ? .fromRight : .fromLeft
-        transition.duration = AppAnimation.PageSlide.duration
-        transition.timingFunction = AppAnimation.PageSlide.timing
-        container.layer.add(transition, forKey: "coda.tabPush")
+        transition.type = .fade
+        transition.duration = duration
+        transition.timingFunction = AppAnimation.Board.timing
+        container.layer.add(transition, forKey: "coda.tabCrossfade")
+        let drift = CABasicAnimation(keyPath: "transform.translation.x")
+        drift.fromValue = (forward ? 1 : -1) * AppAnimation.Board.translation * (duration < AppAnimation.Board.duration ? 0.4 : 1)
+        drift.toValue = 0
+        drift.isAdditive = true
+        drift.duration = duration
+        drift.timingFunction = AppAnimation.Board.timing
+        container.layer.add(drift, forKey: "coda.tabDrift")
     }
 
     /// A tab chosen from code. The native tab view fades the two pages over each other,
@@ -1483,9 +1537,8 @@ enum NativeTabPush {
         }
 
         private func start(forward: Bool, hidesNew: Bool) {
-            let width = container.bounds.width
             let side: CGFloat = forward ? 1 : -1
-            let duration = AppAnimation.PageSlide.duration
+            let duration = AppAnimation.Board.duration
             CATransaction.begin()
             if hidesNew {
                 let hide = CABasicAnimation(keyPath: "opacity")
@@ -1496,23 +1549,43 @@ enum NativeTabPush {
                 container.layer.add(hide, forKey: "coda.tabHide")
             }
             CATransaction.setCompletionBlock { [picture] in picture?.removeFromSuperview() }
+            // New page translates in by 12pt (already opaque underneath).
             let incoming = CABasicAnimation(keyPath: "transform.translation.x")
-            incoming.fromValue = side * width
+            incoming.fromValue = side * AppAnimation.Board.translation
             incoming.toValue = 0
             incoming.isAdditive = true
             incoming.duration = duration
-            incoming.timingFunction = AppAnimation.PageSlide.timing
-            container.layer.add(incoming, forKey: "coda.tabPush")
+            incoming.timingFunction = AppAnimation.Board.timing
+            container.layer.add(incoming, forKey: "coda.tabDrift")
             NativeTabPush.dropFades(in: container, depth: 4)
             if let picture {
-                let outgoing = CABasicAnimation(keyPath: "transform.translation.x")
-                outgoing.fromValue = 0
-                outgoing.toValue = -side * width
-                outgoing.duration = duration
-                outgoing.timingFunction = AppAnimation.PageSlide.timing
-                outgoing.fillMode = .forwards
-                outgoing.isRemovedOnCompletion = false
-                picture.layer.add(outgoing, forKey: "coda.tabPush")
+                // Old snapshot stays opaque above the new page, fades out with
+                // half the drift and a 0.996 scale so the swap reads as a soft
+                // cross-dissolve, never a hard cut or a full-screen shove.
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 1
+                fade.toValue = 0
+                fade.duration = duration
+                fade.timingFunction = AppAnimation.Board.timing
+                fade.fillMode = .forwards
+                fade.isRemovedOnCompletion = false
+                picture.layer.add(fade, forKey: "coda.tabFade")
+                let drift = CABasicAnimation(keyPath: "transform.translation.x")
+                drift.fromValue = 0
+                drift.toValue = -side * AppAnimation.Board.translation * 0.5
+                drift.duration = duration
+                drift.timingFunction = AppAnimation.Board.timing
+                drift.fillMode = .forwards
+                drift.isRemovedOnCompletion = false
+                picture.layer.add(drift, forKey: "coda.tabDrift")
+                let shrink = CABasicAnimation(keyPath: "transform.scale")
+                shrink.fromValue = 1
+                shrink.toValue = AppAnimation.Board.exitScale
+                shrink.duration = duration
+                shrink.timingFunction = AppAnimation.Board.timing
+                shrink.fillMode = .forwards
+                shrink.isRemovedOnCompletion = false
+                picture.layer.add(shrink, forKey: "coda.tabScale")
             }
             CATransaction.commit()
             // The tab view starts its fade as SwiftUI hands it the selection, in this pass

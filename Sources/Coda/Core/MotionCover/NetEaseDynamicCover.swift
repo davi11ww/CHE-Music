@@ -14,54 +14,82 @@ import FoundationNetworking
 /// 4. WeAPI requests are serialized through a global gate (>= 0.85s spacing + back-off on empty bodies)
 ///    to avoid tripping NetEase WAF from concurrent page lookups.
 extension MotionCoverFetcher {
+    private enum NetEaseDynamicLookup {
+        case video(tall: URL, square: URL?)
+        case noVideo
+    }
+
     func neteaseDynamicCover(_ track: Track) async throws -> MotionCoverMatcher.Outcome? {
-        // `songplay/dynamic-cover` always answers 301 without a login `MUSIC_U`
-        // cookie. Skipping anonymous WeAPI calls avoids tripping WAF rate limits
-        // that would also block signed-in MV lookups later.
-        let hasLoginCookie = await MainActor.run {
-            MusicAccountManager.shared.accounts.contains {
-                $0.provider == .netease && ($0.credentials["MUSIC_U"]?.isEmpty == false)
-            }
-        }
-        guard hasLoginCookie else { return nil }
+        // `songplay/dynamic-cover` answers 301 without a logged-in MUSIC_U.
+        // Check both direct credentials and the plugin `cookie` blob; absence
+        // of login is an authorization boundary, not "this song has no
+        // motion cover", so it returns nil (unavailable) and is never cached
+        // as a negative.
+        let hasLogin = await WeAPI.hasLogin()
+        guard hasLogin else { return nil }
+        let target = RecordingTarget(track: track)
+
         var songIDs: [Int] = []
-        if track.provider == .netease, track.id > 0 { songIDs.append(track.id) }
-        if let found = try await neteaseSearchSongID(track), !songIDs.contains(found) {
+        if track.provider == .netease, track.id > 0 {
+            // Existing NetEase song id is a reliable identifier; still try it
+            // first without a search round-trip.
+            songIDs.append(track.id)
+        } else {
+            let search = try await neteaseSearchSongID(track, target: target)
+            guard let found = search.id else { return search.available ? .unmatched : nil }
             songIDs.append(found)
         }
         for songID in songIDs {
-            if let video = try await neteaseDynamicCoverVideo(songID: songID) {
-                return .video(albumID: "netease-\(songID)", tall: video, square: nil)
+            guard let lookup = try await neteaseDynamicCoverLookup(songID: songID) else {
+                // 301/5xx / WAF / network failure: temporary or unauthorized.
+                return nil
+            }
+            switch lookup {
+            case .video(let tall, let square):
+                let sq = (square != tall) ? square : nil
+                return .video(albumID: "netease-\(songID)", tall: tall, square: sq)
+            case .noVideo:
+                continue
             }
         }
-        return nil
+        return .noVideo
     }
 
-    private func neteaseSearchSongID(_ track: Track) async throws -> Int? {
+    private func neteaseSearchSongID(_ track: Track, target: RecordingTarget) async throws -> (id: Int?, available: Bool) {
         let artist = track.artists.first?.name ?? ""
         let keyword = "\(track.name) \(artist)".trimmingCharacters(in: .whitespaces)
-        guard !keyword.isEmpty else { return nil }
+        guard !keyword.isEmpty else { return (nil, true) }
+        var available = false
         if let json = try await weapi("cloudsearch/pc", [
-            "s": keyword, "type": "1", "offset": "0", "total": true, "limit": "6",
-        ]), let id = MVStreamCatalog.extractDynamicCoverSongID(json: json, title: track.name,
-                                                               artist: artist, duration: track.duration) {
-            return id
+            "s": keyword, "type": "1", "offset": "0", "total": true, "limit": "8",
+        ]) {
+            available = true
+            if let id = MVStreamCatalog.extractDynamicCoverSongID(
+                json: json, title: track.name, artist: artist, album: track.album.name,
+                duration: track.duration) {
+                return (id, true)
+            }
         }
         if let json = try await weapi("search/get", [
-            "s": keyword, "type": "1", "offset": "0", "total": true, "limit": "6",
+            "s": keyword, "type": "1", "offset": "0", "total": true, "limit": "8",
         ]) {
-            return MVStreamCatalog.extractDynamicCoverSongID(json: json, title: track.name,
-                                                             artist: artist, duration: track.duration)
+            available = true
+            if let id = MVStreamCatalog.extractDynamicCoverSongID(
+                json: json, title: track.name, artist: artist, album: track.album.name,
+                duration: track.duration) {
+                return (id, true)
+            }
         }
-        return nil
+        return (nil, available)
     }
 
-    private func neteaseDynamicCoverVideo(songID: Int) async throws -> URL? {
+    private func neteaseDynamicCoverLookup(songID: Int) async throws -> NetEaseDynamicLookup? {
         guard let json = try await weapi("songplay/dynamic-cover", ["songId": "\(songID)"]) else { return nil }
         let code = (json["code"] as? NSNumber)?.intValue ?? 0
-        // code 200 = ok. code 301 (not logged in) or 5xx = temporary/unavailable, never report "noVideo".
         guard code == 200 else { return nil }
-        return MVStreamCatalog.extractDynamicCoverURLs(json: json).tall
+        let urls = MVStreamCatalog.extractDynamicCoverURLs(json: json)
+        guard let tall = urls.tall ?? urls.square else { return .noVideo }
+        return .video(tall: tall, square: urls.square)
     }
 
     private func weapi(_ path: String, _ payload: [String: Any]) async throws -> [String: Any]? {
@@ -255,6 +283,13 @@ enum WeAPI {
             return json
         }
         return nil
+    }
+
+    /// Whether a NetEase login cookie (MUSIC_U) is available, accepting both
+    /// a direct credential key and the plugin's single `cookie` blob.
+    static func hasLogin() async -> Bool {
+        let info = await cookieInfo()
+        return info.cookie.contains("MUSIC_U=")
     }
 
     private static func cookieInfo() async -> (cookie: String, csrf: String) {

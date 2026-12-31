@@ -166,6 +166,8 @@ struct AggregateLibrarySections: View {
                     .padding(.horizontal, inset)
                 }
             }
+            // 平台分组 / 全部混合 / 紧凑列表切换：同一滚动区里淡入，不整块硬跳。
+            .contentCrossfade(on: layout)
             .alert("重命名歌单", isPresented: Binding(get: { renaming != nil },
                                                  set: { if !$0 { renaming = nil } })) {
                 TextField("歌单名称", text: $renameText)

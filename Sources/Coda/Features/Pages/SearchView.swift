@@ -633,6 +633,7 @@ private struct SearchResultsView: View {
     private var phoneLayout = PhonePageLayout()
     @ObservedObject private var aggregate: AggregateSearch
     @Environment(\.openDestination) private var openDestination
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(model: SearchViewModel, query: String, merged: SearchSession?, providers: [MusicProvider],
          source: SearchKindRoute.Source) {
@@ -658,23 +659,29 @@ private struct SearchResultsView: View {
     }
 
     var body: some View {
+        let branchTransition: AnyTransition = (reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled) ? .opacity : AppAnimation.Board.contentTransition
         VStack(alignment: .leading, spacing: model.tab == .all ? HomeLayout.sectionSpacing : 0) {
             if merged != nil, !aggregate.failedProviders.isEmpty, model.errorMessage == nil { failureNotice }
             if let error = model.errorMessage {
                 ErrorStateView(message: error) { Task { await model.load(tab: model.tab) } }
                     .frame(minHeight: 300)
+                    .transition(branchTransition)
             } else if isPending {
-                if model.tab == .all || model.tab == .songs {
-                    VStack(alignment: .leading, spacing: HomeLayout.songHeaderSpacing) {
-                        if model.tab == .all { songsHeader }
-                        MusicLibraryLoadingView(rowsPerColumn: model.tab == .all ? SearchLayout.songRows : 7,
-                                                scrollsHorizontally: model.tab == .all, showsHorizontalPanel: false)
+                Group {
+                    if model.tab == .all || model.tab == .songs {
+                        VStack(alignment: .leading, spacing: HomeLayout.songHeaderSpacing) {
+                            if model.tab == .all { songsHeader }
+                            MusicLibraryLoadingView(rowsPerColumn: model.tab == .all ? SearchLayout.songRows : 7,
+                                                    scrollsHorizontally: model.tab == .all, showsHorizontalPanel: false)
+                        }
+                    } else {
+                        ProgressView().frame(maxWidth: .infinity, minHeight: 300)
                     }
-                } else {
-                    ProgressView().frame(maxWidth: .infinity, minHeight: 300)
                 }
+                .transition(branchTransition)
             } else {
                 tabContent
+                    .transition(branchTransition)
             }
         }
         .environment(\.denseTrackRows, model.tab == .all)

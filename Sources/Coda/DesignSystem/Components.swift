@@ -152,21 +152,8 @@ struct SectionHeader: View {
 
 // MARK: - Badges
 
-struct PlayCountBadge: View {
-    let count: Int
-
-    var body: some View {
-        CoverBadge {
-            Image(systemName: "play.fill")
-                .font(.system(size: 8, weight: .bold))
-        } text: {
-            Text(Formatters.playCount(count))
-        }
-    }
-}
-
-/// A platform's mark and a short fact, such as a playlist's song count, styled
-/// like `PlayCountBadge` so the two corners of a cover match.
+/// A platform's mark and a short fact, such as a playlist's song count,
+/// laid on a cover's corner.
 struct CoverInfoBadge: View {
     let provider: MusicProvider
     let text: String
@@ -515,8 +502,13 @@ struct ContentCrossfade<Value: Equatable>: ViewModifier {
     let value: Value
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    /// 低电量与 Reduce Motion 一样降级：只做短渐显，不硬切。
+    private var reduced: Bool { reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled }
+
     func body(content: Content) -> some View {
-        content.animation(reduceMotion ? nil : AppAnimation.standard, value: value)
+        content.animation(reduced ? AppAnimation.Board.contentReducedAnimation
+                                   : AppAnimation.Board.contentAnimation,
+                          value: value)
     }
 }
 

@@ -18,7 +18,7 @@ enum CarPlayTemplateFactory {
         header: String? = nil
     ) -> [CPListSection] {
         let items = playlists.map { playlist -> CPListItem in
-            let item = CPListItem(text: playlist.name, detailText: playlist.playCount > 0 ? "\(formattedCount(playlist.playCount))次播放" : nil)
+            let item = CPListItem(text: playlist.name, detailText: nil)
             item.accessoryType = .none
             item.handler = { _, completion in
                 onPlaylistTap(playlist)
@@ -145,14 +145,6 @@ enum CarPlayTemplateFactory {
         }
     }
 
-    // MARK: - Formatting
-
-    /// Compact play-count formatter that returns Chinese-locale units when the count is large enough; smaller values are returned as a plain integer.
-    private static func formattedCount(_ count: Int) -> String {
-        if count >= 100_000_000 { return "\(count / 100_000_000)亿" }
-        if count >= 10_000 { return String(format: "%.1f万", Double(count) / 10_000) }
-        return "\(count)"
-    }
 }
 
 // MARK: - FM tab

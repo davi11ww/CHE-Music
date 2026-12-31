@@ -133,6 +133,7 @@ private enum DesktopChromeLayout {
 enum SidebarItem: Hashable {
     case downloaded
     case home
+    case discover
     case fm
     case search
     case account

@@ -464,24 +464,35 @@ enum MVStreamCatalog {
     }
 
     /// `cloudsearch/pc` or `search/get` (`type: 1`) → matching NetEase song id for dynamic cover.
-    static func extractDynamicCoverSongID(json: Any, title: String, artist: String, duration: TimeInterval = 0) -> Int? {
+    /// Requires title/artist/album/duration to agree via `RecordingMatcher.playback`;
+    /// a wrong or missing album/duration is rejected instead of risking another song's cover.
+    static func extractDynamicCoverSongID(json: Any, title: String, artist: String,
+                                          album: String = "", duration: TimeInterval = 0) -> Int? {
         guard let root = json as? [String: Any] else { return nil }
         let result = (root["result"] as? [String: Any]) ?? (root["data"] as? [String: Any]) ?? [:]
-        guard let songs = result["songs"] as? [[String: Any]] else { return nil }
+        guard let songs = result["songs"] as? [[String: Any]], duration > 0 else { return nil }
+        let target = RecordingTarget(title: title, artists: [artist], album: album, duration: duration)
         for song in songs {
             guard let id = (song["id"] as? NSNumber)?.intValue, id > 0,
                   let name = song["name"] as? String else { continue }
-            var artistName = song["artistName"] as? String ?? ""
-            if artistName.isEmpty, let artists = (song["ar"] as? [[String: Any]] ?? song["artists"] as? [[String: Any]]) {
-                artistName = artists.compactMap { $0["name"] as? String }.joined(separator: "/")
+            var artistNames: [String] = []
+            if let artists = (song["ar"] as? [[String: Any]]) ?? (song["artists"] as? [[String: Any]]) {
+                artistNames = artists.compactMap { $0["name"] as? String }
+            } else if let artistName = song["artistName"] as? String, !artistName.isEmpty {
+                artistNames = [artistName]
             }
-            if matches(candidateTitle: name, candidateArtist: artistName, title: title, artist: artist) {
-                if duration > 0, let dt = song["dt"] as? NSNumber ?? song["duration"] as? NSNumber {
-                    let secs = dt.doubleValue > 10_000 ? dt.doubleValue / 1000 : dt.doubleValue
-                    if secs > 0, abs(secs - duration) > 25 { continue }
-                }
-                return id
+            let albumName = ((song["al"] as? [String: Any]) ?? (song["album"] as? [String: Any]))?["name"] as? String
+                ?? song["albumName"] as? String
+                ?? ""
+            if !album.isEmpty {
+                guard !albumName.isEmpty, MotionCoverMatcher.sameRelease(albumName, album) else { continue }
             }
+            guard let dt = song["dt"] as? NSNumber ?? song["duration"] as? NSNumber else { continue }
+            let seconds = dt.doubleValue > 10_000 ? dt.doubleValue / 1000 : dt.doubleValue
+            guard seconds > 0, RecordingMatcher.score(
+                title: name, artists: artistNames, album: albumName.isEmpty ? nil : albumName,
+                duration: seconds, target: target, policy: .playback) != nil else { continue }
+            return id
         }
         return nil
     }

@@ -58,6 +58,14 @@ struct PlaybackQueueCandidate: Equatable {
 }
 
 enum PlaybackQueuePlan {
+    /// Uniform Fisher–Yates shuffle backed by the system random source.
+    /// Every entry — and therefore every possible first song — is equally
+    /// likely, duplicate occurrences are preserved, and no entry is dropped.
+    static func shuffled<T>(_ items: [T]) -> [T] {
+        var generator = SystemRandomNumberGenerator()
+        return items.shuffled(using: &generator)
+    }
+
     /// Commits the edited future order into one queue. Priority entries become
     /// ordinary queue entries so dragging across that boundary changes playback
     /// order too. The current song, history, and undisplayed tail stay intact.

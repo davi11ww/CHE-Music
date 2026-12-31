@@ -134,10 +134,8 @@
 "专辑" = "Album";
 "歌手" = "Artist";
 "该歌手" = "this artist";
-"%lld 首 · %@ 次播放 · 更新于 %@" = "%lld songs · %@ plays · Updated %@";
 "%lld 首 · %@ · %@" = "%lld songs · %@ · %@";
 "%lld 首歌曲 · %lld 张专辑" = "%lld songs · %lld albums";
-"%lld 首歌曲 · %@ 次播放" = "%lld songs · %@ plays";
 "%lld 首歌曲" = "%lld songs";
 "%lld 首热门歌曲" = "%lld top songs";
 "播放全部" = "Play All";

@@ -34,19 +34,30 @@ private final class MainWindowSettingsState: ObservableObject {
     }
 }
 
-/// How a tab page moves aside: on Mac it fades in place, the page coming in drawn above
-/// the one going; on iPhone and iPad it is pushed a full width to the side it lies on.
+/// Shared board switch for iPad/compact iOS and macOS: the incoming page fades
+/// in above the outgoing one (which stays opaque underneath) with a restrained
+/// 12pt directional drift and 0.992 scale. Reduce Motion drops drift/scale and
+/// uses the 0.16s fade, never a hard cut. Pages stay mounted, so state and
+/// scroll positions survive every switch.
 private struct TabPageSwitch: ViewModifier {
     let isShown: Bool
+    let isLeaving: Bool
     let side: CGFloat
-    let width: CGFloat
+    let reduceMotion: Bool
 
     func body(content: Content) -> some View {
-        if AppAnimation.PageSwitch.fades {
-            content.opacity(isShown ? 1 : 0)
-        } else {
-            content.offset(x: isShown ? 0 : side * width)
-        }
+        let visible = isShown || isLeaving
+        let shift: CGFloat = reduceMotion ? 0
+            : (isShown ? 0 : side * (isLeaving ? AppAnimation.Board.translation * 0.5
+                                               : AppAnimation.Board.translation))
+        let scale: CGFloat = reduceMotion ? 1
+            : (isShown ? 1 : (isLeaving ? AppAnimation.Board.exitScale : AppAnimation.Board.enterScale))
+        content
+            .scaleEffect(scale)
+            // Keep offset directly on the stack before outer opacity: on iOS 16
+            // an opacity effect layer inside offset freezes NavigationStack hit-testing.
+            .offset(x: shift)
+            .opacity(visible ? 1 : 0)
     }
 }
 
@@ -74,8 +85,8 @@ struct MainWindow: View {
 #endif
     @State private var destinationRouter = DestinationRouter()
     @State private var loginRouter = ActionRouter()
-    @State private var popRouters: [IOSTab: ActionRouter] = [.home: ActionRouter(), .picks: ActionRouter(), .search: ActionRouter(), .library: ActionRouter()]
-    @State private var tabVisibility: [IOSTab: TabVisibility] = [.home: TabVisibility(), .picks: TabVisibility(visible: false), .search: TabVisibility(visible: false), .library: TabVisibility(visible: false)]
+    @State private var popRouters: [IOSTab: ActionRouter] = [.home: ActionRouter(), .discover: ActionRouter(), .picks: ActionRouter(), .search: ActionRouter(), .library: ActionRouter()]
+    @State private var tabVisibility: [IOSTab: TabVisibility] = [.home: TabVisibility(), .discover: TabVisibility(visible: false), .picks: TabVisibility(visible: false), .search: TabVisibility(visible: false), .library: TabVisibility(visible: false)]
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(iOS)
@@ -117,9 +128,12 @@ struct MainWindow: View {
     @State private var selectedTab: IOSTab = .home
     @State private var pagerTab: IOSTab = .home
     @State private var leavingTab: IOSTab?
+    /// All pages still fading under the incoming one during rapid switches.
+    @State private var departingTabs: Set<IOSTab> = []
     @State private var leavingTabCoveredByCoverFlow = false
     @State private var slideCount = 0
     @State private var homePath: [Destination] = []
+    @State private var discoverPath: [Destination] = []
     @State private var picksPath: [Destination] = []
     @State private var searchPath: [Destination] = []
     @State private var libraryPath: [Destination] = []
@@ -140,6 +154,7 @@ struct MainWindow: View {
     private func binding(for tab: IOSTab) -> Binding<[Destination]> {
         switch tab {
         case .home: return $homePath
+        case .discover: return $discoverPath
         case .picks: return $picksPath
         case .search: return $searchPath
         case .library: return $libraryPath
@@ -205,6 +220,7 @@ struct MainWindow: View {
         stageWithLifecycle
             .onChange(of: accountSession.sessionRevision) { _ in
                 homePath = []
+                discoverPath = []
                 picksPath = []
                 searchPath = []
                 libraryPath = []
@@ -508,6 +524,7 @@ struct MainWindow: View {
         ZStack {
             ZStack {
                 tabPage(.home, width: size.width) { HomeView() }
+                tabPage(.discover, width: size.width) { NewDiscoverView() }
                 tabPage(.picks, width: size.width) { FeaturedPicksView() }
                 tabPage(.search, width: size.width) {
                     SearchView(query: "", focusRequested: $searchFocusRequested).id(accountSession.sessionRevision)
@@ -578,7 +595,7 @@ struct MainWindow: View {
         @ViewBuilder _ content: () -> Content
     ) -> some View {
         let isShown = pagerTab == tab
-        let isVisible = isShown || leavingTab == tab
+        let isVisible = isShown || departingTabs.contains(tab)
         // The desktop Now Playing page overlays the window; pause the hidden
         // tab's ambient/auto animations while it is up, just like iOS.
         let isContentVisible = isVisible && !playerChrome.showNowPlaying
@@ -587,8 +604,10 @@ struct MainWindow: View {
             || (tab == leavingTab && leavingTabCoveredByCoverFlow)
         let isHidden = !isVisible || coveredByCoverFlow
         let safeWidth = max(width, 1)
-        let slideAnimation: Animation? = leavingTab != nil && !(reduceMotion && !AppAnimation.PageSwitch.fades)
-            ? AppAnimation.PageSwitch.animation : nil
+        let reducedBoardMotion = reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled
+        let slideAnimation: Animation? = leavingTab != nil
+            ? (reducedBoardMotion ? AppAnimation.Board.reducedAnimation : AppAnimation.Board.animation)
+            : nil
         return tabStack(tab, width: safeWidth, content)
             // A constant reference: switching pages must not change the environment.
             .environment(\.tabVisibility, tabVisibility[tab])
@@ -598,13 +617,14 @@ struct MainWindow: View {
             // effect layer inside `.offset` leaves the nested `NavigationStack`'s UIKit/hit-test
             // frame frozen at its initial off-screen offset after sliding into view.
             .modifier(TabPageSwitch(isShown: isShown,
+                                    isLeaving: leavingTab == tab || departingTabs.contains(tab),
                                     side: Self.order(of: tab) < Self.order(of: pagerTab) ? -1 : 1,
-                                    width: safeWidth))
+                                    reduceMotion: reducedBoardMotion))
             .animation(slideAnimation, value: pagerTab)
             .opacity(isHidden ? 0 : 1)
             .animation(nil, value: isHidden)
             .allowsHitTesting(selectedTab == tab)
-            .zIndex(isShown ? 1 : 0)
+            .zIndex(isShown ? 3 : (tab == leavingTab ? 2 : (departingTabs.contains(tab) ? 1 : 0)))
     }
 
     private func tabStack<Content: View>(
@@ -615,6 +635,7 @@ struct MainWindow: View {
         let path = binding(for: tab)
         let scrollSection: SidebarItem = switch tab {
         case .home: .home
+        case .discover: .discover
         case .picks: .home
         case .search: .search
         case .library: .account
@@ -785,6 +806,7 @@ struct MainWindow: View {
     private func popToRoot(_ tab: IOSTab) {
         switch tab {
         case .home: homePath = []
+        case .discover: discoverPath = []
         case .picks: picksPath = []
         case .search: searchPath = []
         case .library: libraryPath = []
@@ -810,6 +832,7 @@ struct MainWindow: View {
         let from = selectedTab
         let leavingCoverFlow = isCoverFlowUp
         leavingTab = from
+        departingTabs.insert(from)
         leavingTabCoveredByCoverFlow = leavingCoverFlow
         change()
         #if os(iOS)
@@ -817,6 +840,7 @@ struct MainWindow: View {
         #endif
         guard selectedTab != from else {
             leavingTab = nil
+            departingTabs.remove(from)
             leavingTabCoveredByCoverFlow = false
             return settle()
         }
@@ -829,9 +853,10 @@ struct MainWindow: View {
         func settle() {
             slideCount += 1
             let count = slideCount
-            DispatchQueue.main.asyncAfter(deadline: .now() + AppAnimation.PageSwitch.duration + 0.3) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + AppAnimation.Board.duration + 0.25) {
                 guard count == slideCount else { return }
                 leavingTab = nil
+                departingTabs.removeAll()
                 leavingTabCoveredByCoverFlow = false
                 PageSlideDirection.forward = true
             }
@@ -843,6 +868,8 @@ struct MainWindow: View {
             switch item {
             case .home:
                 openShortcut(.tab(.home))
+            case .discover:
+                openShortcut(.tab(.discover))
             case .search:
                 openShortcut(.tab(.search))
             case .account:
@@ -1253,6 +1280,8 @@ struct SidebarDestinationView: View {
             DownloadedMusicView()
         case .home:
             HomeView()
+        case .discover:
+            NewDiscoverView()
         case .fm:
             FMView()
         case .account:

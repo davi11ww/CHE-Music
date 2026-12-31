@@ -314,7 +314,6 @@ struct CoverCardBody: View {
     var playlistID: Int?
     let title: String
     var subtitle: String?
-    var playCount: Int = 0
     var size: CGFloat = Theme.Layout.cardSize
     var cornerRadius: CGFloat = Theme.Radius.cover
     var reservesTitleSpace = false
@@ -334,12 +333,6 @@ struct CoverCardBody: View {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
                 )
-                .overlay(alignment: .topTrailing) {
-                    if playCount > 0 {
-                        PlayCountBadge(count: playCount)
-                            .padding(Theme.Spacing.small)
-                    }
-                }
                 .overlay(alignment: .topLeading) {
                     if let badge, let badgeLabel {
                         CoverInfoBadge(provider: badge, text: badgeLabel)

@@ -471,6 +471,9 @@ enum AggregateFeatureSlot: Identifiable, Equatable {
 final class AggregateHomeModel: ObservableObject {
     static let shared = AggregateHomeModel()
     @Published private(set) var homes: [AggregateProviderHome] = []
+    /// 首页磁盘快照（HomeFeatureCache）是否已完成一次异步读盘/解码（无论有没有命中）。
+    /// 首页骨架在它为 false 时继续摆占位，不闪「无内容」。
+    @Published private(set) var cachePreloadFinished = false
     /// Monotonic version bumped whenever home content or covers change, so
     /// the home section list can memoize instead of recomputing on every
     /// `AggregateMode` publish.
@@ -713,6 +716,13 @@ final class AggregateHomeModel: ObservableObject {
         sectionRevision &+= 1
         scheduleAmbientCoverRebuild()
         objectWillChange.send()
+    }
+
+    /// HomeFeatureCache 异步预加载完成后调用：先标记“预加载已结束”，再补建缓存 home /
+    /// 把快照补种进空字段。即使一条快照都没有，Published 变化也会让首页从骨架切到空态。
+    func cachePreloadDidFinish() {
+        if !cachePreloadFinished { cachePreloadFinished = true }
+        refreshCachedFeatureSeeds()
     }
 
     /// HomeFeatureCache 异步预加载完成后调用：补建缓存 home / 把快照补种进空字段。

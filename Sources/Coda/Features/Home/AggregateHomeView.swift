@@ -69,6 +69,7 @@ struct AggregateHomeView: View {
                     }
                     PlayerClearanceSpacer()
                 }
+                .contentCrossfade(on: model.homes.isEmpty)
             }
             .pageHeaderTopPadding(phoneLayout.contentInset - 8)
             .appTabRootTitleLift(pageTopPadding: phoneLayout.contentInset - 8)
