@@ -859,10 +859,10 @@ final class NewDiscoverModel: ObservableObject {
                 || activeLiveAlbums != nil || activeLivePlaylists != nil
                 || activeInterviews != nil else { continue }
             let songs = activeSongs?.map(\.track) ?? cached?.songs ?? []
-            let albums = activeAlbums?.map(\.album) ?? cached.map { $0.albums.map { $0.summary } } ?? []
+            let albums = activeAlbums?.map(\.album) ?? cached.map { slice in slice.albums.map { album in album.summary } } ?? []
             let tracks = searchedLive?.map(\.track) ?? cached?.liveTracks ?? []
             let liveAlbumList = activeLiveAlbums?.map(\.album)
-                ?? cached.map { $0.liveAlbums.map { $0.summary } } ?? []
+                ?? cached.map { slice in slice.liveAlbums.map { album in album.summary } } ?? []
             let livePlaylists = activeLivePlaylists?.map(\.playlist) ?? cached?.livePlaylists ?? []
             let interviews = activeInterviews?.map(\.playlist) ?? cached?.interviews ?? []
             guard !songs.isEmpty || !albums.isEmpty || !tracks.isEmpty
