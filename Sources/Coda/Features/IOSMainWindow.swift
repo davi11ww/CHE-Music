@@ -913,10 +913,17 @@ public struct IOSMainWindow: View {
             .modifier(PlaybackLifecycle())
             .modifier(PluginInterfaceHost())
             .modifier(PlayerChromeGate { ScreenAwake(enabled: settings.keepNowPlayingAwake && $0) })
+            // The full-screen player leaves the presenting tab mounted (and on
+            // iOS 16–17 it is a UIKit over-full-screen presentation). Pause every
+            // tab's ambient/automatic animation while Now Playing is up: otherwise
+            // the home cover wall / featured carousel CADisplayLink / aurora keep
+            // burning a second GPU/CPU budget behind the opaque player.
+            .modifier(PlayerChromeTabPause { _ in syncTabVisibility() })
             .task {
                 // Off the cold-start critical path: the splash and first
                 // frame come first, warm-up follows.
                 try? await Task.sleep(for: .seconds(1.2))
+                guard scenePhase != .background else { return }
                 _ = await ArtworkFlowRenderer.prepared()
             }
             .task {
@@ -1385,8 +1392,9 @@ public struct IOSMainWindow: View {
     }
 
     private func syncTabVisibility() {
+        let playerPresented = PlayerChromeState.shared.showNowPlaying
         for (tab, visibility) in tabVisibility {
-            visibility.set(tab == selectedTab || tab == leavingTab)
+            visibility.set(!playerPresented && (tab == selectedTab || tab == leavingTab))
         }
     }
 
@@ -1583,6 +1591,17 @@ private struct PlayerChromeGate<Gated: ViewModifier>: ViewModifier {
 
     func body(content: Content) -> some View {
         content.modifier(gated(chrome.showNowPlaying))
+    }
+}
+
+/// Calls `onChange` whenever the full-screen player opens or closes without
+/// making the hosting window body observe `PlayerChromeState`.
+private struct PlayerChromeTabPause: ViewModifier {
+    @ObservedObject private var chrome = PlayerChromeState.shared
+    let onChange: (Bool) -> Void
+
+    func body(content: Content) -> some View {
+        content.onReceive(chrome.$showNowPlaying) { onChange($0) }
     }
 }
 

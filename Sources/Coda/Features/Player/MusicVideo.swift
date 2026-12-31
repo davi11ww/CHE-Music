@@ -46,6 +46,8 @@ final class MusicVideoModel: ObservableObject {
     // Build 227 feedback #3 — streaming lookup state.
     /// One lookup task per track key (shared by prefetch + KTV load).
     private var lookupTasks: [String: Task<Void, Never>] = [:]
+    private var lookupTokens: [String: UUID] = [:]
+    private var secondChanceTasks: [String: Task<Void, Never>] = [:]
     /// Latest progressive result per key, so a `load` arriving mid-lookup can
     /// immediately show what prefetch already found.
     private var progressByKey: [String: MVLookupProgress] = [:]
@@ -119,15 +121,34 @@ final class MusicVideoModel: ObservableObject {
         startedAtByKey[key] = started
         progressByKey[key] = nil
         RunLog.info(.playback, "KTV MV 取流开始(\(reason)) track=\(track.name)")
+        let token = UUID()
+        lookupTokens[key] = token
         lookupTasks[key] = Task { [weak self] in
             let final = await MusicVideoLookup.candidates(for: track) { [weak self] progress in
-                guard let self else { return }
+                guard let self, self.lookupTokens[key] == token else { return }
                 self.absorb(progress, for: key, track: track)
             }
-            guard let self else { return }
+            // A background suspension cancels this task and clears its token;
+            // a late partial/final result must never be cached or applied.
+            guard let self, !Task.isCancelled, self.lookupTokens[key] == token else { return }
+            self.lookupTokens[key] = nil
             self.lookupTasks[key] = nil
             self.finishLookup(final, for: key, track: track, started: started)
         }
+    }
+
+    /// Cancels multi-source MV searches and the delayed preview→full-MV
+    /// second-chance lookup when the app leaves the foreground. Returning to
+    /// the foreground re-runs `prefetch`/`load` from NowPlayingView's
+    /// scenePhase-keyed tasks, so no lookup progress is required to survive.
+    /// Already-resolved video URLs/caches are kept untouched.
+    func suspendBackgroundLookups() {
+        let tasks = Array(lookupTasks.values) + Array(secondChanceTasks.values)
+        lookupTasks.removeAll()
+        lookupTokens.removeAll()
+        secondChanceTasks.removeAll()
+        secondChanceInFlightFor = nil
+        for task in tasks { task.cancel() }
     }
 
     /// Applies a progressive lookup snapshot. Full-length candidates always
@@ -207,17 +228,23 @@ final class MusicVideoModel: ObservableObject {
     private func scheduleFullMVSecondChance(track: Track, trackKey: String) {
         guard secondChanceInFlightFor != trackKey else { return }
         secondChanceInFlightFor = trackKey
-        Task { [weak self] in
+        secondChanceTasks[trackKey]?.cancel()
+        secondChanceTasks[trackKey] = Task { [weak self] in
             // First immediate cross-source pass if first candidates were preview-only:
             // QQ mid lookup / NetEase gate might have finished late or rate-limited.
             try? await Task.sleep(nanoseconds: 8_000_000_000)
             guard let self, !Task.isCancelled,
                   self.currentTrack.map(Self.key) == trackKey,
                   self.isPreviewOnly else {
-                await MainActor.run { self?.secondChanceInFlightFor = nil }
+                if let self {
+                    self.secondChanceTasks[trackKey] = nil
+                    self.secondChanceInFlightFor = nil
+                }
                 return
             }
             let full = await MusicVideoLookup.fullLengthOnlyLookup(for: track)
+            guard let self, !Task.isCancelled else { return }
+            self.secondChanceTasks[trackKey] = nil
             self.secondChanceInFlightFor = nil
             guard self.currentTrack.map(Self.key) == trackKey else { return }
             if let bestFull = full.first(where: { !$0.isPreview && !$0.isExpired() && $0.hasAudio }) {
@@ -243,6 +270,8 @@ final class MusicVideoModel: ObservableObject {
         lookupFinished = false
         lookupTasks[requestedKey]?.cancel()
         lookupTasks[requestedKey] = nil
+        let token = UUID()
+        lookupTokens[requestedKey] = token
         firstCandidateLoggedKeys.remove(requestedKey)
         // Drop the failed URL first so the first fresh candidate is applied
         // (otherwise `absorb` would only refresh the candidate list).
@@ -251,9 +280,11 @@ final class MusicVideoModel: ObservableObject {
         startedAtByKey[requestedKey] = started
         RunLog.info(.playback, "KTV MV 重新取流 track=\(track.name)")
         let list = await MusicVideoLookup.candidates(for: track) { [weak self] progress in
-            guard let self else { return }
+            guard let self, self.lookupTokens[requestedKey] == token else { return }
             self.absorb(progress, for: requestedKey, track: track)
         }
+        guard !Task.isCancelled, lookupTokens[requestedKey] == token else { return }
+        lookupTokens[requestedKey] = nil
         guard currentTrack.map(Self.key) == requestedKey else { return }
         finishLookup(list, for: requestedKey, track: track, started: started)
         if isPreviewOnly { scheduleFullMVSecondChance(track: track, trackKey: requestedKey) }
@@ -462,12 +493,21 @@ struct SyncedMusicVideoView: UIViewRepresentable {
                 DispatchQueue.main.async { self?.logFirstFrameIfNeeded() }
             }
             if playerLayer.isReadyForDisplay { logFirstFrameIfNeeded() }
+            applyPlayback()
+        }
+
+        private func startHealthTimer() {
+            guard healthTimer == nil else { return }
             let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
                 self?.checkHealth()
             }
             RunLoop.main.add(timer, forMode: .common)
             healthTimer = timer
-            applyPlayback()
+        }
+
+        private func stopHealthTimer() {
+            healthTimer?.invalidate()
+            healthTimer = nil
         }
 
         private var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
@@ -512,8 +552,10 @@ struct SyncedMusicVideoView: UIViewRepresentable {
                     }
                 }
                 player.play()
+                startHealthTimer()
             } else {
                 player.pause()
+                stopHealthTimer()
             }
         }
 
@@ -546,8 +588,7 @@ struct SyncedMusicVideoView: UIViewRepresentable {
         }
 
         private func releasePlayer() {
-            healthTimer?.invalidate()
-            healthTimer = nil
+            stopHealthTimer()
             readyObservation?.invalidate()
             readyObservation = nil
             firstFrameObservation?.invalidate()
@@ -616,6 +657,8 @@ final class KTVAmbientFrameSampler {
         link.add(to: .main, forMode: .common)
         displayLink = link
     }
+
+    var isStopped: Bool { displayLink == nil }
 
     func stop() {
         displayLink?.invalidate()
@@ -721,11 +764,22 @@ struct KTVAmbientMVBackdrop: UIViewRepresentable {
         var sampler = KTVAmbientFrameSampler()
         weak var imageView: UIImageView?
         private var currentURL: URL?
+        private var playing = false
 
         func update(url: URL, playing: Bool) {
-            guard currentURL != url else { return }
+            if currentURL == url, self.playing == playing { return }
+            let urlChanged = currentURL != url
             currentURL = url
-            if let imageView {
+            self.playing = playing
+            guard playing else {
+                sampler.stop()
+                return
+            }
+            guard let imageView else { return }
+            // Re-starting on url change or on returning to the foreground
+            // creates a fresh sampler/display link; hiding or backgrounding
+            // stops it completely (no 8 fps wakeups while invisible).
+            if urlChanged || sampler.isStopped {
                 sampler.start(url: url, imageView: imageView)
             }
         }

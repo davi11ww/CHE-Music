@@ -206,6 +206,12 @@ private final class KTVFluidLayerView: UIView {
     private static let textureLock = NSLock()
     nonisolated(unsafe) private static var textureCache: [String: CGImage] = [:]
 
+    fileprivate static func trimTextureCache() {
+        textureLock.lock()
+        textureCache.removeAll(keepingCapacity: false)
+        textureLock.unlock()
+    }
+
     private static func blobTexture(color: UIColor) -> CGImage? {
         let key: String = {
             var h: CGFloat = 0, s: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
@@ -394,4 +400,8 @@ private enum CALayerPhaseSpeed {
         CATransaction.commit()
     }
 }
+func trimKTVFluidTextureCache() {
+    KTVFluidLayerView.trimTextureCache()
+}
+
 #endif

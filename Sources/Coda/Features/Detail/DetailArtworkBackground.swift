@@ -53,6 +53,12 @@ actor DetailArtworkProvider {
         cache.object(forKey: url as NSURL)?.assets
     }
 
+    /// Memory-warning relief: blurred cover backgrounds are fully rebuildable
+    /// from ImageCache/network; drop only this 12 MB decoded-asset cache.
+    func trimMemory() {
+        cache.removeAllObjects()
+    }
+
     func assets(for url: URL) async -> DetailArtworkAssets? {
         if let cached = cache.object(forKey: url as NSURL) { return cached.assets }
         if let existing = inflight[url] { return await existing.value }

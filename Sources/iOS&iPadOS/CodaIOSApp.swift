@@ -20,6 +20,14 @@ final class DownloadAppDelegate: NSObject, UIApplicationDelegate {
         return true
     }
 
+    /// iOS memory warning: drop only rebuildable visual caches (never
+    /// downloads, favorites, history, offline files or login state). Visible
+    /// SwiftUI views keep their current images; the cover wall reloads its
+    /// slots from ImageCache/disk when needed.
+    func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
+        Task { @MainActor in MemoryPressureRelief.handle() }
+    }
+
     func application(_ application: UIApplication, handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
         OfflineDownloadEvents.handleBackgroundSession(identifier: identifier, completion: completionHandler)

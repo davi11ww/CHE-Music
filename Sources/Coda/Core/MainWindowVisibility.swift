@@ -77,3 +77,21 @@ final class MainWindowVisibility: ObservableObject {
         if active != isActive { isActive = active }
     }
 }
+
+extension MainWindowVisibility {
+    /// Suspends until the app is active again without a polling timer.
+    /// Background-deferred non-audio work (plugin staggering, offline
+    /// playlist sync) parks on the system's `didBecomeActive` notification
+    /// instead of waking every 200 ms. macOS returns immediately.
+    @MainActor
+    func waitUntilActive() async {
+        #if os(iOS)
+        while !isActive, !Task.isCancelled {
+            for await _ in NotificationCenter.default.notifications(named: UIApplication.didBecomeActiveNotification) {
+                if Task.isCancelled { return }
+                break
+            }
+        }
+        #endif
+    }
+}

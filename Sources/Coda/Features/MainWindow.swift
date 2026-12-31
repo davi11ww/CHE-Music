@@ -579,7 +579,10 @@ struct MainWindow: View {
     ) -> some View {
         let isShown = pagerTab == tab
         let isVisible = isShown || leavingTab == tab
-        let isContentVisible = isVisible && !(tab == selectedTab && isCoverFlowUp)
+        // The desktop Now Playing page overlays the window; pause the hidden
+        // tab's ambient/auto animations while it is up, just like iOS.
+        let isContentVisible = isVisible && !playerChrome.showNowPlaying
+            && !(tab == selectedTab && isCoverFlowUp)
         let coveredByCoverFlow = (tab == selectedTab && hidesSelectedTabBehindCoverFlow)
             || (tab == leavingTab && leavingTabCoveredByCoverFlow)
         let isHidden = !isVisible || coveredByCoverFlow

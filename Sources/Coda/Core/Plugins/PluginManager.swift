@@ -2,6 +2,9 @@ import Combine
 import CryptoKit
 import Foundation
 import os.log
+#if os(iOS)
+import UIKit
+#endif
 
 /// How a plugin source takes part: everywhere, only for matching (streams and
 /// lyrics for other platforms' songs), or not at all (folia's three states).
@@ -309,8 +312,19 @@ final class PluginManager: ObservableObject {
         guard staggerTask == nil else { return }
         staggerTask = Task { @MainActor in
             while !deferredPluginIDs.isEmpty, !Task.isCancelled {
-                while Date() < staggerWakeAt, !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(200))
+                let wait = staggerWakeAt.timeIntervalSinceNow
+                if wait > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(max(0, wait) * 1_000_000_000))
+                }
+                if Task.isCancelled { break }
+                let wasActive = MainWindowVisibility.shared.isActive
+                await MainWindowVisibility.shared.waitUntilActive()
+                if Task.isCancelled { break }
+                if !wasActive {
+                    // Resumed from background: leave the first frame to the
+                    // player/current page, then stagger this one plugin start.
+                    try? await Task.sleep(for: .milliseconds(350))
+                    if Task.isCancelled { break }
                 }
                 guard let next = nextDeferredPluginID() else { break }
                 deferredPluginIDs.removeAll { $0 == next }

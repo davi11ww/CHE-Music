@@ -97,6 +97,7 @@ private struct PanelRefreshModifier: ViewModifier {
     @ObservedObject private var networkObserver = DownloadNetworkObserver.shared
     @State private var revision = 0
     @State private var tabVisible = true
+    @State private var wasBackgrounded = false
     @State private var inflight = Inflight()
     let key: String
 
@@ -176,6 +177,9 @@ private struct PanelRefreshModifier: ViewModifier {
             .refreshable { await run(force: true) }
             .onReceive(NotificationCenter.default.publisher(for: .panelDataChanged)) { _ in revision += 1 }
             .onChange(of: revision) { Task { await runForRevision() } }
+            .onChange(of: phase) { _, newPhase in
+                if newPhase == .background { wasBackgrounded = true }
+            }
             .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { tabVisible = $0 }
             // All four tab roots stay mounted in the custom pager. Only the
             // tab actually on screen may run automatic refresh work; a hidden
@@ -183,6 +187,22 @@ private struct PanelRefreshModifier: ViewModifier {
             // visible again. Pull-to-refresh still runs on demand.
             .task(id: "\(context)|visible:\(tabVisible)") {
                 guard phase == .active, tabVisible else { return }
+                // Foreground recovery tiers: the first frame belongs to the
+                // current screen/player/lyrics. Automatic panel refreshes
+                // that were parked while backgrounded are spread over
+                // 40...390 ms by a stable key-derived slot (and stay
+                // cancellable/coalesced), instead of all firing in the same
+                // run-loop turn as the return transition. Initial launch
+                // (never backgrounded) keeps its existing zero-delay path so
+                // the build 230 cold-start cache-first home flow is unchanged.
+                if wasBackgrounded {
+                    wasBackgrounded = false
+                    let slot = key.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xFFFF } % 6
+                    let delayMS = 40 + slot * 70
+                    do { try await Task.sleep(nanoseconds: UInt64(delayMS) * 1_000_000) }
+                    catch { return }
+                    guard phase == .active, tabVisible else { return }
+                }
                 repeat {
                     #if DEBUG
                     guard await SkeletonLayoutUITestGate.waitIfRequested(key: key) else { return }

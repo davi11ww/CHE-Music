@@ -207,7 +207,8 @@ struct AuroraBackdropView: View {
         .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { visible in
             tabVisible = visible
         }
-        .task(id: "\(coverURLs.prefix(12).map(\.absoluteString).joined(separator: "|"))|\(vivid)") {
+        .task(id: "\(coverURLs.prefix(12).map(\.absoluteString).joined(separator: "|"))|\(vivid)|\(scenePhase == .active)") {
+            guard scenePhase == .active else { return }
             if vivid {
                 colors = Self.platformVividColors
             } else {
@@ -337,6 +338,12 @@ private final class AuroraBackingView: PlatformView {
 
     private static let textureCacheLock = NSLock()
     nonisolated(unsafe) private static var textureCache: [String: CGImage] = [:]
+
+    fileprivate static func trimTextureCache() {
+        textureCacheLock.lock()
+        textureCache.removeAll(keepingCapacity: false)
+        textureCacheLock.unlock()
+    }
 
     /// Gaussian-like smooth radial falloff `(1 - r)^2.2` sampled at 24 stops:
     /// reaches alpha 0 at the outer edge with zero slope discontinuity — no
@@ -531,6 +538,8 @@ private final class CoverWallImageHub: ObservableObject {
     private var failedUntil: [String: Date] = [:]
     private var failAttempts: [String: Int] = [:]
     private var inFlight = Set<String>()
+    private var loadTasks: [String: Task<Void, Never>] = [:]
+    private var loadTokens: [String: UUID] = [:]
     private var visible = false
     private var retryTask: Task<Void, Never>?
     private var successCount = 0
@@ -550,12 +559,38 @@ private final class CoverWallImageHub: ObservableObject {
         if value {
             enqueueMissing()
             startRetryLoopIfNeeded()
-        } else if changed {
+        } else {
             retryTask?.cancel()
             retryTask = nil
-            // Note: in-flight ImageCache requests are intentionally NOT cancelled
-            // so partial progress completes and populates memory cache.
+            // Hidden tab / background / capture: stop pending cover downloads
+            // too, otherwise up to 4 image fetches/decodes keep running for a
+            // wall nobody sees. Completed images and slots are kept; showing
+            // again re-enqueues only the missing ones.
+            cancelLoads()
         }
+    }
+
+    private func cancelLoads() {
+        let tasks = Array(loadTasks.values)
+        loadTasks.removeAll()
+        loadTokens.removeAll()
+        inFlight.removeAll()
+        for task in tasks { task.cancel() }
+    }
+
+    /// Memory warning relief: drop only decoded cover-wall bitmaps and retry
+    /// bookkeeping. Slot URLs, persisted candidates and favorites/downloads/
+    /// history are untouched; if visible the wall reloads from ImageCache/disk.
+    func handleMemoryWarning() {
+        cancelLoads()
+        if !images.isEmpty { images.removeAll(keepingCapacity: false) }
+        failedUntil.removeAll()
+        failAttempts.removeAll()
+        if visible {
+            enqueueMissing()
+            startRetryLoopIfNeeded()
+        }
+        logSummary(force: true)
     }
 
     func setCandidates(_ urls: [URL]) {
@@ -634,10 +669,18 @@ private final class CoverWallImageHub: ObservableObject {
     }
 
     private func startLoad(_ url: URL, key: String) {
-        Task { @MainActor [weak self] in
+        let token = UUID()
+        loadTokens[key] = token
+        loadTasks[key] = Task { @MainActor [weak self] in
             let image = await CoverWallLoader.fetch(url)
             guard let self else { return }
+            // A cancelled/replaced load must not clear a newer request's token
+            // or record a failure backoff for an intentional cancellation.
+            guard self.loadTokens[key] == token else { return }
+            self.loadTokens[key] = nil
+            self.loadTasks[key] = nil
             self.inFlight.remove(key)
+            guard !Task.isCancelled else { return }
             self.complete(key: key, image: image)
             self.enqueueMissing()
         }
@@ -1064,3 +1107,11 @@ private struct WallConveyorRow: View {
     }
 }
 #endif
+
+/// Memory-warning relief entry points used by MemoryPressureRelief. Only
+/// rebuildable decoded textures are dropped; view/slot state is untouched.
+@MainActor
+func trimHomeAmbientImageCaches() {
+    CoverWallImageHub.shared.handleMemoryWarning()
+    AuroraBackingView.trimTextureCache()
+}

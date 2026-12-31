@@ -1210,7 +1210,17 @@ final class DownloadManager: ObservableObject {
         foregroundObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.resumeAfterForeground() }
+            Task { @MainActor in
+                // Foreground recovery tier 2: let the first frame (current
+                // screen + player/lyrics state) settle before resuming queued
+                // download preparation. The download itself is untouched and
+                // starts ~0.45 s later; if the app leaves active during the
+                // wait, the next didBecomeActive will resume it.
+                try? await Task.sleep(for: .milliseconds(450))
+                guard UIApplication.shared.applicationState == .active,
+                      let self else { return }
+                self.resumeAfterForeground()
+            }
         }
         #endif
     }

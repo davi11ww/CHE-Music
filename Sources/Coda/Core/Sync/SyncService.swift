@@ -48,6 +48,7 @@ final class SyncService: ObservableObject {
     private var resumeRequestID = UUID()
     private var started = false
     private var foreground = true
+    private var foregroundGeneration = 0
     private struct SyncRequest {
         var refreshDomains: Set<SyncRepository.Domain> = []
         var publicationDomains: Set<SyncRepository.Domain> = []
@@ -275,9 +276,27 @@ final class SyncService: ObservableObject {
     }
 
     func setForeground(_ active: Bool) async {
+        let changed = foreground != active
+        guard changed else { return }
         foreground = active
+        if !active {
+            // Stop the coalescing wake and invalidate any deferred foreground
+            // sync; pendingSyncRequest is kept and merged by the next
+            // foreground synchronizeNow(). An in-flight sync is allowed to
+            // finish (cancelling it mid-domain could drop its remaining work).
+            coalescingTask?.cancel()
+            coalescingTask = nil
+            foregroundGeneration &+= 1
+        }
         updatePeriodicRefreshTask(isPlaying: PlayerService.shared.isPlaying)
-        guard enabled, connected else { return }
+        guard enabled, connected, active else { return }
+        // Foreground tier 2: a background→active flip happens in the same
+        // turn as SwiftUI's first-frame rebuild. Defer the heavier cloud
+        // folder sync by 650 ms; a second flip/background invalidates it.
+        foregroundGeneration &+= 1
+        let generation = foregroundGeneration
+        try? await Task.sleep(for: .milliseconds(650))
+        guard foreground, enabled, connected, generation == foregroundGeneration else { return }
         await synchronizeNow()
     }
 
@@ -400,6 +419,9 @@ final class SyncService: ObservableObject {
     private func scheduleSync(_ request: SyncRequest) {
         guard enabled, connected else { return }
         pendingSyncRequest.formUnion(request)
+        // Background audio only: remember the request but do not start folder
+        // I/O until foreground setForeground(true) runs one reconciliatory sync.
+        guard foreground else { return }
         guard syncTask == nil, coalescingTask == nil else { return }
         let scheduledConnectionID = connectionID
         // A bounded window coalesces bursts without starving continuous changes.
@@ -534,9 +556,11 @@ final class SyncService: ObservableObject {
         }
     }
 
-    // The event value is used directly: @Published emits before isPlaying changes.
+    // The event value is retained for API compatibility; periodic folder sync
+    // now runs only in the foreground. Background playback keeps audio and the
+    // system Now Playing info alive, not a 20 s cloud-folder poll.
     func updatePeriodicRefreshTask(isPlaying: Bool) {
-        guard foreground || isPlaying, enabled, connected else {
+        guard foreground, enabled, connected else {
             periodicRefreshTask?.cancel()
             periodicRefreshTask = nil
             return
@@ -561,7 +585,7 @@ final class SyncService: ObservableObject {
         await repository.observeChanges { [weak self] url in
             Task { @MainActor in
                 guard let self, self.enabled, self.connected, self.connectionID == activeConnectionID,
-                    self.foreground || PlayerService.shared.isPlaying
+                    self.foreground
                 else { return }
                 let affectedDomains: Set<SyncRepository.Domain>
                 if url.lastPathComponent == "Packages" || url.deletingLastPathComponent().lastPathComponent == "Packages" {

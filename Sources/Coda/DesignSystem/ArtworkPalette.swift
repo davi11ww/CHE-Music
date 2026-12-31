@@ -25,6 +25,11 @@ enum ArtworkPalette {
         return cache
     }()
 
+    /// Tiny colour tuples are cheap to recompute from the cover.
+    static func trimMemory() {
+        cache.removeAllObjects()
+    }
+
     @MainActor
     static func extract(from image: PlatformImage, cacheKey: String) -> ArtworkColors {
         if let cached = cache.object(forKey: cacheKey as NSString) {

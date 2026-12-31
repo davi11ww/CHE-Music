@@ -416,6 +416,13 @@ actor ImageCache {
         return CacheUsage(bytes: bytes)
     }
 
+    /// Memory-warning relief: drop only the resident decoded bitmaps. The
+    /// disk cache, keys, in-flight requests and generations are untouched, so
+    /// visible views keep their images and future lookups hit disk as usual.
+    nonisolated func trimMemory() {
+        memory.removeAllObjects()
+    }
+
     /// Existing views may finish loading their image, but requests started
     /// before the clear cannot refill either disk or memory caches afterwards.
     func clear() throws {

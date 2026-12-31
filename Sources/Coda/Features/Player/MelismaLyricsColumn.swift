@@ -2,9 +2,14 @@
 // Apple Music-style lyrics rendered by MelismaKit
 // (https://github.com/kmgcc/melismakit, AGPL-3.0).
 // See ThirdPartyNotices/MelismaKit.md.
+import Foundation
 import MelismaKit
 import MelismaModel
+import QuartzCore
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// Now-playing lyrics column backed by MelismaKit: word-by-word sweep,
 /// long-tone emphasis, background-vocal expansion, duet alignment,
@@ -34,6 +39,7 @@ struct MelismaLyricsColumn: View {
     private var player: PlayerService { .shared }
     @EnvironmentObject private var settings: SettingsManager
     @Environment(\.nowPlayingLyricsPresented) private var isPresented
+    @Environment(\.scenePhase) private var scenePhase
     #if os(iOS)
     @Environment(\.nowPlayingLyricsInterface) private var lyricsInterface
     @Environment(\.nowPlayingLyricsInitialFocusPrepared) private var onInitialFocusPrepared
@@ -42,7 +48,12 @@ struct MelismaLyricsColumn: View {
     @State private var controller = LyricsController()
     @State private var installedLyrics: ParsedLyrics?
     @State private var lastSyncedTime: TimeInterval?
+    @State private var needsSeekOnNextSample = true
     @State private var lastMediaDuration: TimeInterval?
+    /// Opt-in (`设置 → 诊断 → 帧率浮层`, `diag.fpsOverlay`) probe of the
+    /// **actual MelismaKit render cadence**. Zero work when the switch is off:
+    /// `onFrame` is not even attached. See `LyricsFrameRateProbe`.
+    @State private var frameRateProbe = LyricsFrameRateProbe()
     #if os(iOS)
     @State private var scrollAccumulation: Double = 0
     #endif
@@ -89,11 +100,19 @@ struct MelismaLyricsColumn: View {
         // backgrounds, so keep the bright-ink palette regardless of the
         // window appearance.
         config.appearance.palette = .dark
-        // ProMotion: ask the render loop for the full 120 Hz explicitly
-        // (preferredFrameRateRange 60...120) instead of relying on the
-        // library default, so natural lyric scrolling follows at display
-        // rate on 120 Hz phones. CADisableMinimumFrameDurationOnPhone is
-        // already set in Info.plist.
+        // ProMotion: keep MelismaKit's default `fpsCap = 0` on normal playback.
+        // MelismaKit v1.3.0 `LyricsView.configureDisplayLink` maps `cap <= 0` to
+        //   CAFrameRateRange(minimum: min(60, screen.maxFPS),
+        //                    maximum: screen.maxFPS,
+        //                    preferred: screen.maxFPS)      // 60...120 on ProMotion
+        // whereas ANY positive cap (the old `fpsCap = 120`) maps to
+        //   CAFrameRateRange(minimum: 1, maximum: cap, preferred: cap) // 1...120
+        // `minimum: 1` lets the system/thermal governor quietly downshift the
+        // whole lyrics page to 30/40/60 fps under load. Only screen capture
+        // deliberately caps at 60 (`fpsCapForCurrentMode`). The display link
+        // is keyed by `.id("melisma-fpscap-\(fpsCapForCurrentMode)")`, so the
+        // initial attach (and the rare capture flip) builds the right range.
+        // CADisableMinimumFrameDurationOnPhone is already set in Info.plist.
         config.performance.fpsCap = fpsCapForCurrentMode
         // Apple Music lyric presentation, matched frame-by-frame to the
         // reference recording: the sung line stays bright white and
@@ -155,21 +174,31 @@ struct MelismaLyricsColumn: View {
 
     private var fpsCapForCurrentMode: Int {
         #if os(iOS)
-        return screenCapture.isCaptured ? 60 : 120
+        // `0` = follow native display refresh with MelismaKit's 60...120 range.
+        // The previous `120` passed a positive cap and silently produced
+        // `CAFrameRateRange(minimum: 1, maximum: 120, preferred: 120)`.
+        return screenCapture.isCaptured ? 60 : 0
         #else
-        return 120
+        return 0
         #endif
     }
 
-    var body: some View {
-        GeometryReader { geometry in
-            LyricsPlayer(controller: controller, configuration: configuration(width: geometry.size.width + 32))
-            // MelismaKit v1.3.0 `LyricsView.configuration.didSet` never updates an
-            // already-created CADisplayLink's `preferredFrameRateRange`. Re-keying
-            // ONLY LyricsPlayer on the singleton `@StateObject controller` on
-            // capture-state flip makes `controller.attach(newView)` create a fresh
-            // display link configured with the new fpsCap, while controller keeps
-            // the current document and playback position. Happens ONLY on flip.
+    private var frameRateRequestDescription: String {
+        let cap = fpsCapForCurrentMode
+        if cap > 0 {
+            let rate = min(120, max(1, cap))
+            return "fpsCap=\(cap)（CAFrameRateRange \(1)...\(rate)，preferred=\(rate)；录屏专用上限）"
+        }
+        #if os(iOS)
+        let rate = max(60, UIScreen.main.maximumFramesPerSecond)
+        return "fpsCap=0（跟随原生刷新，CAFrameRateRange \(min(60, rate))...\(rate)，preferred=\(rate)）"
+        #else
+        return "fpsCap=0（跟随原生刷新）"
+        #endif
+    }
+
+    private func lyricsPlayerView(width: CGFloat) -> LyricsPlayer {
+        var view = LyricsPlayer(controller: controller, configuration: configuration(width: width))
             .onLineTap { event in
                 // event.seekTime is on the lyric timeline; convert back to
                 // media time before handing it to the player.
@@ -183,37 +212,93 @@ struct MelismaLyricsColumn: View {
                 )
                 lastSyncedTime = event.seekTime
             }
-            #if os(iOS)
-            .onUserScroll { event in
-                handleUserScroll(event)
+        #if os(iOS)
+        view = view.onUserScroll { event in
+            handleUserScroll(event)
+        }
+        #endif
+        if DiagFlags.fpsOverlay {
+            let probe = frameRateProbe
+            let sceneName = overlayStyle ? "KTV伴唱" : "播放页"
+            let cap = fpsCapForCurrentMode
+            view = view.onFrame { frame in
+                probe.record(frame, scene: sceneName, fpsCap: cap)
             }
-            #endif
+        }
+        return view
+    }
+
+    /// A hidden lyrics surface (kept alive behind the artwork page so returning
+    /// does not rebuild its Metal hosts) must not keep MelismaKit's display link
+    /// spinning at 120 fps for an opacity-0 view. Synchronising `playing: false`
+    /// lets its clock/springs settle and `LyricsView.displayTick` stop the link;
+    /// re-entering the page resumes via `sampleClock()` and re-anchors to live time.
+    /// Lyrics Metal is only allowed to tick while the lyrics surface is both
+    /// the current player page and in the foreground. Background audio keeps
+    /// the process alive, so without the `scenePhase` gate a backgrounded app
+    /// could keep a 120 Hz Metal display link running invisibly. Hiding the
+    /// page (artwork toggle / app background) settles the controller to
+    /// `playing: false`; returning forces one immediate seek to live time so
+    /// the lyric never sweeps across the missed interval.
+    private var surfacePresented: Bool { isPresented && scenePhase != .background }
+
+    private func pauseIfHidden() {
+        guard !surfacePresented else { return }
+        controller.synchronize(
+            time: player.livePlaybackTime + player.lyricsTimeOffset,
+            playing: false,
+            rate: 1,
+            seek: false,
+            motion: .immediate
+        )
+        lastSyncedTime = nil
+        needsSeekOnNextSample = true
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            lyricsPlayerView(width: geometry.size.width + 32)
+            // MelismaKit v1.3.0 `LyricsView.configuration.didSet` never updates an
+            // already-created CADisplayLink's `preferredFrameRateRange`. Re-keying
+            // ONLY LyricsPlayer on the singleton `@StateObject controller` on
+            // capture-state flip makes `controller.attach(newView)` create a fresh
+            // display link configured with the new fpsCap, while controller keeps
+            // the current document and playback position. Happens ONLY on flip.
             .id("melisma-fpscap-\(fpsCapForCurrentMode)")
             .frame(width: geometry.size.width + 32)
             .offset(x: -16)
             .accessibilityIdentifier("syncedLyricsScroll")
             .onAppear {
                 #if os(iOS)
-                screenCapture.noteApplied("歌词Metal渲染", "fpsCap=\(fpsCapForCurrentMode)（正常120/录屏60，CADisplayLink已按该上限创建）")
+                screenCapture.noteApplied("歌词Metal渲染", frameRateRequestDescription)
                 #endif
                 installIfNeeded()
+                pauseIfHidden()
                 #if os(iOS)
                 DispatchQueue.main.async { onInitialFocusPrepared?() }
                 #endif
             }
             .onChange(of: lyrics) { _ in
                 installIfNeeded()
+                pauseIfHidden()
             }
             #if os(iOS)
             .onChange(of: screenCapture.isCaptured) { _ in
-                screenCapture.noteApplied("歌词Metal渲染", "fpsCap=\(fpsCapForCurrentMode)（正常120/录屏60，CADisplayLink已按该上限创建）")
+                screenCapture.noteApplied("歌词Metal渲染", frameRateRequestDescription)
                 lastSyncedTime = nil
-                controller.synchronize(time: player.livePlaybackTime + player.lyricsTimeOffset,
-                                       playing: player.lyricsClockIsAdvancing, rate: 1, seek: true, motion: .immediate)
+                if surfacePresented {
+                    controller.synchronize(time: player.livePlaybackTime + player.lyricsTimeOffset,
+                                           playing: player.lyricsClockIsAdvancing, rate: 1, seek: true, motion: .immediate)
+                } else {
+                    pauseIfHidden()
+                }
             }
             #endif
-            .task(id: isPresented) {
-                guard isPresented else { return }
+            .task(id: surfacePresented) {
+                guard surfacePresented else {
+                    pauseIfHidden()
+                    return
+                }
                 installIfNeeded()
                 await sampleClock()
             }
@@ -238,7 +323,9 @@ struct MelismaLyricsColumn: View {
             }
             // A jump the extrapolation cannot explain is a seek (scrubber,
             // queue change); resync immediately instead of sweeping across.
-            let jumped = lastSyncedTime.map { abs(time - $0) > 1.5 } ?? false
+            let jumped = needsSeekOnNextSample
+                || (lastSyncedTime.map { abs(time - $0) > 1.5 } ?? false)
+            if jumped { needsSeekOnNextSample = false }
             controller.synchronize(
                 time: time,
                 playing: playing,
@@ -575,5 +662,144 @@ struct MelismaLyricsColumn: View {
                 ruby: rubyBySyllable[index].map { [$0] } ?? []
             )
         }
+    }
+}
+
+// MARK: - Actual lyrics frame-rate probe (opt-in via diag.fpsOverlay)
+
+/// Low-overhead, switchable measurement of the frames MelismaKit *actually*
+/// renders (unlike `FPSOverlayView`, which only measures the main CADisplayLink
+/// and cannot see GPU/drawable starvation). Attached only when
+/// `DiagFlags.fpsOverlay` is on; logs one `[歌词帧率实测]` line per 10 s window.
+/// A gap > 0.5 s (pause, page hidden, display-link stop) starts a fresh window
+/// so stopped time is never counted as dropped frames.
+final class LyricsFrameRateProbe {
+    private let windowDuration: CFTimeInterval = 10
+    private var windowStart: CFTimeInterval?
+    private var lastFrameTime: CFTimeInterval?
+    private var framesInWindow = 0
+    private var intervalsMs: [Double] = []
+    private var renderMs: [Double] = []
+    private var gpuMs: [Double] = []
+    private var drawCalls: [Double] = []
+
+    func record(_ frame: LyricsFrame, scene: String, fpsCap: Int) {
+        let now = CACurrentMediaTime()
+        if let last = lastFrameTime {
+            let delta = now - last
+            if delta > 0.5 {
+                // Not a slow frame: the surface paused/stopped. Drop the partial
+                // window rather than diluting the next one with idle time.
+                resetWindow()
+            } else {
+                intervalsMs.append(delta * 1000)
+            }
+        }
+        lastFrameTime = now
+        let isNewWindow = windowStart == nil
+        if isNewWindow {
+            windowStart = now
+            framesInWindow = 0
+            reserveWindowStorage()
+        }
+        framesInWindow += 1
+        renderMs.append(max(0, frame.renderMilliseconds))
+        if frame.gpuMilliseconds > 0 { gpuMs.append(frame.gpuMilliseconds) }
+        if frame.drawCalls > 0 { drawCalls.append(Double(frame.drawCalls)) }
+        guard let start = windowStart else { return }
+        let elapsed = now - start
+        guard elapsed >= windowDuration else { return }
+        let span = max(elapsed, 0.001)
+        let fps = Double(framesInWindow) / span
+        let screenMax = Self.screenMaximumFPS
+        let nativePeriod = 1000.0 / Double(max(60, screenMax))
+        intervalsMs.sort()
+        let p50 = Self.percentile(intervalsMs, 0.50)
+        let p95 = Self.percentile(intervalsMs, 0.95)
+        let p99 = Self.percentile(intervalsMs, 0.99)
+        let slowNative = intervalsMs.filter { $0 > nativePeriod * 1.25 }.count
+        let over833 = intervalsMs.filter { $0 > (1000.0 / 120.0 + 0.25) }.count
+        let over1667 = intervalsMs.filter { $0 > (1000.0 / 60.0 + 0.5) }.count
+        renderMs.sort()
+        let renderP50 = Self.percentile(renderMs, 0.50)
+        let renderP95 = Self.percentile(renderMs, 0.95)
+        let renderMax = renderMs.last ?? 0
+        let gpuAvg = gpuMs.isEmpty ? 0 : gpuMs.reduce(0, +) / Double(gpuMs.count)
+        let gpuMax = gpuMs.max() ?? 0
+        let drawAvg = drawCalls.isEmpty ? 0 : drawCalls.reduce(0, +) / Double(drawCalls.count)
+        let line = String(
+            format: "[歌词帧率实测] 场景=%@ 窗口=%.1fs 帧数=%d 实际FPS=%.1f 帧间隔p50=%.2fms p95=%.2fms p99=%.2fms 超原生周期1.25倍=%d(%.1f%%) >8.33ms=%d(%.1f%%) >16.67ms=%d(%.1f%%) render p50=%.2fms p95=%.2fms max=%.2fms gpu均=%.2fms max=%.2fms drawCalls均=%.1f 屏幕最高刷新=%dHz 屏幕捕获=%@ fpsCap=%d（%@）",
+            scene,
+            span,
+            framesInWindow,
+            fps,
+            p50, p95, p99,
+            slowNative,
+            Double(slowNative) / Double(max(1, intervalsMs.count)) * 100,
+            over833,
+            Double(over833) / Double(max(1, intervalsMs.count)) * 100,
+            over1667,
+            Double(over1667) / Double(max(1, intervalsMs.count)) * 100,
+            renderP50, renderP95, renderMax,
+            gpuAvg, gpuMax,
+            drawAvg,
+            screenMax,
+            Self.isScreenCaptured ? "true" : "false",
+            fpsCap,
+            Self.rateDescription(fpsCap: fpsCap, screenMax: screenMax)
+        )
+        RunLog.info(.performance, line)
+        // Keep `lastFrameTime` so the next frame's interval is measured across
+        // the window boundary; only the window statistics restart.
+        resetWindow()
+        windowStart = now
+        framesInWindow = 0
+        reserveWindowStorage()
+    }
+
+    private func resetWindow() {
+        windowStart = nil
+        framesInWindow = 0
+        intervalsMs.removeAll(keepingCapacity: true)
+        renderMs.removeAll(keepingCapacity: true)
+        gpuMs.removeAll(keepingCapacity: true)
+        drawCalls.removeAll(keepingCapacity: true)
+    }
+
+    private func reserveWindowStorage() {
+        if intervalsMs.capacity < 1300 { intervalsMs.reserveCapacity(1500) }
+        if renderMs.capacity < 1300 { renderMs.reserveCapacity(1500) }
+        if gpuMs.capacity < 1300 { gpuMs.reserveCapacity(1500) }
+        if drawCalls.capacity < 1300 { drawCalls.reserveCapacity(1500) }
+    }
+
+    private static func percentile(_ sorted: [Double], _ fraction: Double) -> Double {
+        guard !sorted.isEmpty else { return 0 }
+        let index = min(sorted.count - 1, max(0, Int(Double(sorted.count - 1) * fraction)))
+        return sorted[index]
+    }
+
+    private static var screenMaximumFPS: Int {
+        #if os(iOS)
+        return max(60, UIScreen.main.maximumFramesPerSecond)
+        #else
+        return 120
+        #endif
+    }
+
+    private static var isScreenCaptured: Bool {
+        #if os(iOS)
+        return ScreenCaptureMonitor.shared.isCaptured
+        #else
+        return false
+        #endif
+    }
+
+    private static func rateDescription(fpsCap: Int, screenMax: Int) -> String {
+        if fpsCap > 0 {
+            let rate = min(120, max(1, fpsCap))
+            return "CAFrameRateRange \(1)...\(rate)，preferred=\(rate)"
+        }
+        return "CAFrameRateRange \(min(60, screenMax))...\(screenMax)，preferred=\(screenMax)"
     }
 }

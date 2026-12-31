@@ -611,27 +611,26 @@ struct SyncTests {
         await service.synchronizeNow()
         #expect(clock.sleepCount == 1)
 
+        // Background playback no longer starts the 20 s cloud-folder poll;
+        // the poll resumes only when the app is foreground again.
         service.updatePeriodicRefreshTask(isPlaying: true)
-        let playbackWait = try #require(await waits.next())
-        service.updatePeriodicRefreshTask(isPlaying: true)
-        #expect(clock.sleepCount == 2)
-        service.updatePeriodicRefreshTask(isPlaying: false)
-        playbackWait.resume()
+        #expect(clock.sleepCount == 1)
 
         await service.setForeground(true)
         let oldConnectionWait = try #require(await waits.next())
+        #expect(clock.sleepCount == 2)
         await service.disable()
         await service.connect(to: root.appendingPathComponent("Second"))
         let currentWait = try #require(await waits.next())
         oldConnectionWait.resume()
         await service.synchronizeNow()
-        #expect(clock.sleepCount == 4)
+        #expect(clock.sleepCount == 3)
 
         playbackReads = 0
         currentWait.resume()
         let nextWait = try #require(await waits.next())
         #expect(playbackReads == 1)
-        #expect(clock.sleepCount == 5)
+        #expect(clock.sleepCount == 4)
         #expect(service.connected && service.errorMessage == nil)
         await service.disable()
         nextWait.resume()

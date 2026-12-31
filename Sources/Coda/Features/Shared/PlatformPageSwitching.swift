@@ -73,6 +73,19 @@ extension View {
     func preparesPlatforms(of page: PlatformPage) -> some View {
         task(id: page.id) {
             guard (try? await Task.sleep(for: .seconds(1))) != nil else { return }
+            // Opening a platform page then immediately backgrounding must not
+            // wake plugin/page preparation behind the foreground UI; park on
+            // didBecomeActive (no polling) and re-check cancellation. A page
+            // that actually waited gets the same 500 ms first-frame grace as
+            // the other deferred foreground work; the normal 1 s path is
+            // unchanged.
+            let wasActive = MainWindowVisibility.shared.isActive
+            await MainWindowVisibility.shared.waitUntilActive()
+            guard !Task.isCancelled else { return }
+            if !wasActive {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled else { return }
+            }
             await PlatformPages.shared.prepare(page)
         }
     }

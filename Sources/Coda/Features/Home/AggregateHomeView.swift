@@ -21,6 +21,7 @@ struct AggregateHomeView: View {
     private var phoneLayout = PhonePageLayout()
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.tabVisibility) private var tabVisibility
+    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject private var mode = AggregateMode.shared
     @StateObject private var model = AggregateHomeModel.shared
     @ObservedObject private var accounts = MusicAccountManager.shared
@@ -108,7 +109,7 @@ struct AggregateHomeView: View {
         .overlay(alignment: .topTrailing) {
             #if os(iOS)
             if fpsOverlayEnabled {
-                FPSOverlayView(scene: "推荐首页", active: tabVisible)
+                FPSOverlayView(scene: "推荐首页", active: tabVisible && scenePhase == .active)
                     .padding(.top, 104)
                     .padding(.trailing, 10)
             }
@@ -120,8 +121,8 @@ struct AggregateHomeView: View {
         }
         .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { tabVisible = $0 }
         .appTabRootNavigationTitle(String(localized: "推荐"))
-        .task(id: "\(likedKey)|visible:\(tabVisible)") {
-            guard tabVisible else { return }
+        .task(id: "\(likedKey)|visible:\(tabVisible)|active:\(scenePhase == .active)") {
+            guard tabVisible, scenePhase == .active else { return }
             for home in model.homes {
                 if Task.isCancelled { return }
                 await home.loadSuggestions(force: false)
@@ -230,28 +231,28 @@ private struct LoopingFeaturedScroll: View {
         .onAppear {
             appeared = true
             tabVisible = tabVisibility?.isVisible.value ?? true
-            preloadCovers()
         }
         .onDisappear { appeared = false }
         .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { tabVisible = $0 }
-        .task(id: slots.compactMap { $0.feature?.coverURL?.absoluteString }.joined(separator: "|")) {
-            preloadCovers()
+        // Structured `.task` (not detached) so hiding the tab, covering the
+        // page with Now Playing, or backgrounding cancels the cover prefetch.
+        // It restarts on return and skips everything already in ImageCache.
+        .task(id: "\(slots.compactMap { $0.feature?.coverURL?.absoluteString }.joined(separator: "|"))|\(appeared)|\(tabVisible)|\(scenePhase == .active)") {
+            guard appeared, tabVisible, scenePhase == .active else { return }
+            await preloadCovers()
         }
     }
 
     /// Pre-decode upcoming cover images into ImageCache memory before they enter
-    /// the viewport so card bodies never decode images mid-scroll.
-    private func preloadCovers() {
+    /// the viewport so card bodies never decode images mid-scroll. Runs only
+    /// while the card row is actually visible in the foreground.
+    private func preloadCovers() async {
         let urls = slots.compactMap { $0.feature?.coverURL }.prefix(18)
         guard !urls.isEmpty else { return }
-        Task.detached(priority: .utility) {
-            for url in urls {
-                if let cached = await ImageCache.shared.cachedImage(for: url) {
-                    _ = cached
-                    continue
-                }
-                _ = await ImageCache.shared.image(for: url)
-            }
+        for url in urls {
+            if Task.isCancelled { return }
+            if ImageCache.shared.cachedImage(for: url) != nil { continue }
+            _ = await ImageCache.shared.image(for: url)
         }
     }
 
@@ -322,13 +323,16 @@ private struct LoopingFeaturedCarousel: UIViewRepresentable {
         }
         @available(*, unavailable)
         required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+        var onWindowOrBoundsChange: (@MainActor () -> Void)?
         override func layoutSubviews() {
             super.layoutSubviews()
             if scrollView.frame != bounds { scrollView.frame = bounds }
+            onWindowOrBoundsChange?()
         }
         override func didMoveToWindow() {
             super.didMoveToWindow()
             if window == nil { isHidden = false } // stays composited when reattached, tick gates on window != nil
+            onWindowOrBoundsChange?()
         }
     }
 
@@ -343,6 +347,7 @@ private struct LoopingFeaturedCarousel: UIViewRepresentable {
         private var didCenterInitial = false
         private var currentSequenceWidth: CGFloat = 0
         private var activeNow = false
+        private var captureActiveNow = false
         private var allReady = false
         private var lastSlotContentKey = ""
         private var lastInset: CGFloat = -1
@@ -355,11 +360,36 @@ private struct LoopingFeaturedCarousel: UIViewRepresentable {
 
         func attach(to view: CarouselContainerView) {
             container = view
+            view.onWindowOrBoundsChange = { [weak self] in self?.refreshDisplayLinkState() }
             let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
             let maxFPS = Float(min(120, UIScreen.main.maximumFramesPerSecond))
             link.preferredFrameRateRange = CAFrameRateRange(minimum: Float(min(60, maxFPS)), maximum: maxFPS, preferred: maxFPS)
+            link.isPaused = true
             link.add(to: .main, forMode: .common)
             displayLink = link
+            refreshDisplayLinkState()
+        }
+
+        /// The display link must exist only while the carousel can actually
+        /// move: visible tab, foreground, ready cards, in a window, not under
+        /// screen capture. Pausing it (`isPaused = true`) removes the 120 Hz
+        /// wakeups completely — it is NOT an empty tick returning early.
+        private var shouldTick: Bool {
+            guard let container else { return false }
+            return activeNow && allReady && !captureActiveNow
+                && container.window != nil && container.bounds.width > 0 && currentSequenceWidth > 0
+        }
+
+        private func refreshDisplayLinkState() {
+            guard let link = displayLink else { return }
+            if shouldTick {
+                if link.isPaused {
+                    lastTimestamp = CACurrentMediaTime()
+                    link.isPaused = false
+                }
+            } else if !link.isPaused {
+                link.isPaused = true
+            }
         }
 
         func update(slots: [AggregateFeatureSlot], inset: CGFloat, active: Bool, captureActive: Bool,
@@ -367,6 +397,7 @@ private struct LoopingFeaturedCarousel: UIViewRepresentable {
                     parentController: UIViewController?) {
             guard let container else { return }
             activeNow = active
+            captureActiveNow = captureActive
             parentVC = parentVC ?? parentController
             container.backgroundColor = .clear
 
@@ -449,19 +480,27 @@ private struct LoopingFeaturedCarousel: UIViewRepresentable {
                     : "匀速自动积分运行中 speed=\(Int(velocity))pt/s，无冷却/无误判触摸")
             }
             lastTimestamp = CACurrentMediaTime()
+            refreshDisplayLinkState()
         }
 
         @objc private func tick(_ link: CADisplayLink) {
+            guard shouldTick else {
+                if !link.isPaused { link.isPaused = true }
+                return
+            }
             let now = CACurrentMediaTime()
             let dt = min(max(now - lastTimestamp, 0), 0.05)
             lastTimestamp = now
-            guard activeNow, allReady, let container, container.window != nil,
-                  container.bounds.width > 0, currentSequenceWidth > 0 else { return }
+            guard let container else { return }
             let scrollView = container.scrollView
             // UIKit touch flags are true ONLY for real finger touch / momentum —
             // never for programmatic setContentOffset. Touch yields instantly.
             guard !scrollView.isTracking, !scrollView.isDragging, !scrollView.isDecelerating else { return }
-            guard !ScreenCaptureMonitor.shared.isCaptured else { return }
+            guard !ScreenCaptureMonitor.shared.isCaptured else {
+                captureActiveNow = true
+                link.isPaused = true
+                return
+            }
 
             let sw = currentSequenceWidth
             var nextX = scrollView.contentOffset.x + velocity * CGFloat(dt)
@@ -487,6 +526,7 @@ private struct LoopingFeaturedCarousel: UIViewRepresentable {
         func tearDown() {
             displayLink?.invalidate()
             displayLink = nil
+            container?.onWindowOrBoundsChange = nil
             tearDownControllers()
             container = nil
         }

@@ -152,31 +152,46 @@ struct NowPlayingView: View {
         .overlay(alignment: .topTrailing) {
             #if os(iOS)
             if fpsOverlayEnabled {
-                FPSOverlayView(scene: isKTVLyrics ? "KTV伴唱" : "播放页", active: player.showNowPlaying)
+                FPSOverlayView(scene: isKTVLyrics ? "KTV伴唱" : "播放页",
+                               active: player.showNowPlaying && scenePhase != .background)
                     .padding(.top, 52)
                     .padding(.trailing, 10)
             }
             #endif
         }
         #if os(iOS)
-        .task(id: currentArtworkURL) {
+        // Every player-page side load (artwork decode, lyrics fetch, motion
+        // cover lookup, MV prefetch/load) is keyed by scenePhase too: while
+        // the app is backgrounded with audio playing, auto-advance must not
+        // wake the network/decoder for a UI page nobody can see. On returning
+        // foreground the key flips back, the task restarts for the now-current
+        // track, and in-flight work that was cancelled simply retries.
+        .task(id: ForegroundTaskID(key: currentArtworkURL?.absoluteString, foreground: scenePhase != .background)) {
+            guard scenePhase != .background else { return }
             await loadArtwork()
         }
-        .task(id: player.currentTrack?.id) {
+        .task(id: ForegroundTaskID(key: player.currentTrack?.id, foreground: scenePhase != .background)) {
+            guard scenePhase != .background else { return }
             await player.loadCurrentLyricsIfNeeded()
         }
-        .task(id: MotionCoverRequest(trackID: player.currentTrack?.id, enabled: motionCoverEnabled,
-                                     presented: player.showNowPlaying)) {
+        .task(id: ForegroundTaskID(
+            key: MotionCoverRequest(trackID: player.currentTrack?.id, enabled: motionCoverEnabled,
+                                    presented: player.showNowPlaying),
+            foreground: scenePhase != .background
+        )) {
             // Browsing never triggers a lookup, and the cover stays in place
             // while the closing page animates away.
-            guard player.showNowPlaying else { return }
+            guard player.showNowPlaying, scenePhase != .background else { return }
             await motionCover.load(motionCoverEnabled ? player.currentTrack : nil)
         }
-        .task(id: MotionCoverRequest(trackID: player.currentTrack?.id, enabled: isKTVLyrics,
-                                     presented: player.showNowPlaying)) {
+        .task(id: ForegroundTaskID(
+            key: MotionCoverRequest(trackID: player.currentTrack?.id, enabled: isKTVLyrics,
+                                    presented: player.showNowPlaying),
+            foreground: scenePhase != .background
+        )) {
             // KTV looks up a real MV for the song; no MV keeps the
             // motion cover as the picture.
-            guard player.showNowPlaying else { return }
+            guard player.showNowPlaying, scenePhase != .background else { return }
             // Build 227 feedback #3: prefetch the MV lookup while the user is
             // still on the normal player page (and on every track change), so
             // entering KTV is a cache hit (URL ready in ~0 ms) instead of
@@ -185,6 +200,11 @@ struct NowPlayingView: View {
             musicVideo.prefetch(for: player.currentTrack)
             if isKTVLyrics {
                 musicVideo.load(for: player.currentTrack)
+            }
+        }
+        .onChange(of: scenePhase) { newPhase in
+            if newPhase == .background {
+                musicVideo.suspendBackgroundLookups()
             }
         }
         #endif
@@ -261,13 +281,21 @@ struct NowPlayingView: View {
         // It rests while the motion cover hides it.
         // The platform-image initializer keeps artwork identity stable
         // across body passes, so crossfades fire only on real cover changes.
+        // A full-screen NowPlaying modal keeps the presenting view controller
+        // mounted; without the scene gate this second full-screen Metal view
+        // kept drawing at 30 fps while the app was in the background.
+        #if os(iOS)
+        let backdropPlaying = player.isPlaying && scenePhase != .background && !immersive && !isKTVLyrics
+        #else
+        let backdropPlaying = player.isPlaying && !immersive && !isKTVLyrics
+        #endif
         let backdropArtwork: MelismaBackdropView
         if let artworkImage {
             backdropArtwork = MelismaBackdropView(artwork: artworkImage, configuration: backdropConfiguration,
-                                                  isPlaying: player.isPlaying && !immersive && !isKTVLyrics)
+                                                  isPlaying: backdropPlaying)
         } else {
             backdropArtwork = MelismaBackdropView(artwork: nil, configuration: backdropConfiguration,
-                                                  isPlaying: player.isPlaying && !immersive && !isKTVLyrics)
+                                                  isPlaying: backdropPlaying)
         }
         return Group {
             if isKTVLyrics {
@@ -297,7 +325,7 @@ struct NowPlayingView: View {
                         ktvAmbientBackdrop(size: full.size, immersive: immersive)
                         if let cover = motionCover.cover, usesPortraitLayout(size: size),
                            !isKTVLyrics {
-                            NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying,
+                            NowPlayingMotionCover(cover: cover, playing: immersive && player.isPlaying && player.showNowPlaying && scenePhase != .background,
                                                   heightFraction: 1,
                                                   onReady: { motionCover.markReady(cover) },
                                                   onFailure: { Task { @MainActor in motionCover.advanceCandidate() } })
@@ -352,14 +380,14 @@ struct NowPlayingView: View {
                     // one and looks identical under an 85pt-equivalent
                     // blur. Shares the card's decoder (see MusicVideo).
                     KTVAmbientMVBackdrop(url: mvURL,
-                                         playing: player.isPlaying && player.showNowPlaying)
+                                         playing: player.isPlaying && player.showNowPlaying && scenePhase != .background)
                         .frame(width: 144, height: 256)
                         .scaleEffect(max(size.width / 144, size.height / 256) * 1.35)
                         .opacity(0.56)
                         .animation(.easeInOut(duration: 0.6), value: mvURL)
                 } else if let cover = motionCover.cover {
                     LoopingVideo(url: cover.url,
-                                 playing: player.isPlaying && player.showNowPlaying,
+                                 playing: player.isPlaying && player.showNowPlaying && scenePhase != .background,
                                  onReady: {},
                                  onFailure: { Task { @MainActor in motionCover.advanceCandidate() } })
                         .frame(width: 160, height: 213)
@@ -424,7 +452,7 @@ struct NowPlayingView: View {
         Group {
             if let mvURL = musicVideo.videoURL {
                 SyncedMusicVideoView(url: mvURL,
-                                     playing: player.isPlaying && player.showNowPlaying,
+                                     playing: player.isPlaying && player.showNowPlaying && scenePhase != .background,
                                      position: { player.livePlaybackTime + musicVideo.syncOffset },
                                      loops: false,
                                      aspectFill: false,
@@ -550,10 +578,18 @@ struct NowPlayingView: View {
     }
 
     #if os(iOS)
-    private struct MotionCoverRequest: Equatable {
+    private struct MotionCoverRequest: Equatable, Hashable {
         let trackID: Int?
         let enabled: Bool
         let presented: Bool
+    }
+
+    /// Re-keys a player-page `.task` on both its data key and whether the app
+    /// is in the foreground, so backgrounding cancels the work and returning
+    /// foreground reruns it for the current track.
+    private struct ForegroundTaskID<Key: Hashable>: Hashable {
+        let key: Key
+        let foreground: Bool
     }
 
     private var motionCoverEnabled: Bool {
@@ -753,7 +789,7 @@ struct NowPlayingView: View {
                       !playerVoiceOverEnabled, !portraitControlsInteractionActive else { return }
                 do { try await Task.sleep(for: .seconds(5)) }
                 catch { return }
-                guard !Task.isCancelled, usesPortraitLyricsInterface else { return }
+                guard !Task.isCancelled, usesPortraitLyricsInterface, scenePhase != .background else { return }
                 setPortraitControlsVisible(false)
             }
     }
@@ -788,7 +824,7 @@ struct NowPlayingView: View {
                 // chosen from the artwork is in place before the panel appears.
                 playbackContentPanel(page: displayedPage,
                                      animated: !showsArtwork && !portraitArtworkWasShown)
-                    .environment(\.nowPlayingLyricsPresented, !showsArtwork)
+                    .environment(\.nowPlayingLyricsPresented, !showsArtwork && scenePhase != .background)
                     .environment(\.nowPlayingLyricsInitialFocusPrepared, {
                         guard player.currentTrack?.id == trackID else { return }
                         portraitPreparedLyricsTrackID = trackID

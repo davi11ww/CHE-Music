@@ -38,19 +38,47 @@ final class ScreenCaptureMonitor: ObservableObject {
         let nc = NotificationCenter.default
         // String literal Notification.Name is immune to Swift SDK symbol renames
         // and matches UIKit's `UIScreenCapturedDidChangeNotification` raw value.
-        for name in [Notification.Name("UIScreenCapturedDidChangeNotification"),
-                     UIApplication.didBecomeActiveNotification] {
+        let captureToken = nc.addObserver(
+            forName: Notification.Name("UIScreenCapturedDidChangeNotification"), object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.refresh(source: "通知") }
+        }
+        observers.append(captureToken)
+        // Capture state does not need a 3 s poll while the app is suspended or
+        // in the background; resume + refresh once on returning foreground.
+        for name in [UIApplication.didBecomeActiveNotification, UIApplication.willEnterForegroundNotification] {
             let token = nc.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.refresh(source: "通知") }
+                Task { @MainActor in
+                    self?.startPollTimer()
+                    self?.refresh(source: "通知")
+                }
             }
             observers.append(token)
         }
+        let backgroundToken = nc.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.stopPollTimer() }
+        }
+        observers.append(backgroundToken)
+        startPollTimer()
+        #endif
+    }
+
+    private func startPollTimer() {
+        #if os(iOS)
+        guard pollTimer == nil else { return }
         let timer = Timer(timeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh(source: "轮询") }
         }
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
         #endif
+    }
+
+    private func stopPollTimer() {
+        pollTimer?.invalidate()
+        pollTimer = nil
     }
 
     deinit {
@@ -68,7 +96,7 @@ final class ScreenCaptureMonitor: ObservableObject {
         isCaptured = captured
         generation &+= 1
         RunLog.info(.performance,
-                    "[录屏降级] isCaptured=\(captured)（来源:\(source)，代次\(generation)）策略：歌词Metal fpsCap=\(captured ? 60 : 120)、封面墙传送带=\(captured ? "CA平滑冻结" : "CA原位恢复")、极光=\(captured ? "CA降速0.2" : "CA正常速度")、精选自动滑动=\(captured ? "暂停自动积分(手动横滑保留)" : "恢复匀速积分")")
+                    "[录屏降级] isCaptured=\(captured)（来源:\(source)，代次\(generation)）策略：歌词Metal \(captured ? "fpsCap=60" : "fpsCap=0（跟随原生刷新 60...120）")、封面墙传送带=\(captured ? "CA平滑冻结" : "CA原位恢复")、极光=\(captured ? "CA降速0.2" : "CA正常速度")、精选自动滑动=\(captured ? "暂停自动积分(手动横滑保留)" : "恢复匀速积分")")
     }
 
     /// Called by a component right after it actually applies its capture/normal
@@ -112,7 +140,9 @@ private struct FPSOverlayRepresentable: UIViewRepresentable {
     let active: Bool
 
     func makeUIView(context: Context) -> FPSMeterView {
-        FPSMeterView(scene: scene)
+        let view = FPSMeterView(scene: scene)
+        view.samplingEnabled = active
+        return view
     }
 
     func updateUIView(_ view: FPSMeterView, context: Context) {
@@ -128,7 +158,12 @@ private struct FPSOverlayRepresentable: UIViewRepresentable {
 @MainActor
 private final class FPSMeterView: UIView {
     var scene: String = "未指定"
-    var samplingEnabled = true
+    var samplingEnabled = false {
+        didSet {
+            guard samplingEnabled != oldValue else { return }
+            syncSampling()
+        }
+    }
 
     private let label = UILabel()
     private var displayLink: CADisplayLink?
@@ -156,7 +191,6 @@ private final class FPSMeterView: UIView {
         label.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         label.text = "FPS 采样中…"
         addSubview(label)
-        startSampling()
     }
 
     @available(*, unavailable)
@@ -164,8 +198,29 @@ private final class FPSMeterView: UIView {
 
     deinit { displayLink?.invalidate() }
 
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        syncSampling()
+    }
+
+    /// The diagnostic overlay itself must not be a 120 Hz idle-loop source:
+    /// the display link exists only while enabled, in a window, and foreground.
+    private func syncSampling() {
+        let foreground: Bool
+        #if os(iOS)
+        foreground = UIApplication.shared.applicationState != .background
+        #else
+        foreground = true
+        #endif
+        if samplingEnabled, window != nil, foreground {
+            startSampling()
+        } else {
+            stopSampling()
+        }
+    }
+
     func startSampling() {
-        guard displayLink == nil else { return }
+        guard displayLink == nil, window != nil else { return }
         let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
         link.add(to: .main, forMode: .common)
         displayLink = link

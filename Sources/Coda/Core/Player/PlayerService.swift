@@ -1295,6 +1295,36 @@ final class PlayerService: ObservableObject {
         lyricsCursor.seekRevision &+= 1
     }
 
+    /// True only for an iOS app actually sent to background. macOS has no
+    /// background suspension for a hidden window playing audio, so existing
+    /// desktop-lyrics/prefetch behaviour is left untouched.
+    private var appIsInBackground: Bool {
+        #if os(iOS)
+        UIApplication.shared.applicationState == .background
+        #else
+        false
+        #endif
+    }
+
+    /// Background tier: keep audio, engine clock and lock-screen metadata,
+    /// stop non-audio work (next-track prefetch, lyric resync polling).
+    func enterBackground() {
+        cancelQishuiPrefetch()
+        queuePrefetcher.update(nil)
+        lyricsResync?.cancel()
+        lyricsResync = nil
+    }
+
+    /// Foreground tier 1 (first frame): re-anchor clock/cursor immediately,
+    /// resume next-track prefetch, reload lyrics if auto-advance happened in
+    /// background, and restart lyric resync only if a seek/buffer is pending.
+    func resumeAfterForeground() {
+        refreshPlaybackPresentation()
+        scheduleUpdatePrefetch()
+        if pendingSeek != nil || isBuffering { scheduleLyricsResync() }
+        Task { await loadCurrentLyricsIfNeeded() }
+    }
+
     /// Playback is wanted but nothing sounds: a song resolving, opening or
     /// buffering. In the background the keep-alive holds the app awake through
     /// it; a wait that outlasts every source's timeouts is a stall the player
@@ -1324,8 +1354,10 @@ final class PlayerService: ObservableObject {
     private var clockSampleInterval: Duration {
         guard clockIsActive else { return .seconds(1) }
         #if os(iOS)
-        if UIApplication.shared.applicationState == .background {
-            return .milliseconds(500)
+        if appIsInBackground {
+            // Background audio only needs a light 1 Hz clock watchdog for
+            // stall recovery / 20 s checkpoint; foreground stays 33/200 ms.
+            return .seconds(1)
         }
         let showsLyrics = showNowPlaying || activePanel == .lyrics
         #else
@@ -1411,14 +1443,25 @@ final class PlayerService: ObservableObject {
         guard !isScrubbing, pendingSeek == nil,
               let seconds = engine.currentPlaybackTime, seconds.isFinite else { return }
         samplePlaybackReporting(position: seconds, advancing: isPlaying && engine.state == .playing && !isBuffering)
-        updateLyricsCursor(at: seconds)
         if let actualDuration = engine.playbackDuration(referenceDuration: currentTrack?.duration ?? duration), abs(actualDuration - duration) > 0.1 {
             duration = actualDuration
             if let track = currentTrack { NowPlayingManager.shared.updateMetadata(for: track, duration: duration) }
         }
-        if abs(seconds - progress) > 0.45 {
-            progress = seconds
-            NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
+        if appIsInBackground {
+            // No @Published lyric-cursor churn and no 0.45 s UI progress
+            // publish while backgrounded; update at 1 Hz only to keep the
+            // persisted checkpoint and Lock Screen elapsed accurate. Lyrics
+            // re-anchor once on foreground via refreshPlaybackPresentation().
+            if abs(seconds - progress) > 0.9 {
+                progress = seconds
+                NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
+            }
+        } else {
+            updateLyricsCursor(at: seconds)
+            if abs(seconds - progress) > 0.45 {
+                progress = seconds
+                NowPlayingManager.shared.updateElapsed(seconds, rate: Double(engine.rate))
+            }
         }
         if isPlaying, lastPlaybackCheckpoint.duration(to: .now) >= .seconds(20) { persistState() }
         if lastAutoMixCheck.duration(to: .now) >= .milliseconds(250) {
@@ -2376,6 +2419,12 @@ final class PlayerService: ObservableObject {
 
     private func loadLyrics(for track: Track, generation: Int, userInitiated: Bool = false) async {
         guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
+        #if os(iOS)
+        // Auto-advance in background must not wake lyrics network/parse for a
+        // control nobody can see. resumeAfterForeground() reloads the now
+        // current track's lyrics when the app is active again.
+        if !userInitiated, appIsInBackground { return }
+        #endif
         if let pending = lyricsLoad, pending.trackID == track.id, pending.generation == generation {
             await pending.task.value
             return
@@ -2818,6 +2867,13 @@ final class PlayerService: ObservableObject {
     /// sources' answers (several scripts and platforms each) only to ask
     /// for the same songs again a moment later.
     private func updatePrefetch() {
+        #if os(iOS)
+        if appIsInBackground {
+            cancelQishuiPrefetch()
+            queuePrefetcher.update(nil)
+            return
+        }
+        #endif
         guard isPlaying, SettingsManager.shared.enableAudioCache,
               let current = currentTrack,
               QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)

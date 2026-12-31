@@ -655,10 +655,16 @@ private struct TrackRowFavoriteIcon: View {
 struct PlayingIndicator: View {
     var animating: Bool
     var color: Color = Theme.accent
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.tabVisibility) private var tabVisibility
+    @State private var tabVisible = true
 
+    /// The pager keeps hidden tab roots mounted; a hidden tab's playing
+    /// indicator must not keep its 30 Hz spectrum timer alive behind the page.
     var body: some View {
-        SpectrumBars(animating: animating, color: color)
+        SpectrumBars(animating: animating && tabVisible && scenePhase != .background, color: color)
             .frame(width: SpectrumBarsView.width, height: SpectrumBarsView.maxHeight)
+            .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { tabVisible = $0 }
     }
 }
 

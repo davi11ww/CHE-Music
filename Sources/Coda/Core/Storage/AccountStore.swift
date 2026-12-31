@@ -1,5 +1,8 @@
 import Combine
 import Foundation
+#if os(iOS)
+import UIKit
+#endif
 
 /// Login state and the user's library: profile, liked track IDs, playlists.
 @MainActor
@@ -264,8 +267,14 @@ final class AccountStore: ObservableObject {
                 guard let self else { return }
                 // 网络恢复只补基准平台（非 force，闸门判新鲜度）；
                 // 其他平台等错峰到达或用户进对应页面，不全量 fan-out。
-                if connected { Task { await self.refreshLibrary(force: false, includeOthers: false) } }
-                else { self.cancelPlaylistSync() }
+                if connected {
+                    #if os(iOS)
+                    guard UIApplication.shared.applicationState != .background else { return }
+                    #endif
+                    Task { await self.refreshLibrary(force: false, includeOthers: false) }
+                } else {
+                    self.cancelPlaylistSync()
+                }
             }
     }
 
@@ -287,7 +296,18 @@ final class AccountStore: ObservableObject {
             // 加载名额并间隔 1.5s，避免后台离线同步与前台页面抢转换预算。
             try? await Task.sleep(for: .seconds(45))
             for playlist in playlists {
+                // Only audio playback may keep working in the background;
+                // park the offline-playlist sync (and its network requests)
+                // until the app is active again — no polling timer. If this
+                // iteration actually waited for a background→active return,
+                // leave the first frame 500 ms to settle before networking.
+                let wasActive = MainWindowVisibility.shared.isActive
+                await MainWindowVisibility.shared.waitUntilActive()
                 guard !Task.isCancelled, self?.offlineScope == scope else { return }
+                if !wasActive {
+                    try? await Task.sleep(for: .milliseconds(500))
+                    guard !Task.isCancelled, self?.offlineScope == scope else { return }
+                }
                 let network = DownloadManager.shared.network
                 guard !network.isKnown || network.connected else { return }
                 // 后台歌单内容可能较大：不吃前台短超时（timeout: nil），但保留

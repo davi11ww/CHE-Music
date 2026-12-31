@@ -61,6 +61,11 @@ public final class PerformanceMonitor {
         RunLog.write(thermal.rawValue >= ProcessInfo.ThermalState.serious.rawValue ? .warning : .info,
                      .performance, line)
 
+        startTimer()
+    }
+
+    private func startTimer() {
+        guard started, foreground, timer == nil else { return }
         let timer = Timer(timeInterval: Self.sampleInterval, repeats: true) { _ in
             MainActor.assumeIsolated { PerformanceMonitor.shared.tick() }
         }
@@ -68,6 +73,11 @@ public final class PerformanceMonitor {
         timer.tolerance = 5
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
+    }
+
+    private func stopTimer() {
+        timer?.invalidate()
+        timer = nil
     }
 
     // MARK: - State changes
@@ -113,6 +123,13 @@ public final class PerformanceMonitor {
         flush(reason: value ? "回到前台" : "进入后台")
         foreground = value
         MainRunLoopWatch.shared.foreground = value
+        // 采样定时器只在前台唤醒：后台保留零次 30s 诊断采样；回到前台
+        // 的那一次 sample() 会把整个后台区间的 CPU/唤醒/内存平均值结清。
+        if value {
+            startTimer()
+        } else {
+            stopTimer()
+        }
     }
 
     private func thermalChanged() {

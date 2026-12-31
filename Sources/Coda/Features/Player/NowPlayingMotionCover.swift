@@ -272,13 +272,23 @@ final class LoopingVideoView: UIView {
             forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.apply()
         }
-        // Lightweight 1s health check on main run loop (no KVO key-path pitfalls):
-        // fires once per URL if item errors or never becomes ready within 10s.
+    }
+
+    /// The 1 Hz health check only needs to run while the video is actually
+    /// requested to play. Starting it unconditionally left a main-run-loop
+    /// timer waking once a second for every paused/backgrounded cover.
+    private func startHealthTimer() {
+        guard failureTimer == nil else { return }
         let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             self?.checkHealth()
         }
         RunLoop.main.add(timer, forMode: .common)
         failureTimer = timer
+    }
+
+    private func stopHealthTimer() {
+        failureTimer?.invalidate()
+        failureTimer = nil
     }
 
 @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
@@ -333,11 +343,18 @@ final class LoopingVideoView: UIView {
         DispatchQueue.main.async { callback() }
     }
 
-    private func apply() { playing ? player.play() : player.pause() }
+    private func apply() {
+        if playing {
+            player.play()
+            startHealthTimer()
+        } else {
+            player.pause()
+            stopHealthTimer()
+        }
+    }
 
     func stop() {
-        failureTimer?.invalidate()
-        failureTimer = nil
+        stopHealthTimer()
         looper?.disableLooping()
         player.pause()
         player.removeAllItems()
