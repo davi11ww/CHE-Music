@@ -18,14 +18,6 @@ final class NowPlayingManager {
     private var animatedArtworkTask: Task<Void, Never>?
     private var playbackStateCancellables: Set<AnyCancellable> = []
     private var info: [String: Any] = [:]
-    #if os(iOS)
-    /// Still cover kept so the lock-screen ambient frame can be re-rendered
-    /// bright while playing and dim while paused (see `framedArtwork`).
-    private var lockArtworkImage: UIImage?
-    private var lockArtworkKey: String?
-    private var lockArtworkPlaying: Bool?
-    #endif
-
     private init() {}
 
     func attach(to player: PlayerService) {
@@ -172,25 +164,13 @@ final class NowPlayingManager {
         // 1024px: the lock screen's tap-to-fullscreen artwork presentation
         // needs high-resolution art to engage.
         let url = track.album.picUrl?.resizedImageURL(1024)
-        #if os(iOS)
-        lockArtworkImage = nil
-        lockArtworkKey = track.album.picUrl
-        lockArtworkPlaying = nil
-        #endif
         if let url {
             artworkTask = Task { [weak self] in
                 let apply: ImageCache.CachedImageHandler = { [weak self] image in
                     guard let self, !Task.isCancelled else { return }
-                    #if os(iOS)
-                    self.lockArtworkImage = image
-                    let playing = self.player?.isPlaying ?? true
-                    self.lockArtworkPlaying = playing
-                    let framed = Self.framedArtwork(image, playing: playing,
-                                                    cacheKey: track.album.picUrl ?? url.absoluteString)
-                    let artwork = MPMediaItemArtwork(boundsSize: framed.size) { _ in framed }
-                    #else
+                    // The plain cover, edge to edge: no inset card and
+                    // no border frame baked around the lock-screen album.
                     let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-                    #endif
                     self.info[MPMediaItemPropertyArtwork] = artwork
                     MPNowPlayingInfoCenter.default().nowPlayingInfo = self.info
                     NowPlayingParentFix.apply()
@@ -310,101 +290,12 @@ final class NowPlayingManager {
     func updateElapsed(_ elapsed: TimeInterval, rate: Double) {
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
-        #if os(iOS)
-        // Ambient frame follows playback: bright while playing, dim while
-        // paused. Re-render only on an actual play/pause flip.
-        let playing = rate > 0
-        if lockArtworkPlaying != playing, let image = lockArtworkImage {
-            lockArtworkPlaying = playing
-            let framed = Self.framedArtwork(image, playing: playing,
-                                            cacheKey: lockArtworkKey ?? "lock-artwork")
-            info[MPMediaItemPropertyArtwork] =
-                MPMediaItemArtwork(boundsSize: framed.size) { _ in framed }
-        } else if lockArtworkPlaying == nil {
-            lockArtworkPlaying = playing
-        }
-        #endif
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
         NowPlayingParentFix.apply()
     }
 
-    #if os(iOS)
-    /// Lock-screen ambient frame baked into the still artwork: the cover
-    /// sits inset over a darkened full-bleed copy of itself, ringed by a
-    /// cover-coloured gradient border with a soft glow. Playing renders
-    /// the ring bright; paused dims the whole frame. (iOS 26 animated
-    /// artwork, when present, still takes over the lock screen.)
-    @MainActor
-    private static func framedArtwork(_ image: UIImage, playing: Bool,
-                                      cacheKey: String) -> UIImage {
-        let side = min(max(image.size.width, image.size.height), 1024)
-        guard side > 64 else { return image }
-        let size = CGSize(width: side, height: side)
-        let colors = ArtworkPalette.extract(from: image, cacheKey: cacheKey)
-        let accent = UIColor(colors.accent)
-        let accent2 = UIColor(colors.accentSecondary)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.opaque = true
-        return UIGraphicsImageRenderer(size: size, format: format).image { renderer in
-            let ctx = renderer.cgContext
-            // Full-bleed darkened cover as the ambient field.
-            image.draw(in: aspectFillRect(imageSize: image.size, in: CGRect(origin: .zero, size: size)))
-            UIColor.black.withAlphaComponent(playing ? 0.30 : 0.58).setFill()
-            ctx.fill(CGRect(origin: .zero, size: size))
-            // Inset cover card.
-            let inset = side * 0.045
-            let card = CGRect(x: inset, y: inset,
-                              width: side - inset * 2, height: side - inset * 2)
-            let radius = side * 0.07
-            let path = UIBezierPath(roundedRect: card, cornerRadius: radius)
-            ctx.saveGState()
-            path.addClip()
-            image.draw(in: aspectFillRect(imageSize: image.size, in: card))
-            if !playing {
-                UIColor.black.withAlphaComponent(0.28).setFill()
-                ctx.fill(card)
-            }
-            ctx.restoreGState()
-            // Gradient ambient border with glow (bright playing, dim paused).
-            ctx.saveGState()
-            ctx.setShadow(offset: .zero, blur: side * (playing ? 0.035 : 0.015),
-                          color: accent.withAlphaComponent(playing ? 0.85 : 0.30).cgColor)
-            let lineWidth = max(2, side * 0.012)
-            ctx.addPath(path.cgPath)
-            ctx.setLineWidth(lineWidth)
-            ctx.replacePathWithStrokedPath()
-            ctx.clip()
-            let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                                      colors: [accent.withAlphaComponent(playing ? 1 : 0.42).cgColor,
-                                               accent2.withAlphaComponent(playing ? 1 : 0.42).cgColor] as CFArray,
-                                      locations: [0, 1])
-            if let gradient {
-                ctx.drawLinearGradient(gradient,
-                                       start: CGPoint(x: card.minX, y: card.minY),
-                                       end: CGPoint(x: card.maxX, y: card.maxY),
-                                       options: [])
-            }
-            ctx.restoreGState()
-        }
-    }
-
-    private nonisolated static func aspectFillRect(imageSize: CGSize, in rect: CGRect) -> CGRect {
-        guard imageSize.width > 0, imageSize.height > 0 else { return rect }
-        let scale = max(rect.width / imageSize.width, rect.height / imageSize.height)
-        let w = imageSize.width * scale
-        let h = imageSize.height * scale
-        return CGRect(x: rect.midX - w / 2, y: rect.midY - h / 2, width: w, height: h)
-    }
-    #endif
-
     func clear() {
-        #if os(iOS)
-        lockArtworkImage = nil
-        lockArtworkKey = nil
-        lockArtworkPlaying = nil
-        #endif
         artworkTask?.cancel()
         artworkTask = nil
         animatedArtworkTask?.cancel()

@@ -14,12 +14,10 @@ struct NowPlayingQualityControl: View {
     @ObservedObject private var autoMix = PlayerService.shared.autoMixStatus
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    /// Bloom amount: 1 at the bloom peak, settling back to the resting
-    /// glow at 0. Retargeting mid-flight is interruptible.
+    /// Lyric-style glow amount: fades in to 1, then fades fully out to 0.
+    /// There is no resting glow and no background shape behind the badge.
     @State private var glowBloom: CGFloat = 0
     @State private var glowGeneration = 0
-    /// Short fade-in on returning to the foreground.
-    @State private var glowForegroundFade: Double = 0
 
     private var currentQuality: AudioQuality? {
         player.servedQuality.flatMap(AudioQuality.init(rawValue:))
@@ -61,20 +59,13 @@ struct NowPlayingQualityControl: View {
                 AutoMixStatusPill(status: autoMix)
                     .transition(.opacity.combined(with: .scale(scale: 0.92)))
             } else if !title.isEmpty {
-                ZStack {
-                    qualityGlow
-                    // Keep the trigger separate from the scrubber gesture.
-                    qualityButton
-                        .id(title + (player.isSwitchingAudioQuality ? "-switching" : ""))
-                        .transition(.opacity.combined(with: .scale(scale: 0.94)).combined(with: .offset(y: 4)))
-                }
-                .transition(.opacity)
+                // Keep the trigger separate from the scrubber gesture.
+                qualityButton
+                    .id(title + (player.isSwitchingAudioQuality ? "-switching" : ""))
+                    .transition(.opacity)
             }
         }
-        .onAppear {
-            fadeGlowIn()
-            bloomGlow()
-        }
+        .onAppear { bloomGlow() }
         .onChange(of: title) { _ in bloomGlow() }
         .onChange(of: player.isSwitchingAudioQuality) { switching in
             if !switching { bloomGlow() }
@@ -83,7 +74,7 @@ struct NowPlayingQualityControl: View {
             if !active { bloomGlow() }
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .active { fadeGlowIn() }
+            if phase == .active { bloomGlow() }
         }
         .animation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.85), value: autoMix.isActive)
         .animation(reduceMotion ? nil : .spring(response: 0.45, dampingFraction: 0.85), value: title)
@@ -114,34 +105,6 @@ struct NowPlayingQualityControl: View {
         MeteredDownloadCenter.shared.playbackSourceRequest = DownloadSourceRequest(track: track)
     }
 
-    /// Constant dual radial glow behind the badge: a tight inner halo
-    /// plus a wide soft bloom, both centred on the capsule. It blooms
-    /// (scale + opacity) on appear / title change, then settles to its
-    /// resting level; under Reduce Motion it only fades.
-    private var qualityGlow: some View {
-        let base = desaturatedGlowColor
-        return ZStack {
-            Ellipse()
-                .fill(RadialGradient(colors: [base.opacity(0.36), base.opacity(0)],
-                                     center: .center, startRadius: 0, endRadius: 59))
-                .frame(width: 118, height: 34)
-                .scaleEffect(reduceMotion ? 1 : 1 + 0.10 * glowBloom)
-            Ellipse()
-                .fill(RadialGradient(colors: [base.opacity(0.16), base.opacity(0)],
-                                     center: .center, startRadius: 0, endRadius: 74))
-                .frame(width: 148, height: 46)
-                .scaleEffect(reduceMotion ? 1 : 1 + 0.16 * glowBloom)
-                .blur(radius: 6)
-        }
-        // Layout stays inside the 148x24 slot so the badge never shifts;
-        // the ellipses and blur overflow visually, unclipped.
-        .frame(width: Self.slotSize.width, height: Self.slotSize.height)
-        .opacity((0.82 + 0.18 * Double(glowBloom)) * glowForegroundFade)
-        .animation(.easeInOut(duration: 0.45), value: glowColor)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
     private var desaturatedGlowColor: Color {
         var h: CGFloat = 0, sat: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         #if os(iOS)
@@ -161,31 +124,25 @@ struct NowPlayingQualityControl: View {
                      brightness: min(max(b, 0.82), 1.0))
     }
 
-    /// Bloom, then settle. A newer trigger bumps the generation, so a
-    /// pending settle is dropped and the animation retargets from the
-    /// current presentation instead of snapping.
+    /// Fade the glyph glow in, hold briefly, then fade it completely out,
+    /// like a lyric line lighting up and settling. A newer trigger bumps
+    /// the generation so a pending fade-out is dropped and the glow
+    /// retargets from its current presentation instead of snapping.
     private func bloomGlow() {
         glowGeneration &+= 1
         let generation = glowGeneration
-        withAnimation(reduceMotion ? .easeInOut(duration: 0.22)
-                                   : .spring(response: 0.32, dampingFraction: 0.82)) {
+        withAnimation(reduceMotion ? .easeInOut(duration: 0.25)
+                                   : .easeOut(duration: 0.45)) {
             glowBloom = 1
         }
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(reduceMotion ? 220 : 340))
+            try? await Task.sleep(for: .milliseconds(reduceMotion ? 250 : 650))
             guard generation == glowGeneration else { return }
-            withAnimation(reduceMotion ? .easeInOut(duration: 0.30)
-                                       : .spring(response: 0.55, dampingFraction: 0.90)) {
+            withAnimation(reduceMotion ? .easeInOut(duration: 0.35)
+                                       : .easeInOut(duration: 1.15)) {
                 glowBloom = 0
             }
         }
-    }
-
-    private func fadeGlowIn() {
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
-        withTransaction(transaction) { glowForegroundFade = 0.2 }
-        withAnimation(.easeOut(duration: 0.4)) { glowForegroundFade = 1 }
     }
 
     private var qualityButton: some View {
@@ -205,7 +162,11 @@ struct NowPlayingQualityControl: View {
                     .lineLimit(1)
             }
             .font(.system(size: 13, weight: .medium))
-            .foregroundStyle(.white.opacity(0.62))
+            .foregroundStyle(.white.opacity(0.62 + 0.38 * Double(glowBloom)))
+            .shadow(color: desaturatedGlowColor.opacity(0.95 * Double(glowBloom)),
+                    radius: 2 + 9 * glowBloom)
+            .shadow(color: desaturatedGlowColor.opacity(0.55 * Double(glowBloom)),
+                    radius: 14 * glowBloom)
             .padding(.horizontal, 10)
             .frame(height: 24)
             .fixedSize(horizontal: true, vertical: false)
