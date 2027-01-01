@@ -395,8 +395,8 @@ struct AlbumDetailView: View {
                 .foregroundStyle(overArtwork ? Color.white : Theme.accent)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
         }
         .padding(.horizontal, contentInset)
         .frame(maxWidth: .infinity, alignment: (overArtwork || isCompact) ? .center : .leading)
@@ -990,7 +990,7 @@ struct AlbumDetailView: View {
         .foregroundStyle(.white)
         .padding(.horizontal, 8)
         .frame(height: 44)
-        .background { Capsule().compatSingleGlass() }
+        .compatSingleGlass(in: Capsule())
         .preparesPlatforms(of: page(album))
     }
 
