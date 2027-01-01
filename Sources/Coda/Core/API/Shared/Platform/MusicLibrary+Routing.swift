@@ -177,7 +177,9 @@ extension MusicLibrary {
     }
 
     static func songAudioQualityOptions(id: Int) async throws -> [AudioQualityOption] {
-        try await routed(id) { try await capability((any PlatformStreams).self).streamQualityOptions(id: id) }
+        try await SongQualityProbe.shared.options(id: id) {
+            try await routed(id) { try await capability((any PlatformStreams).self).streamQualityOptions(id: id) }
+        }
     }
 
     static func songAudioQualities(id: Int) async throws -> [AudioQuality] {
@@ -268,5 +270,52 @@ extension MusicLibrary {
     /// `cloudSongID` is the drive's own entry ID, which may differ from the matched track's.
     static func deleteFromCloud(_ track: Track, cloudSongID: Int) async throws {
         try await capability((any PlatformCloudChanges).self).deleteFromCloud(track, cloudSongID: cloudSongID)
+    }
+}
+
+/// 单首歌音质探测的跨页面去重与短时缓存：专辑页徽标与播放页徽标可能对同一
+/// 首歌并发/重复发起相同探测（冷启动时叠加首屏请求更明显）。同一 id 在飞
+/// 请求复用同一个 Task；成功结果缓存 90 秒、失败结果缓存 20 秒，期间不再发
+/// 第二次请求。纯内存 actor 状态，无新增定时器；账号切换后最长 90 秒内用旧值，
+/// 属可接受边界（探测结果只用于徽标展示，不影响播放取流）。
+actor SongQualityProbe {
+    static let shared = SongQualityProbe()
+
+    private struct Entry {
+        let expires: Date
+        let value: Result<[AudioQualityOption], Error>
+    }
+
+    private var cache: [Int: Entry] = [:]
+    private var inFlight: [Int: Task<[AudioQualityOption], Error>] = [:]
+
+    func options(id: Int, fetch: @escaping @Sendable () async throws -> [AudioQualityOption]) async throws -> [AudioQualityOption] {
+        if let hit = cache[id], hit.expires > Date() {
+            return try hit.value.get()
+        }
+        if let task = inFlight[id] {
+            return try await task.value
+        }
+        let task = Task { () throws -> [AudioQualityOption] in
+            defer { Task { await self.finish(id: id) } }
+            do {
+                let value = try await fetch()
+                await store(id: id, ttl: 90, result: .success(value))
+                return value
+            } catch {
+                await store(id: id, ttl: 20, result: .failure(error))
+                throw error
+            }
+        }
+        inFlight[id] = task
+        return try await task.value
+    }
+
+    private func finish(id: Int) {
+        inFlight.removeValue(forKey: id)
+    }
+
+    private func store(id: Int, ttl: TimeInterval, result: Result<[AudioQualityOption], Error>) {
+        cache[id] = Entry(expires: Date().addingTimeInterval(ttl), value: result)
     }
 }

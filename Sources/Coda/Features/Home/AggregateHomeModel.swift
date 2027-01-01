@@ -2,6 +2,16 @@ import Combine
 import Foundation
 import os
 
+/// 首页/精选平台加载的两段式阶段：冷启动先跑全部平台的精选模块
+/// （daily/discovery/radars 或精选的 daily/discovery），首屏卡片早几轮闸门
+/// 票出现，再补尾模块（catalog/scenes/suggestions）；force 刷新仍走 full
+/// 一段式，保证“整页一次刷干净”的可预期行为。
+enum AggregateHomeLoadPhase: String {
+    case featured
+    case tail
+    case full
+}
+
 /// One enabled platform's recommendations on the aggregated home page.
 @MainActor
 final class AggregateProviderHome: ObservableObject, Identifiable {
@@ -136,55 +146,35 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
     }
 
     /// 首页与精选数据加载是正式功能，不受诊断开关影响。
-    /// `featuredOnly`：只跑专属精选依赖的 daily/discovery/radars 就释放
-    /// 全局闸门，让下一个平台的卡片先上；catalog/scenes/suggestions 由
-    /// 聚合模型在全部平台精选跑完后走 `loadRestModules` 错峰补齐。旧路径
-    /// 单平台把非首屏模块也串在闸门里（AM 还含 2×900ms+2×1200ms 睡眠），
-    /// 后面平台的精选卡要等前面平台的专辑/歌手/场景全部结束。
-    func load(force: Bool, forPicks: Bool = false, featuredOnly: Bool = false) async {
+    /// 两段式（豆包本轮 phase 语义 + build 263 已有调度合并）：
+    /// - `.featured`：只跑专属精选依赖的 daily/discovery/radars
+    ///   （picksOnly 时 daily/discovery）就释放全局闸门，让下一个
+    ///   平台的卡片先上；聚合模型对全部平台跑完 featured 后再错峰
+    ///   补 `.tail`，比只先跑前 3 个平台更早出齐全部精选卡。
+    /// - `.tail`：catalog/scenes/suggestions（picksOnly 时不含
+    ///   scenes）非首屏模块，精选上屏后才跑，不与首屏抢名额。
+    /// - `.full`：featured + tail 一段式，force 手动刷新与单平台
+    ///   重试走这条，保证“整页一次刷干净”的可预期行为。
+    /// 旧单段路径把非首屏模块也串在闸门里（AM 还含
+    /// 2×900ms+2×1200ms 睡眠），后面平台的精选卡要等前面平台的
+    /// 专辑/歌手/场景全部结束。
+    func load(force: Bool, forPicks: Bool = false,
+              phase: AggregateHomeLoadPhase = .full) async {
         // 缓存 home：实时账号/插件就绪前只展示快照，不发请求、不占全局名额。
         guard isLiveBrowsingHome else { return }
-        DiagFlags.mark("home.load 开始 \(provider.rawValue) force=\(force) picksOnly=\(forPicks) featuredOnly=\(featuredOnly)")
+        DiagFlags.mark("home.load 开始 \(provider.rawValue) force=\(force) picksOnly=\(forPicks) phase=\(phase.rawValue)")
         // 全局加载预算（1 平台 + 冷却，与音乐库/收藏共用）。
         // 22s 闸门内硬超时：即使某模块插件调用忽略取消，也不能永久占住
         // 全局唯一加载名额让所有平台一直转菊花。
-        await PlatformLoadGate.shared.withSlot(timeout: 22, label: "首页:\(provider.rawValue)") {
+        let label = phase == .tail ? "首页补齐:\(provider.rawValue)" : "首页:\(provider.rawValue)"
+        await PlatformLoadGate.shared.withSlot(timeout: 22, label: label) {
             guard !Task.isCancelled else { return }
-            await self.loadUngated(force: force, picksOnly: forPicks, featuredOnly: featuredOnly)
+            await self.loadUngated(force: force, picksOnly: forPicks, phase: phase)
         }
     }
 
-    /// 非首屏模块（新碟/歌手/场景/猜你喜欢）：精选全部上屏后才跑，
-    /// 仍走全局闸门串行，不与首屏抢名额。各模块自带 freshness gate，
-    /// 重复调用不会重复请求。
-    func loadRestModules(force: Bool) async {
-        guard isLiveBrowsingHome else { return }
-        await PlatformLoadGate.shared.withSlot(timeout: 22, label: "首页补齐:\(provider.rawValue)") {
-            guard !Task.isCancelled else { return }
-            await MusicProviderContext.scope(self.provider) {
-                if self.isAppleMusic {
-                    try? await Task.sleep(for: .milliseconds(1200))
-                    await self.loadCatalog(force: force)
-                    guard !Task.isCancelled else { return }
-                    await self.loadScenes(force: force)
-                    guard !Task.isCancelled else { return }
-                    try? await Task.sleep(for: .milliseconds(1200))
-                    await self.loadSuggestions(force: force)
-                } else {
-                    // 非首屏三模块互不依赖，并行收尾（单平台 ≤3，跨平台仍走闸门）。
-                    await withTaskGroup(of: Void.self) { group in
-                        group.addTask { await self.loadCatalog(force: force) }
-                        group.addTask { await self.loadScenes(force: force) }
-                        group.addTask { await self.loadSuggestions(force: force) }
-                        await group.waitForAll()
-                    }
-                }
-                self.saveFeatureCache()
-            }
-        }
-    }
-
-    private func loadUngated(force: Bool, picksOnly: Bool = false, featuredOnly: Bool = false) async {
+    private func loadUngated(force: Bool, picksOnly: Bool = false,
+                             phase: AggregateHomeLoadPhase = .full) async {
         // Every request below reads this platform as the current one.
         // No unstructured wrapper: a force refresh cancels the in-flight
         // load for real, and the gates keep cancelled work from
@@ -194,88 +184,90 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         // single global load slot for minutes.
         let totalBegan = ContinuousClock.now
         await MusicProviderContext.scope(provider) {
-            if picksOnly {
-                // 精选页同样并行（AM 除外，理由同下）：旧路径 daily 与
-                // discovery 串行，歌单卡要等日推整包回来才开始请求。
-                let signedIn = isSignedIn
-                let discoveryModel = discovery
-                if isAppleMusic {
-                    await loadDaily(force: force)
-                    guard !Task.isCancelled else { return }
-                    try? await Task.sleep(for: .milliseconds(900))
-                    await discoveryModel.load(loggedIn: signedIn, force: force)
-                } else {
-                    await withTaskGroup(of: Void.self) { group in
-                        group.addTask { await self.loadDaily(force: force) }
-                        group.addTask { await discoveryModel.load(loggedIn: signedIn, force: force) }
-                        await group.waitForAll()
-                    }
-                }
+            switch phase {
+            case .featured:
+                await loadFeaturedModules(force: force, picksOnly: picksOnly)
                 guard !Task.isCancelled else { return }
                 saveFeatureCache()
-            } else {
-                // 冷启动首屏关键路径：专属精选卡片只依赖 daily / discovery
-                // (playlists) / radars 三块。build 230 前它们严格串行，卡片
-                // 要等前一块（含 discovery 里 150ms 让位 + 多轮 fallback）
-                // 全部结束才开始下一块；现在 3 个独立模块并行，谁先回来谁
-                // 先通过 @Published + onContentsChanged 上屏。仍是单平台内最多
-                // 3 个请求（不是回到 8 平台齐发），取消时子任务一起取消，
-                // 后续 catalog / scenes / suggestions 继续等这三块收尾后再串行。
-                let signedIn = isSignedIn
-                let discoveryModel = discovery
-                if isAppleMusic {
-                    // AM: strictly serial with breathing room. Daily +
-                    // discovery shelves + radars in parallel (on top of
-                    // the plugin's own explore fan-out and the host's
-                    // amp-api lookups) is what kept eating Apple's 429
-                    // and showing 限流冷却. Cache seeds already put cards
-                    // on screen, so serial costs nothing visible.
-                    await loadDaily(force: force)
-                    guard !Task.isCancelled else { return }
-                    try? await Task.sleep(for: .milliseconds(900))
-                    await discoveryModel.load(loggedIn: signedIn, force: force)
-                    guard !Task.isCancelled else { return }
-                    try? await Task.sleep(for: .milliseconds(900))
-                    await loadRadars(force: force)
-                } else {
-                    await withTaskGroup(of: Void.self) { group in
-                        group.addTask { await self.loadDaily(force: force) }
-                        group.addTask { await discoveryModel.load(loggedIn: signedIn, force: force) }
-                        group.addTask { await self.loadRadars(force: force) }
-                        await group.waitForAll()
-                    }
-                }
+                DiagFlags.mark("home.featured.loaded \(provider.rawValue) elapsed=\(Self.milliseconds(since: totalBegan))ms daily=\(daily.count) radars=\(radars.count) playlists=\(featuredPlaylists.count)")
+            case .tail:
+                await loadTailModules(force: force, picksOnly: picksOnly)
+                guard !Task.isCancelled else { return }
+                // 新碟分区此时已到（或保持缓存播种值），连同首页字段
+                // 一起写盘，下次冷启动专辑分区同样先出缓存再刷新。
+                saveFeatureCache()
+                DiagFlags.mark("home.load.finished \(provider.rawValue) total=\(Self.milliseconds(since: totalBegan))ms picksOnly=\(picksOnly) phase=tail")
+            case .full:
+                await loadFeaturedModules(force: force, picksOnly: picksOnly)
                 guard !Task.isCancelled else { return }
                 saveFeatureCache()
-                let featuredMs = Self.milliseconds(since: totalBegan)
-                let playlistCount = featuredPlaylists.count
-                DiagFlags.mark("home.featured.loaded \(provider.rawValue) elapsed=\(featuredMs)ms daily=\(daily.count) radars=\(radars.count) playlists=\(playlistCount)")
-            }
-            // featuredOnly：精选一落地就释放闸门给下一个平台，非首屏模块
-            // 由聚合模型第二阶段错峰补齐（loadRestModules），不堵首屏。
-            if featuredOnly {
-                DiagFlags.mark("home.load.featuredOnly \(provider.rawValue) total=\(Self.milliseconds(since: totalBegan))ms")
-                return
-            }
-            if isAppleMusic {
-                try? await Task.sleep(for: .milliseconds(1200))
-                await loadCatalog(force: force)
+                DiagFlags.mark("home.featured.loaded \(provider.rawValue) elapsed=\(Self.milliseconds(since: totalBegan))ms daily=\(daily.count) radars=\(radars.count) playlists=\(featuredPlaylists.count)")
+                await loadTailModules(force: force, picksOnly: picksOnly)
                 guard !Task.isCancelled else { return }
-                if !picksOnly { await loadScenes(force: force) }
-                guard !Task.isCancelled else { return }
-                try? await Task.sleep(for: .milliseconds(1200))
-                await loadSuggestions(force: force)
-            } else {
-                await withTaskGroup(of: Void.self) { group in
-                    group.addTask { await self.loadCatalog(force: force) }
-                    if !picksOnly { group.addTask { await self.loadScenes(force: force) } }
-                    group.addTask { await self.loadSuggestions(force: force) }
-                    await group.waitForAll()
+                saveFeatureCache()
+                DiagFlags.mark("home.load.finished \(provider.rawValue) total=\(Self.milliseconds(since: totalBegan))ms picksOnly=\(picksOnly)")
+            }
+        }
+    }
+
+    /// 精选卡片三块（picksOnly 时为 daily/discovery 两块）：非 AM 平台
+    /// 并行、谁先回谁先通过 @Published + onContentsChanged 上屏，
+    /// 单平台内最多 3 个请求（不是回到 8 平台齐发），取消时子任务
+    /// 一起取消。build 230 前它们严格串行，卡片要等前一块（含
+    /// discovery 里 150ms 让位 + 多轮 fallback）全部结束才开始下一块。
+    private func loadFeaturedModules(force: Bool, picksOnly: Bool) async {
+        let signedIn = isSignedIn
+        let discoveryModel = discovery
+        if isAppleMusic {
+            // AM: strictly serial with breathing room. Daily +
+            // discovery shelves + radars in parallel (on top of
+            // the plugin's own explore fan-out and the host's
+            // amp-api lookups) is what kept eating Apple's 429
+            // and showing 限流冷却. Cache seeds already put cards
+            // on screen, so serial costs nothing visible.
+            await loadDaily(force: force)
+            guard !Task.isCancelled else { return }
+            try? await Task.sleep(for: .milliseconds(900))
+            await discoveryModel.load(loggedIn: signedIn, force: force)
+            guard !Task.isCancelled, !picksOnly else { return }
+            try? await Task.sleep(for: .milliseconds(900))
+            await loadRadars(force: force)
+        } else {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await self.loadDaily(force: force) }
+                group.addTask { await discoveryModel.load(loggedIn: signedIn, force: force) }
+                if !picksOnly {
+                    group.addTask { await self.loadRadars(force: force) }
                 }
+                await group.waitForAll()
+            }
+        }
+    }
+
+    /// 目录（新碟/艺人）、场景（仅首页）、个人推荐互不依赖：非 AM
+    /// 并行收尾（单平台 ≤3，跨平台依旧由 PlatformLoadGate 排队）；
+    /// AM 串行 + 间隔保 amp-api 配额。各模块自带 freshness gate，
+    /// 重复调用不会重复请求。
+    private func loadTailModules(force: Bool, picksOnly: Bool) async {
+        if isAppleMusic {
+            try? await Task.sleep(for: .milliseconds(1200))
+            await loadCatalog(force: force)
+            guard !Task.isCancelled else { return }
+            if !picksOnly {
+                await loadScenes(force: force)
                 guard !Task.isCancelled else { return }
             }
-            saveFeatureCache()
-            DiagFlags.mark("home.load.finished \(provider.rawValue) total=\(Self.milliseconds(since: totalBegan))ms picksOnly=\(picksOnly)")
+            try? await Task.sleep(for: .milliseconds(1200))
+            await loadSuggestions(force: force)
+        } else {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await self.loadCatalog(force: force) }
+                if !picksOnly {
+                    group.addTask { await self.loadScenes(force: force) }
+                }
+                group.addTask { await self.loadSuggestions(force: force) }
+                await group.waitForAll()
+            }
         }
     }
 
@@ -704,34 +696,51 @@ final class AggregateHomeModel: ObservableObject {
         }
         guard !liveHomes.isEmpty else { return }
         DiagFlags.mark("首页聚合加载 平台=\(liveHomes.map(\.provider.rawValue)) force=\(force) selected=\(liveHomes.count) total=\(self.homes.count)")
-        // 第一阶段（首屏）：逐平台只跑专属精选三模块。平台间仍串行走
-        // 全局闸门（不回到多平台齐发），但单个平台不再把 catalog/scenes/
-        // suggestions 串在闸门里堵后面平台的卡片；平台内三模块并行
-        // （AM 串行保配额，排最后）。
-        if !forPicks {
-            restModulesTask?.cancel()
-            restModulesTask = nil
-        }
-        for home in liveHomes {
-            if Task.isCancelled { break }
-            await PlatformTimeout.run(seconds: 40, label: "\(home.provider.rawValue) 首页") {
-                await home.load(force: force, forPicks: forPicks, featuredOnly: !forPicks)
+        // 新一轮加载先让上一轮的 tail 补齐让路：它占着全局闸门会堵住
+        // 本轮精选首卡。被取消的 tail 模块没跑完就不算 fresh，下轮
+        // 首页/精选加载会靠 freshness gate 补跑，不会丢数据。
+        restModulesTask?.cancel()
+        restModulesTask = nil
+        if force {
+            // force 手动刷新走 full 一段式（豆包本轮语义）：单平台
+            // 精选 + 非首屏一次刷干净再轮下一个，整页刷新结果可预期；
+            // 平台内三模块仍并行（AM 串行保配额，排最后）。
+            await runWave(liveHomes, phase: .full, forPicks: forPicks, force: true)
+        } else {
+            // 冷启动两段式：第一阶段逐平台只跑专属精选模块，全部平台
+            // （不止前 3 个，build 263 已有调度）的卡片先上屏；平台间
+            // 仍串行走全局闸门，不回到多平台齐发，单平台也不再把
+            // catalog/scenes/suggestions 串在闸门里堵后面平台的卡片。
+            // 精选页（forPicks）同样两段式：旧路径单平台跑完
+            // catalog/suggestions 才轮下一个平台的精选卡。
+            await runWave(liveHomes, phase: .featured, forPicks: forPicks, force: false)
+            if !Task.isCancelled {
+                loadedHomeIDs.formUnion(liveHomes.map(\.id))
             }
+            // 第二阶段（非首屏）：全部平台精选上屏后错峰补齐专辑/
+            // 歌手/场景/猜你喜欢。独立任务不阻塞 loadTask——插件
+            // 错峰到达的新平台精选补载不必等它；新一轮 performLoad
+            // 会取消它让路（见上）。
+            guard !Task.isCancelled else { return }
+            let restHomes = liveHomes
+            restModulesTask = Task { @MainActor in
+                await self.runWave(restHomes, phase: .tail, forPicks: forPicks, force: false)
+            }
+            return
         }
         if !Task.isCancelled {
             loadedHomeIDs.formUnion(liveHomes.map(\.id))
         }
-        // 第二阶段（非首屏）：全部平台精选上屏后错峰补齐专辑/歌手/场景/
-        // 猜你喜欢。独立任务不阻塞 loadTask——插件错峰到达的新平台精选
-        // 补载不必等它；新一轮 performLoad 会取消它让路。
-        guard !forPicks, !Task.isCancelled else { return }
-        let restHomes = liveHomes
-        restModulesTask = Task { @MainActor in
-            for home in restHomes {
-                if Task.isCancelled { return }
-                await PlatformTimeout.run(seconds: 40, label: "\(home.provider.rawValue) 首页补齐") {
-                    await home.loadRestModules(force: force)
-                }
+    }
+
+    /// 一平台接一平台顺序跑（全局预算在 PlatformLoadGate 里照旧收口），
+    /// 每平台整体超时 40s，与旧实现一致；循环内检查取消，取消即停。
+    private func runWave(_ homes: [AggregateProviderHome], phase: AggregateHomeLoadPhase,
+                         forPicks: Bool, force: Bool) async {
+        for home in homes {
+            guard !Task.isCancelled else { return }
+            await PlatformTimeout.run(seconds: 40, label: "\(home.provider.rawValue) 首页:\(phase.rawValue)") {
+                await home.load(force: force, forPicks: forPicks, phase: phase)
             }
         }
     }

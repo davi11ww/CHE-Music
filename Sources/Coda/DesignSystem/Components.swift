@@ -38,9 +38,17 @@ struct SkeletonView: View {
 /// One repeating animation per placeholder instead of a 30 Hz TimelineView:
 /// pages show dozens of skeletons while loading, and re-running each body
 /// every frame competed with scrolling.
+/// 卡片化：扫光只在本页可见且 App 在前台时重复；切到别的 tab（pager 只挂载
+/// 不卸载）或退后台时立即收回并停掉 repeatForever，不再让几十个常驻扫光
+/// 一起占合成开销。回前台/回页再恢复，无新增 Timer。
 private struct SkeletonShimmer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.tabVisibility) private var tabVisibility
     @State private var sweeping = false
+    @State private var tabVisible = true
+
+    private var visibilityActive: Bool { scenePhase == .active && tabVisible }
 
     var body: some View {
         if !reduceMotion {
@@ -53,12 +61,25 @@ private struct SkeletonShimmer: View {
                     // shares its transaction with the update that inserted the
                     // placeholder, and iPadOS 16 then loops the surrounding page's
                     // layout change forever (the whole home page drifting).
-                    .animation(.linear(duration: 1.5).repeatForever(autoreverses: false), value: sweeping)
+                    // 不可见/后台时用一次性 easeOut 收回（repeatForever 只挂在
+                    // 置 true 的这次变化上），不会出现“跳回起点后继续循环”。
+                    .animation(sweeping && visibilityActive
+                        ? .linear(duration: 1.5).repeatForever(autoreverses: false)
+                        : .easeOut(duration: 0.3), value: sweeping)
             }
             .onAppear {
                 // Start on the next run loop, outside the inserting transaction.
+                guard visibilityActive else { return }
                 DispatchQueue.main.async { sweeping = true }
             }
+            .onChange(of: visibilityActive) { active in
+                if active {
+                    DispatchQueue.main.async { sweeping = true }
+                } else {
+                    sweeping = false
+                }
+            }
+            .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { tabVisible = $0 }
             .allowsHitTesting(false)
         }
     }

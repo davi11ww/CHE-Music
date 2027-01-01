@@ -371,6 +371,17 @@ struct NowPlayingView: View {
                                                   isPlaying: backdropPlaying)
         }
         #endif
+        // 极光开关（iOS 专属设置，macOS 无此开关恒开）：关闭时流体律动层
+        // 整层不挂载（无 Metal/Timer 占用），只留封面色渐变兜底并提到
+        // 与 KTV 分支相同的 0.88，绝不黑底。门控只看开关本身，不看
+        // scenePhase/showNowPlaying：进 app 切换器（inactive）或打开
+        // 播放页都不会卸载极光，层内只冻结不隐藏（见
+        // LyricFluidBackdropView / KTVFluidBackdrop）。
+        #if os(iOS)
+        let auroraEnabled = settings.auroraBackdropEnabled
+        #else
+        let auroraEnabled = true
+        #endif
         return Group {
             if ktvDisplay {
                 // KTV: never mount the hidden MelismaBackdrop Metal pipeline;
@@ -378,9 +389,15 @@ struct NowPlayingView: View {
                 NowPlayingFallbackGradient(colors: colors).opacity(0.88)
             } else {
                 ZStack {
-                    NowPlayingFallbackGradient(colors: colors).opacity(0.38)
-                    backdropArtwork
+                    NowPlayingFallbackGradient(colors: colors)
+                        .opacity(auroraEnabled ? 0.38 : 0.88)
+                    if auroraEnabled {
+                        backdropArtwork
+                            .transition(.opacity)
+                    }
                 }
+                .animation(reducePlayerMotion ? nil : .easeInOut(duration: 0.45),
+                           value: auroraEnabled)
             }
         }
             .ignoresSafeArea()
@@ -441,16 +458,27 @@ struct NowPlayingView: View {
                 // 1) Fluid gradient base: cover-derived 5-colour glow field
                 //    that drifts slowly (CA keyframes), crossfades on song /
                 //    cover change, and freezes under screen capture / Reduce
-                //    Motion without being removed.
-                KTVFluidBackdrop(
-                    colors: colors,
-                    artworkKey: currentArtworkURL?.absoluteString,
-                    active: player.showNowPlaying,
-                    playing: player.isPlaying,
-                    foreground: scenePhase == .active,
-                    reduceMotion: reducePlayerMotion
-                )
-                .frame(width: size.width, height: size.height)
+                //    Motion without being removed. 极光开关关闭时整层不挂载，
+                //    仅剩上方封面色渐变兜底 + 下方模糊画面延续，绝不黑底；
+                //    开关只驱动一次性 opacity 过渡，无常驻 Timer。门控不看
+                //    scenePhase：进 app 切换器只冻结（foreground=false），
+                //    极光不消失、快照不黑。
+                Group {
+                    if settings.auroraBackdropEnabled {
+                        KTVFluidBackdrop(
+                            colors: colors,
+                            artworkKey: currentArtworkURL?.absoluteString,
+                            active: player.showNowPlaying,
+                            playing: player.isPlaying,
+                            foreground: scenePhase == .active,
+                            reduceMotion: reducePlayerMotion
+                        )
+                        .frame(width: size.width, height: size.height)
+                        .transition(.opacity)
+                    }
+                }
+                .animation(reducePlayerMotion ? nil : .easeInOut(duration: 0.45),
+                           value: settings.auroraBackdropEnabled)
                 // 2) Blurred picture continuation on top at partial opacity so
                 //    the fluid glow shows through and the page reads as one
                 //    moving colour wash instead of a flat blur.
@@ -838,7 +866,13 @@ struct NowPlayingView: View {
     }
 
     private func singleColumnTrackHeader(width: CGFloat) -> some View {
-        HStack(spacing: 12) {
+        #if os(iOS)
+        // 极光按钮 + 收藏 + 更多：三件 44pt 命中区 + 间距。
+        let actionReserve = player.currentTrack == nil ? 0 : 132 + 3 * Theme.Spacing.small
+        #else
+        let actionReserve = player.currentTrack == nil ? 0 : 88 + 2 * Theme.Spacing.small
+        #endif
+        return HStack(spacing: 12) {
             #if os(iOS)
             portraitArtworkLink(size: 72, expanded: false)
             #else
@@ -850,7 +884,7 @@ struct NowPlayingView: View {
                 usesPortraitHeaderSizing: true,
                 movesMoreToDeviceRow: true,
                 showsMoreBesideFavorite: true,
-                metadataWidth: max(0, width - 72 - 12 - (player.currentTrack == nil ? 0 : 88 + 2 * Theme.Spacing.small)),
+                metadataWidth: max(0, width - 72 - 12 - actionReserve),
                 onAddToPlaylist: togglePlaylistPanel
             )
             .frame(maxWidth: .infinity)
@@ -1893,9 +1927,13 @@ struct NowPlayingView: View {
                     .frame(width: 26, height: 24)
                     .frame(width: 44, height: 44)
                     .background {
+                        // 单层原生液态玻璃（iOS 26 原生 glassEffect、旧系统
+                        // LegacyGlassSurface 回退），不再自绘半透明白底；
+                        // 开/关状态由字形不透明度区分。
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(.white.opacity(settings.showLyricsTranslation ? 0.16 : 0))
+                            .fill(.clear)
                             .padding(3)
+                            .compatGlass(in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .contentShape(Rectangle())
             }
@@ -2496,6 +2534,9 @@ private struct NowPlayingTrackInfoRow: View {
             } else if actionsOnly {
                 if let track = player.currentTrack {
                     HStack {
+                        #if os(iOS)
+                        NowPlayingAuroraButton()
+                        #endif
                         favoriteButton(for: track)
                         Spacer()
                         NowPlayingTrackMoreMenu(track: track, onOpenDestination: onOpenDestination)
@@ -2509,6 +2550,9 @@ private struct NowPlayingTrackInfoRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     if showsActions, let track = player.currentTrack {
+                        #if os(iOS)
+                        NowPlayingAuroraButton()
+                        #endif
                         favoriteButton(for: track)
                         if !movesMoreToDeviceRow || showsMoreBesideFavorite {
                             NowPlayingTrackMoreMenu(track: track, onOpenDestination: onOpenDestination)
@@ -2560,6 +2604,41 @@ private struct NowPlayingTrackInfoRow: View {
         .accessibilityIdentifier("iPadAddToPlaylistButton")
     }
 }
+
+#if os(iOS)
+/// 播放页背景极光开关（真实生效）：关闭后播放页的极光/流体律动层不再挂载，
+/// 只保留模糊封面与封面色渐变兜底（绝不黑底）；再开即恢复。状态持久化于
+/// `SettingsManager.auroraBackdropEnabled`，默认开启。挂在曲目信息行右侧、
+/// 收藏与更多按钮之前，位于播放页顶部信息区，不被歌词层/背景/底栏遮挡。
+private struct NowPlayingAuroraButton: View {
+    @ObservedObject private var settings = SettingsManager.shared
+
+    var body: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.45)) {
+                settings.auroraBackdropEnabled.toggle()
+            }
+        } label: {
+            Image(systemName: settings.auroraBackdropEnabled ? "sparkles" : "sparkle")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white.opacity(settings.auroraBackdropEnabled ? 1 : 0.72))
+                .frame(width: 34, height: 34)
+                .background {
+                    Circle().fill(.white.opacity(settings.auroraBackdropEnabled ? 0.18 : 0.08))
+                }
+                .contentShape(Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.pressable)
+        .accessibilityLabel("背景极光")
+        .accessibilityValue(settings.auroraBackdropEnabled ? "已开启" : "已关闭")
+        .accessibilityHint("关闭后播放页背景只保留模糊封面与封面色渐变")
+        .accessibilityAddTraits(settings.auroraBackdropEnabled ? [.isSelected] : [])
+        .accessibilityIdentifier("nowPlayingAuroraToggle")
+    }
+}
+#endif
 
 struct NowPlayingTrackMoreMenu: View {
     @EnvironmentObject private var player: PlayerService

@@ -62,17 +62,12 @@ struct AMTranslationMenu: View {
         .frame(width: Self.width)
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .background {
-            ZStack {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(.ultraThinMaterial)
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Color.black.opacity(0.34))
-            }
-        }
-        .overlay {
+            // 单层原生液态玻璃：与 compatGlass 路径一致（iOS 26 原生 glassEffect、
+            // 旧系统 LegacyGlassSurface 回退），不再手工叠 ultraThinMaterial +
+            // 黑色面板 + 描边仿玻璃。阴影只留一层用于浮层分离。
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
-                .allowsHitTesting(false)
+                .fill(.clear)
+                .compatGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
         .shadow(color: .black.opacity(0.34), radius: 18, x: 0, y: 8)
         .environment(\.colorScheme, .dark)
@@ -204,10 +199,12 @@ struct AMTranslationControl: View {
             onInteraction()
         } label: {
             ZStack {
-                Circle()
-                    .fill(.white.opacity(translationOn ? 0.92 : 0.20))
+                // 单层原生液态玻璃（iOS 26 glassEffect / 旧系统回退），
+                // 不再自绘实心白圆叠层；开/关由字形明暗区分。
+                Color.clear
+                    .compatGlass(interactive: true, in: Circle())
                 AMTranslationGlyph(
-                    ink: translationOn ? .black.opacity(0.82) : .white.opacity(0.92))
+                    ink: translationOn ? .white : .white.opacity(0.72))
                     .frame(width: 24, height: 24)
             }
             .frame(width: 38, height: 38)

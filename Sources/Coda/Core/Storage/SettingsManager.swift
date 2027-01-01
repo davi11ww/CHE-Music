@@ -286,6 +286,7 @@ final class SettingsManager: ObservableObject {
         ]
         #if os(iOS)
         static let motionCover = "settings.motionCover"
+        static let auroraBackdrop = "settings.auroraBackdrop"
         static let keepNowPlayingAwake = "settings.keepNowPlayingAwake"
         static let mixWithOtherApps = "settings.mixWithOtherApps"
         static let shakeToRotate = "settings.shakeToRotate"
@@ -533,6 +534,13 @@ final class SettingsManager: ObservableObject {
         didSet { RunLog.setting("动态封面", oldValue, motionCoverEnabled); UserDefaults.standard.set(motionCoverEnabled, forKey: Keys.motionCover) }
     }
 
+    /// 播放页背景极光（律动流体层）开关：关闭后播放页的 `NowPlayingAmbientBackdrop`
+    /// / KTV `KTVFluidBackdrop` 不再挂载，只保留模糊封面与封面色渐变兜底（绝不黑底）。
+    /// 由播放页曲目信息行右侧的极光按钮切换，默认开启。
+    @Published var auroraBackdropEnabled: Bool {
+        didSet { RunLog.setting("背景极光", oldValue, auroraBackdropEnabled); UserDefaults.standard.set(auroraBackdropEnabled, forKey: Keys.auroraBackdrop) }
+    }
+
     /// Shake the device to flip between portrait and landscape, even with
     /// the system orientation lock on.
     @Published var shakeToRotate: Bool {
@@ -621,6 +629,7 @@ final class SettingsManager: ObservableObject {
         keepNowPlayingAwake = defaults.bool(forKey: Keys.keepNowPlayingAwake)
         mixWithOtherApps = defaults.bool(forKey: Keys.mixWithOtherApps)
         motionCoverEnabled = defaults.object(forKey: Keys.motionCover) as? Bool ?? true
+        auroraBackdropEnabled = defaults.object(forKey: Keys.auroraBackdrop) as? Bool ?? true
         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
         #endif
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false

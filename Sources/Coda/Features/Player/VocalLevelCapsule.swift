@@ -155,19 +155,19 @@ struct AMTranslationGlyph: View {
 
 // MARK: - Shared capsule face
 
-/// The visible AM Sing capsule: a flat translucent vertical pill with an
-/// opaque white fill from the bottom to the vocal level, the dark Sing glyph
-/// near the bottom, and — only while the finger is adjusting — a thicker
-/// highlighted rim, an enlarged glyph and a bright handle at the fill edge.
-/// No frosted-glass modifier, no shadow slab, no speaker/mic icons at the
-/// top (the old Coda capsule look is gone).
+/// The visible AM Sing capsule: a single native liquid-glass vertical pill
+/// (see `compatGlass` below) with an opaque white fill from the bottom to
+/// the vocal level, the dark Sing glyph near the bottom, and — only while
+/// the finger is adjusting — an enlarged glyph and a bright handle at the
+/// fill edge. No self-drawn translucent track, no manual rim, no shadow
+/// slab, no speaker/mic icons at the top (the old Coda capsule look is
+/// gone); the fill, glyph and handle are real content above the glass.
 struct AMVocalCapsuleFace: View {
     let level: CGFloat
     let width: CGFloat
     let height: CGFloat
     let isAdjusting: Bool
     let glyphSize: CGFloat
-    var trackOpacity: Double? = nil
     var fillOpacity: Double = 0.94
     var glyphColor: Color? = nil
 
@@ -178,8 +178,6 @@ struct AMVocalCapsuleFace: View {
     var body: some View {
         let fillHeight = height * clampedLevel
         ZStack(alignment: .bottom) {
-            Capsule()
-                .fill(.white.opacity(trackOpacity ?? (isAdjusting ? 0.30 : 0.22)))
             Rectangle()
                 .fill(.white.opacity(fillOpacity))
                 .frame(height: max(0, fillHeight))
@@ -218,11 +216,9 @@ struct AMVocalCapsuleFace: View {
         }
         .frame(width: width, height: height)
         .clipShape(Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(.white.opacity(isAdjusting ? 0.55 : 0), lineWidth: 1)
-                .allowsHitTesting(false)
-        }
+        // 单层原生液态玻璃：玻璃层由 compatGlass 提供（iOS 26 原生 glassEffect、
+        // 旧系统同一 LegacyGlassSurface 回退），不再自绘半透明白底 + 手动描边。
+        .compatGlass(in: Capsule())
         .accessibilityHidden(true)
     }
 }
@@ -338,8 +334,9 @@ struct VocalLevelSheet: View {
 /// One persistent view morphs between the compact mic square (34×34, r9),
 /// the open vertical capsule (38×96) and the enlarged adjusting capsule
 /// (46×100 + 1.06 scale). `openAmount` and `adjustAmount` are animatable so a
-/// spring interpolates geometry, fill, glyph size and rim every frame; there
-/// is no conditional two-view crossfade and no one-frame layout jump. The
+/// spring interpolates geometry, fill, glyph size and glass radius every
+/// frame; there is no conditional two-view crossfade and no one-frame
+/// layout jump. The
 /// vocal fill itself reads `level` directly during a drag for 1:1 finger
 /// tracking (no lag/quantisation), and the handle fades continuously.
 struct AMVocalControlFace: View, Animatable {
@@ -368,19 +365,14 @@ struct AMVocalControlFace: View, Animatable {
         let height = 34 + (96 - 34) * open + (100 - 96) * adjust
         let radius = 9 + (min(width, height) * 0.5 - 9) * open
         let fillHeight = height * clamped * open
-        let baseFill = (isSingingActive ? 0.30 : 0.20) + 0.02 * open + 0.08 * adjust
         let glyphSize = 21 + 1 * open + 3 * adjust
         let glyphScale = 1 + 0.14 * adjust
         let glyphBottom = 6.5 + (max(8, height * 0.085) - 6.5) * open
-        let rimOpacity = 0.55 * adjust
 
         let edgeVisibility = min(1, max(0, min(clamped, 1 - clamped) / 0.04))
         let handleOpacity = adjust * edgeVisibility
 
         ZStack(alignment: .bottom) {
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .fill(.white.opacity(baseFill))
-
             // Bottom-up opaque fill; clipped by the outer capsule silhouette.
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
@@ -390,7 +382,7 @@ struct AMVocalControlFace: View, Animatable {
             }
             .frame(width: width, height: height, alignment: .bottom)
 
-            // Closed: white mic on translucent square. Open: dark mic near the
+            // Closed: white mic on the glass square. Open: dark mic near the
             // bottom over the white fill. Crossfade continuously with `open`.
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
@@ -426,11 +418,10 @@ struct AMVocalControlFace: View, Animatable {
         }
         .frame(width: width, height: height)
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .strokeBorder(.white.opacity(rimOpacity), lineWidth: 1)
-                .allowsHitTesting(false)
-        }
+        // 单层原生液态玻璃胶囊：玻璃层由 compatGlass 提供（iOS 26 原生 glassEffect、
+        // 旧系统同一 LegacyGlassSurface 回退），不再自绘半透明白底 + 手动描边叠层；
+        // 人声填充、话筒与拖拽把手是玻璃层之上的真实功能内容，不是仿玻璃层。
+        .compatGlass(in: RoundedRectangle(cornerRadius: radius, style: .continuous))
         .accessibilityHidden(true)
 
     }
@@ -443,7 +434,9 @@ struct AMVocalControlFace: View, Animatable {
 /// `AMVocalTouchSurface`):
 /// - **Single tap**: finger moves <= 8 pt (`tapSlop`) and lifts before the
 ///   long-press threshold -> toggle open/close only; never changes
-///   `vocalLevel`, never scales the control, no wait before reacting.
+///   `vocalLevel`, no wait before reacting. While the finger is down on the
+///   closed mic the control press-scales to 1.12 as feedback (see `body`);
+///   that visual scale never feeds back into hit-testing or the tap path.
 /// - **Direct drag on the open capsule**: movement > 8 pt enters adjustment
 ///   immediately (no long-press required), with an 8 pt dead-zone then 1:1
 ///   vertical travel (`adjustTravel = 96 pt` for 0...1). It enlarges smoothly
@@ -530,7 +523,16 @@ struct LyricsVocalControl: View {
                            adjustAmount: isAdjusting ? 1 : 0,
                            level: level,
                            isSingingActive: isSingingActive)
-            .scaleEffect(isAdjusting ? 1.06 : 1, anchor: .bottom)
+            // 长按放大：手指按住闭合话筒时平滑放大到 1.12，松手/取消按既有
+            // spring 回弹；识别为长按（或竖拖进入调节）后由 isAdjusting 的
+            // 1.06 放大接管（同一 scaleEffect 状态切换，无第二个动画源）。
+            // 纯视觉 scaleEffect，不改手势判定路径：命中框仍是下方未缩放的
+            // 44pt frame + UIKit 触摸面，点击仍走 toggleOpen。拖拽不误触：
+            // 位移越过 tapSlop（movedTooFar，如被忽略的横滑）或本次触摸被
+            // 抑制（touchSuppressed）即退出 1.12，不会拖着放大态误判为长按。
+            .scaleEffect(isAdjusting ? 1.06
+                         : (pressActive && !isOpen && !movedTooFar && !touchSuppressed ? 1.12 : 1),
+                         anchor: .bottom)
             // Closed: 44pt hit target. Open: 96pt layout height anchored at
             // the bottom, so callers bottom-aligned grow only upward and
             // never move the button, lyrics or scrubber.
@@ -552,6 +554,8 @@ struct LyricsVocalControl: View {
             }
             .animation(interactionAnimation, value: isOpen)
             .animation(interactionAnimation, value: isAdjusting)
+            .animation(interactionAnimation, value: pressActive)
+            .animation(interactionAnimation, value: movedTooFar)
             .onChange(of: resetToken) { _ in cancelInteraction() }
             .onChange(of: isOpen) { open in
                 // External close while a press is in flight cancels it; our
