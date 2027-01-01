@@ -74,6 +74,10 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
             }
             parts.append("radars=\(radars.count)")
         }
+        if albums.isEmpty, let cachedAlbums = snapshot.albums, !cachedAlbums.isEmpty {
+            albums = Array(cachedAlbums.prefix(15)).map(\.summary)
+            parts.append("albums=\(albums.count)")
+        }
         var cachedPlaylists: [HomeDiscoverySlot: [PlaylistSummary]] = [:]
         for (slotRaw, items) in snapshot.playlists where !items.isEmpty {
             cachedPlaylists[HomeDiscoverySlot(rawValue: slotRaw)] = items
@@ -99,9 +103,11 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         let radarValues = radars.map {
             CachedHomeFeatureSnapshot.Radar(id: $0.id, title: $0.title, subtitle: $0.subtitle, coverURL: $0.coverURL)
         }
-        guard !daily.isEmpty || !radarValues.isEmpty || !playlistMap.isEmpty else { return }
+        let albumValues = albums.prefix(15).map { CachedHomeFeatureSnapshot.Discover.Album($0) }
+        guard !daily.isEmpty || !radarValues.isEmpty || !playlistMap.isEmpty || !albumValues.isEmpty else { return }
         HomeFeatureCache.save(provider: provider, userID: userID, daily: daily,
-                              radars: radarValues, playlists: playlistMap)
+                              radars: radarValues, playlists: playlistMap,
+                              albums: albumValues.isEmpty ? nil : albumValues)
     }
 
     /// The Apple Music plugin shares Apple's per-account amp-api quota
@@ -156,13 +162,24 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         await PlatformLoadGate.shared.withSlot(timeout: 22, label: "首页补齐:\(provider.rawValue)") {
             guard !Task.isCancelled else { return }
             await MusicProviderContext.scope(self.provider) {
-                if self.isAppleMusic { try? await Task.sleep(for: .milliseconds(1200)) }
-                await self.loadCatalog(force: force)
-                guard !Task.isCancelled else { return }
-                await self.loadScenes(force: force)
-                guard !Task.isCancelled else { return }
-                if self.isAppleMusic { try? await Task.sleep(for: .milliseconds(1200)) }
-                await self.loadSuggestions(force: force)
+                if self.isAppleMusic {
+                    try? await Task.sleep(for: .milliseconds(1200))
+                    await self.loadCatalog(force: force)
+                    guard !Task.isCancelled else { return }
+                    await self.loadScenes(force: force)
+                    guard !Task.isCancelled else { return }
+                    try? await Task.sleep(for: .milliseconds(1200))
+                    await self.loadSuggestions(force: force)
+                } else {
+                    // 非首屏三模块互不依赖，并行收尾（单平台 ≤3，跨平台仍走闸门）。
+                    await withTaskGroup(of: Void.self) { group in
+                        group.addTask { await self.loadCatalog(force: force) }
+                        group.addTask { await self.loadScenes(force: force) }
+                        group.addTask { await self.loadSuggestions(force: force) }
+                        await group.waitForAll()
+                    }
+                }
+                self.saveFeatureCache()
             }
         }
     }
@@ -240,13 +257,24 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
                 DiagFlags.mark("home.load.featuredOnly \(provider.rawValue) total=\(Self.milliseconds(since: totalBegan))ms")
                 return
             }
-            if isAppleMusic { try? await Task.sleep(for: .milliseconds(1200)) }
-            await loadCatalog(force: force)
-            guard !Task.isCancelled else { return }
-            if !picksOnly { await loadScenes(force: force) }
-            guard !Task.isCancelled else { return }
-            if isAppleMusic { try? await Task.sleep(for: .milliseconds(1200)) }
-            await loadSuggestions(force: force)
+            if isAppleMusic {
+                try? await Task.sleep(for: .milliseconds(1200))
+                await loadCatalog(force: force)
+                guard !Task.isCancelled else { return }
+                if !picksOnly { await loadScenes(force: force) }
+                guard !Task.isCancelled else { return }
+                try? await Task.sleep(for: .milliseconds(1200))
+                await loadSuggestions(force: force)
+            } else {
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask { await self.loadCatalog(force: force) }
+                    if !picksOnly { group.addTask { await self.loadScenes(force: force) } }
+                    group.addTask { await self.loadSuggestions(force: force) }
+                    await group.waitForAll()
+                }
+                guard !Task.isCancelled else { return }
+            }
+            saveFeatureCache()
             DiagFlags.mark("home.load.finished \(provider.rawValue) total=\(Self.milliseconds(since: totalBegan))ms picksOnly=\(picksOnly)")
         }
     }

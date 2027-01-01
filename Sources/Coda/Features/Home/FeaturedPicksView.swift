@@ -15,6 +15,7 @@ struct FeaturedPicksView: View {
     /// 打开精选不一次性构建全部平台的 cell 与图片任务。
     @State private var revealedSections = 3
     @State private var loadedRestPlatforms = false
+    @State private var didColdRefresh = false
     #if os(iOS)
     @ObservedObject private var mvFeed = MVFeedModel.shared
     @State private var mvPresentation: MVPlayerPresentation?
@@ -201,9 +202,11 @@ struct FeaturedPicksView: View {
             // 到达后分区渐进补齐；只有没内容或下拉刷新才轻量加载
             // 已激活平台（key 稳定，平台到达不再重跑整页加载）。
             model.sync()
-            guard force || !hasAnyContent else { return }
-            // 打开精选请求 ≤3 个平台；其余滚下去再补（revealMore）。
-            await model.load(force: force, forPicks: true, platformLimit: force ? nil : 3)
+            // 冷启动缓存/骨架先上屏，首现补一次后台刷新原位替换；之后有内容不重复触发。
+            if force || !hasAnyContent || !didColdRefresh {
+                didColdRefresh = true
+                await model.load(force: force, forPicks: true, platformLimit: force ? nil : 3)
+            }
         }
         #if os(iOS)
         .fullScreenCover(item: $mvPresentation) { presentation in

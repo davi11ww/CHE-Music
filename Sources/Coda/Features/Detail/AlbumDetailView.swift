@@ -313,7 +313,7 @@ struct AlbumDetailView: View {
                                    motionPlaying: motionPlaying, bleedsToTop: true)
                 albumTitleBlock(album, overArtwork: true)
                     .opacity(1 - Double(progress))
-                    .padding(.bottom, 18)
+                    .padding(.bottom, 8)
             }
             .frame(maxWidth: .infinity)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: motionArtworkURL)
@@ -329,7 +329,7 @@ struct AlbumDetailView: View {
                     .opacity(opacity)
                     .padding(.top, motionArtworkURL != nil ? 0 : (isCompact ? 10 : 24))
                 albumTitleBlock(album, overArtwork: motionArtworkURL != nil)
-                    .padding(.top, motionArtworkURL != nil ? -54 : 18)
+                    .padding(.top, motionArtworkURL != nil ? -54 : 12)
             }
             .frame(maxWidth: .infinity)
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: motionArtworkURL)
@@ -424,18 +424,17 @@ struct AlbumDetailView: View {
             .minimumScaleFactor(0.75)
             .frame(maxWidth: .infinity)
             .padding(.horizontal, contentInset)
-            .padding(.top, 14)
+            .padding(.top, 8)
         }
     }
 
-    /// AM: 随机圆钮 + 宽播放 + 加号/对勾；滚动后整排浮玻璃。
+    /// AM: 随机圆钮 + 小播放 + 加号/对勾，三件直接浮在背景上（无背景条）。
     private func albumActionRow(_ album: AlbumDetail) -> some View {
-        let floating = coverScrollProgress > 0.35
-        return HStack(spacing: 12) {
+        return HStack(spacing: 10) {
             Button { shuffleAll(album) } label: {
                 Image(systemName: "shuffle")
-                    .font(.system(size: 17, weight: .semibold))
-                    .frame(width: 48, height: 48)
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 44, height: 44)
             }
             .buttonStyle(AlbumCircleActionButtonStyle(emphasized: false))
             .disabled(displayedTracks.isEmpty)
@@ -444,36 +443,26 @@ struct AlbumDetailView: View {
 
             Button { playAll(album) } label: {
                 Label("播放", systemImage: "play.fill")
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 48)
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 132, height: 44)
             }
             .buttonStyle(AlbumPlayButtonStyle(primary: true))
             .disabled(displayedTracks.isEmpty)
-            .layoutPriority(1)
             .accessibilityIdentifier("albumPlayAll")
 
             Button { toggleSubscribeFromPlus() } label: {
                 Image(systemName: isSubscribed ? "checkmark" : "plus")
-                    .font(.system(size: 17, weight: .semibold))
-                    .frame(width: 48, height: 48)
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 44, height: 44)
             }
             .buttonStyle(AlbumCircleActionButtonStyle(emphasized: isSubscribed))
             .disabled(isSubscribing || isLoading || !provider.supports(.collectionAlbums))
             .accessibilityLabel(isSubscribed ? "已加入资料库，点按取消" : "加入资料库")
             .accessibilityIdentifier("albumSubscribe")
         }
-        .frame(maxWidth: 430)
-        .padding(6)
-        .background {
-            if floating {
-                Capsule().fill(.ultraThinMaterial)
-                    .shadow(color: .black.opacity(0.25), radius: 14, y: 6)
-            }
-        }
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: floating)
         .frame(maxWidth: .infinity)
         .padding(.horizontal, contentInset)
-        .padding(.top, usesDynamicHero ? 4 : 16)
+        .padding(.top, usesDynamicHero ? 0 : 8)
     }
 
     private func toggleSubscribeFromPlus() {
@@ -533,7 +522,7 @@ struct AlbumDetailView: View {
                     .padding(.top, 2)
             }
         }
-        .padding(.top, 14)
+        .padding(.top, 12)
     }
 
     // MARK: - Album note
@@ -571,7 +560,7 @@ struct AlbumDetailView: View {
             }
         }
         .padding(.horizontal, contentInset)
-        .padding(.top, 16)
+        .padding(.top, 8)
     }
 
     private func descriptionToggleNeeded(_ text: String) -> Bool {
@@ -681,13 +670,13 @@ struct AlbumDetailView: View {
                     SkeletonView(cornerRadius: 5)
                         .frame(width: 150, height: 12)
                         .padding(.top, 8)
-                    HStack(spacing: 12) {
-                        SkeletonView(cornerRadius: 24).frame(height: 48)
-                        SkeletonView(cornerRadius: 24).frame(height: 48)
+                    HStack(spacing: 10) {
+                        SkeletonView(cornerRadius: 22).frame(width: 44, height: 44)
+                        SkeletonView(cornerRadius: 22).frame(width: 132, height: 44)
+                        SkeletonView(cornerRadius: 22).frame(width: 44, height: 44)
                     }
-                    .frame(maxWidth: 430)
                     .padding(.horizontal, contentInset)
-                    .padding(.top, 18)
+                    .padding(.top, 8)
                     MusicLibraryLoadingView(rowsPerColumn: 6, scrollsHorizontally: false, forceSingleColumn: true)
                         .padding(.top, 18)
                     PlayerClearanceSpacer()
@@ -864,25 +853,30 @@ struct AlbumDetailView: View {
             ShareLink(item: albumShareText(album)) {
                 Image(systemName: "square.and.arrow.up")
                     .font(.system(size: 15, weight: .semibold))
+                    .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
                     .frame(width: 42, height: 36)
                     .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("分享专辑")
             .accessibilityIdentifier("albumShare")
-            Rectangle().fill(Color.primary.opacity(0.22)).frame(width: 0.5, height: 18)
+            Rectangle().fill(Color.primary.opacity(0.22)).frame(width: 0.5, height: 16)
             Menu {
                 albumMenuItems(album)
             } label: {
                 Image(systemName: "ellipsis")
                     .font(.system(size: 15, weight: .semibold))
+                    .shadow(color: .black.opacity(0.35), radius: 3, y: 1)
                     .frame(width: 42, height: 36)
                     .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("更多操作")
             .accessibilityIdentifier("albumMoreActions")
         }
         .foregroundStyle(.primary)
-        .compatGlass(interactive: true, in: Capsule())
+        // 单层液态玻璃：只有胶囊本体一层，interactive 高亮层会叠出第二层。
+        .compatGlass(in: Capsule())
         .preparesPlatforms(of: page(album))
     }
 
@@ -1019,7 +1013,7 @@ private struct AlbumPlayButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .font(.system(size: 16, weight: .semibold))
+            .font(.system(size: 15, weight: .semibold))
             .foregroundStyle(primary ? Theme.onAccent : Theme.accent)
             .background(primary ? Theme.accent : Theme.accent.opacity(0.14), in: Capsule())
             .opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1) : 0.45)

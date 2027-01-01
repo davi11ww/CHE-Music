@@ -60,14 +60,17 @@ struct CachedHomeFeatureSnapshot: Codable {
     var savedAt: Date
     /// 旧版快照没有这个字段；Optional 让解码自动走 decodeIfPresent，旧缓存不丢。
     var discover: Discover? = nil
+    /// 精选「专辑」分区快照（复用 Discover.Album 最小字段）；Optional 兼容旧缓存。
+    var albums: [Discover.Album]? = nil
 
     init(daily: [Track], radars: [Radar], playlists: [String: [PlaylistSummary]],
-         savedAt: Date, discover: Discover? = nil) {
+         savedAt: Date, discover: Discover? = nil, albums: [Discover.Album]? = nil) {
         self.daily = daily
         self.radars = radars
         self.playlists = playlists
         self.savedAt = savedAt
         self.discover = discover
+        self.albums = albums
     }
 }
 
@@ -176,8 +179,10 @@ enum HomeFeatureCache {
 
     static func save(provider: MusicProvider, userID: String, daily: [Track],
                      radars: [CachedHomeFeatureSnapshot.Radar],
-                     playlists: [String: [PlaylistSummary]]) {
-        guard !daily.isEmpty || !radars.isEmpty || !playlists.isEmpty else { return }
+                     playlists: [String: [PlaylistSummary]],
+                     albums: [CachedHomeFeatureSnapshot.Discover.Album]? = nil) {
+        guard !daily.isEmpty || !radars.isEmpty || !playlists.isEmpty
+                || albums?.isEmpty == false else { return }
         let cacheKey = key(provider: provider, userID: userID)
         // 首页快照和「新发现」快照共用同一个文件与账号键；写回首页字段时
         // 必须保留仍在 pending 或内存里的 discover，避免后写的一方抹掉对方。
@@ -185,12 +190,14 @@ enum HomeFeatureCache {
         // saveDiscover 可能在中间插入，随后这里用读到的旧 discover 覆盖掉它。
         lock.lock()
         let existingDiscover = pendingBatch[cacheKey]?.discover ?? memory?[cacheKey]?.discover
+        let existingAlbums = pendingBatch[cacheKey]?.albums ?? memory?[cacheKey]?.albums
         let snapshot = CachedHomeFeatureSnapshot(
             daily: Array(daily.prefix(15)),
             radars: Array(radars.prefix(12)),
             playlists: playlists.mapValues { Array($0.prefix(15)) },
             savedAt: Date(),
-            discover: existingDiscover)
+            discover: existingDiscover,
+            albums: albums ?? existingAlbums)
         pendingBatch[cacheKey] = snapshot
         let shouldSchedule = !flushScheduled
         flushScheduled = true
@@ -224,7 +231,8 @@ enum HomeFeatureCache {
             radars: existing?.radars ?? [],
             playlists: existing?.playlists ?? [:],
             savedAt: Date(),
-            discover: discover)
+            discover: discover,
+            albums: existing?.albums)
         pendingBatch[cacheKey] = snapshot
         let shouldSchedule = !flushScheduled
         flushScheduled = true
