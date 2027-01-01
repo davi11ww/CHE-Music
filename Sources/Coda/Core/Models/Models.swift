@@ -278,9 +278,11 @@ struct AlbumDetail: Decodable, Hashable {
     let company: String?
     let size: Int
     let subType: String?
+    let genre: String?
+    let copyright: String?
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, picUrl, artist, publishTime, description, company, size, subType
+        case id, name, picUrl, artist, publishTime, description, company, size, subType, genre, copyright
     }
 
     init(from decoder: Decoder) throws {
@@ -294,6 +296,8 @@ struct AlbumDetail: Decodable, Hashable {
         company = try? c.decode(String.self, forKey: .company)
         size = (try? c.decode(Int.self, forKey: .size)) ?? 0
         subType = try? c.decode(String.self, forKey: .subType)
+        genre = try? c.decode(String.self, forKey: .genre)
+        copyright = try? c.decode(String.self, forKey: .copyright)
     }
 }
 

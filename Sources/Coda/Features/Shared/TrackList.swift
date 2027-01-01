@@ -98,6 +98,9 @@ struct TrackRow: View {
     var showsDuration = true
     var showsTrailingActions = true
     var showsAlbumSubtitle = false
+    /// 专辑内页的主艺人名：仅用于判断某曲目是否需要展开艺人行
+    /// （合唱 / featuring 或与主艺人不同时才显示）。
+    var albumArtistName: String?
     var playability: TrackPlayability = .playable
     /// Extra trailing text (e.g. play count for recents).
     var trailingText: String?
@@ -135,6 +138,7 @@ struct TrackRow: View {
 
     init(track: Track, index: Int, style: TrackRowStyle = .full, playability: TrackPlayability = .playable,
          highlightsTopRanks: Bool = false, showsDuration: Bool = true, showsTrailingActions: Bool = true, showsLikeButton: Bool = true, showsAlbumSubtitle: Bool = false,
+         albumArtistName: String? = nil,
          chartRank: Int? = nil, previousChartRank: Int? = nil, chartGrowthRatio: Double? = nil,
          trailingText: String? = nil, removableFromPlaylistID: Int? = nil, onRemoved: (() -> Void)? = nil,
          onRecommendationReduced: ((Track) -> Void)? = nil, onDeleteFromCloud: ((Track) -> Void)? = nil, onPlay: @escaping () -> Void) {
@@ -150,6 +154,7 @@ struct TrackRow: View {
         self.highlightsTopRanks = highlightsTopRanks
         self.showsLikeButton = showsLikeButton
         self.showsAlbumSubtitle = showsAlbumSubtitle
+        self.albumArtistName = albumArtistName
         self.playability = playability
         self.trailingText = trailingText
         self.removableFromPlaylistID = removableFromPlaylistID
@@ -170,6 +175,9 @@ struct TrackRow: View {
     private var isPlayable: Bool { playability == .playable || isOffline }
     private var needsNetwork: Bool { downloadState.needsNetwork }
     private var showsArtwork: Bool {
+        // Apple Music 专辑内页：曲目行只显示曲序/歌名/艺人（合唱时）/时长，
+        // 不重复放封面；其他行样式保持原有平台差异。
+        if style == .albumTrack { return false }
         #if os(iOS)
         return true
         #else
@@ -179,11 +187,24 @@ struct TrackRow: View {
 
     private var hidesLeadingIndex: Bool {
         if chartRank != nil { return true }
+        if style == .albumTrack { return false }
         #if os(iOS)
         return !highlightsTopRanks
         #else
         return !highlightsTopRanks
         #endif
+    }
+
+    /// 专辑内页的艺人行：仅合唱 / featuring 或与专辑主艺人不同的曲目显示。
+    private var showsAlbumTrackArtistLine: Bool {
+        if style != .albumTrack { return true }
+        guard !track.artists.isEmpty else { return false }
+        if track.artists.count > 1 { return true }
+        if let albumArtistName {
+            let primary = albumArtistName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !primary.isEmpty, track.artistNames != primary { return true }
+        }
+        return false
     }
 
     private var isCompact: Bool { true }
@@ -202,15 +223,19 @@ struct TrackRow: View {
                 songTitle
                     .lineLimit(1)
                     .truncationMode(.tail)
-                HStack(spacing: Theme.Spacing.tight + 2) {
-                    if showsPlatformMarks { PlatformMarkRow(providers: versions.map(\.provider), size: 14) }
-                    if showsAlbumSubtitle, !track.album.name.isEmpty {
-                        Text("\(track.artistNames)\(!isCompact && style == .likedMusic ? " · " : " - ")\(track.album.name)")
-                            .font(Theme.Typography.secondary)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else {
-                        artistLinks
+                if showsAlbumTrackArtistLine {
+                    HStack(spacing: Theme.Spacing.tight + 2) {
+                        if style != .albumTrack, showsPlatformMarks {
+                            PlatformMarkRow(providers: versions.map(\.provider), size: 14)
+                        }
+                        if showsAlbumSubtitle, style != .albumTrack, !track.album.name.isEmpty {
+                            Text("\(track.artistNames)\(!isCompact && style == .likedMusic ? " · " : " - ")\(track.album.name)")
+                                .font(Theme.Typography.secondary)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            artistLinks
+                        }
                     }
                 }
             }
@@ -409,11 +434,9 @@ struct TrackRow: View {
 
     private var rowHeight: CGFloat {
         if denseRows { return denseRowHeight }
+        if style == .albumTrack { return compactAlbumRowHeight }
         if isCompact { return compactRowHeight }
         if style == .likedMusic { return 64 }
-        if style == .albumTrack {
-            return isCompact ? compactAlbumRowHeight : style.desktopRowHeight
-        }
         return isCompact ? compactRowHeight : style.desktopRowHeight
     }
 
@@ -422,6 +445,7 @@ struct TrackRow: View {
         ZStack {
             if isCurrent && !highlightsTopRanks {
                 PlayingIndicator(animating: playback.snapshot.isPlaying && !playback.snapshot.showNowPlaying)
+                    .foregroundStyle(style == .albumTrack ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.primary))
             } else if isHovering, isPlayable, !highlightsTopRanks {
                 Button(action: onPlay) {
                     Image(systemName: "play.fill")
@@ -432,7 +456,7 @@ struct TrackRow: View {
             } else {
                 Text(String(index))
                     .font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(highlightsTopRanks && index <= 3 ? AnyShapeStyle(Color.red) : (style == .likedMusic ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary)))
+                    .foregroundStyle(highlightsTopRanks && index <= 3 ? AnyShapeStyle(Color.red) : (style == .likedMusic || style == .albumTrack ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary)))
             }
         }
         .frame(width: 28)
@@ -451,6 +475,15 @@ struct TrackRow: View {
 
     private var likeAndDuration: some View {
         HStack(spacing: 8) {
+            if style == .albumTrack {
+                if showsDuration {
+                    Text(Formatters.duration(track.duration))
+                        .font(Theme.Typography.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: Self.durationColumnWidth, alignment: .trailing)
+                        .accessibilityLabel("时长 \(Formatters.duration(track.duration))")
+                }
+            } else {
             #if os(macOS)
             // A saved track already keeps the button visible through its own state.
             TrackDownloadButton(track: track, state: downloadState, isVisible: isHovering)
@@ -497,6 +530,7 @@ struct TrackRow: View {
                     }
                 }
                 .frame(width: Self.durationColumnWidth, alignment: .trailing)
+            }
             }
         }
     }
@@ -545,6 +579,12 @@ struct TrackRow: View {
     private var contextMenuItems: some View {
         let account = AccountStore.shared
         Button("播放") { onPlay() }
+        if style == .albumTrack, account.provider(for: track).supportsFavoriteChanges {
+            let liked = account.isLiked(track.id)
+            Button(liked ? String(localized: "取消喜欢") : String(localized: "加入资料库")) {
+                Task { await account.toggleLike(trackID: track.id) }
+            }
+        }
         TrackDownloadActions(track: track)
         Button("下一首播放") {
             player.addToPlayNext(track)
@@ -907,6 +947,7 @@ struct TrackListView: View {
     var style: TrackRowStyle = .full
     var showsLikeButton = true
     var showsAlbumSubtitle = false
+    var albumArtistName: String?
     var columns = 1
     /// Defaults to the shared iPad library style, including horizontal song shelves.
     var showsRowSeparators: Bool? = nil
@@ -1002,6 +1043,7 @@ struct TrackListView: View {
             style: style,
             showsLikeButton: showsLikeButton,
             showsAlbumSubtitle: showsAlbumSubtitle,
+            albumArtistName: style == .albumTrack ? albumArtistName : nil,
             trailingText: trailingText?(track),
             removableFromPlaylistID: removableFromPlaylistID,
             onRemoved: { onRemoved?(track) },
@@ -1049,6 +1091,10 @@ struct TrackListView: View {
     }
 
     private var separatorLeadingInset: CGFloat {
+        if style == .albumTrack {
+            // 专辑内页分隔线与歌名起点对齐（曲序号列 + 行内间距）。
+            return Theme.Layout.trackRowHorizontalInset + 28 + Theme.Spacing.control
+        }
         #if os(iOS)
         return Theme.Layout.trackRowHorizontalInset + Theme.Layout.trackArtworkSize * UIFontMetrics(forTextStyle: .body).scaledValue(for: 1) + Theme.Spacing.control
         #else

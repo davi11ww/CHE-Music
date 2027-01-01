@@ -40,6 +40,9 @@ module.exports.activate = function (coda) {
       coverUrl: cover(item.artworkUrl100), trackCount: item.trackCount,
       releaseDate: item.releaseDate ? Date.parse(item.releaseDate) : undefined,
       company: item.copyright,
+      // 可选字段原样透传；接口没返回时宿主隐藏对应元信息。
+      genre: item.primaryGenreName || undefined,
+      copyright: item.copyright || undefined,
     };
   }
 

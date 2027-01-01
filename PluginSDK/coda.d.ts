@@ -126,6 +126,10 @@ export interface Album {
   releaseDate?: number;
   description?: string;
   company?: string;
+  /** 流派（单个字符串或字符串数组）。宿主原样展示，没返回就不显示。 */
+  genre?: string | string[];
+  /** 版权文案（如 ℗ / © 行）。宿主原样展示，没返回就不显示。 */
+  copyright?: string;
 }
 
 export interface Artist {

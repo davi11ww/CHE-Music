@@ -71,6 +71,7 @@ struct MusicLibraryLoadingView: View {
     var scrollsHorizontally = false
     var showsHorizontalPanel = true
     var horizontalInset: CGFloat = Theme.Layout.trackListInset
+    var forceSingleColumn = false
     private var layout = MusicLibraryTrackLayout()
     @Environment(\.horizontalSizeClass) private var sizeClass
     @ScaledMetric(relativeTo: .body) private var artworkSize: CGFloat = Theme.Layout.trackArtworkSize
@@ -80,11 +81,12 @@ struct MusicLibraryLoadingView: View {
     private var rowHeight: CGFloat { denseRows ? denseRowHeight : regularRowHeight }
 
     init(rowsPerColumn: Int = 6, scrollsHorizontally: Bool = false, showsHorizontalPanel: Bool = true,
-         horizontalInset: CGFloat = Theme.Layout.trackListInset) {
+         horizontalInset: CGFloat = Theme.Layout.trackListInset, forceSingleColumn: Bool = false) {
         self.rowsPerColumn = rowsPerColumn
         self.scrollsHorizontally = scrollsHorizontally
         self.showsHorizontalPanel = showsHorizontalPanel
         self.horizontalInset = horizontalInset
+        self.forceSingleColumn = forceSingleColumn
     }
 
     var phoneLayout = PhonePageLayout()
@@ -95,8 +97,8 @@ struct MusicLibraryLoadingView: View {
             if scrollsHorizontally {
                 horizontalShelf
             } else {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: MusicLibraryTrackLayout.dividedColumnSpacing), count: layout.columns), spacing: 1) {
-                    ForEach(0..<(rowsPerColumn * layout.columns), id: \.self) { _ in songRow }
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: MusicLibraryTrackLayout.dividedColumnSpacing), count: forceSingleColumn ? 1 : layout.columns), spacing: 1) {
+                    ForEach(0..<(rowsPerColumn * (forceSingleColumn ? 1 : layout.columns)), id: \.self) { _ in songRow }
                 }
                 .musicLibraryTrackPanel(layout.usesPanel)
             }
@@ -173,6 +175,11 @@ struct MusicTrackPanel: View {
     var playbackQueue: [Track]?
     var showsLikeButton = false
     var showsRowSeparators: Bool? = nil
+    /// 专辑内页用 `.albumTrack` 行样式；其他页面保持 `.likedMusic`。
+    var style: TrackRowStyle = .likedMusic
+    var albumArtistName: String?
+    /// 专辑内页等 AM 式单列列表：即使 iPad / Mac 宽屏也保持单列曲目与缩进。
+    var forceSingleColumn = false
     var removableFromPlaylistID: Int?
     var onRemoved: ((Track) -> Void)?
     var onDeleteFromCloud: ((Track) -> Void)?
@@ -200,10 +207,11 @@ struct MusicTrackPanel: View {
     }
 
     private func songList(horizontalLayout: TrackListView.HorizontalLayout? = nil, displayLimit: Int? = nil) -> some View {
-        TrackListView(tracks: tracks, displayLimit: displayLimit, rowIDs: rowIDs, style: .likedMusic,
-                      showsLikeButton: showsLikeButton, showsAlbumSubtitle: true,
+        TrackListView(tracks: tracks, displayLimit: displayLimit, rowIDs: rowIDs, style: style,
+                      showsLikeButton: showsLikeButton, showsAlbumSubtitle: style != .albumTrack,
+                      albumArtistName: albumArtistName,
                       // Same column rule as the loading skeleton, so rows keep their width when loaded.
-                      columns: MusicLibraryTrackLayout.columns(contentWidth: contentWidth, isPhone: isCompact),
+                      columns: forceSingleColumn ? 1 : MusicLibraryTrackLayout.columns(contentWidth: contentWidth, isPhone: isCompact),
                       showsRowSeparators: showsRowSeparators,
                       source: source, context: context, playbackQueue: playbackQueue,
                       removableFromPlaylistID: removableFromPlaylistID, onRemoved: onRemoved,

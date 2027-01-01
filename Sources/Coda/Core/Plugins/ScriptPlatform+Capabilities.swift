@@ -365,11 +365,21 @@ extension ScriptPlatform: PlatformAlbumReading, PlatformArtistReading, PlatformA
                                      releaseDateMS: read.releaseDateMS ?? item.releaseDateMS)
             store.catalog.albums[id] = metadata
         }
+        // 可选元数据按原样透传：插件没返回时写空串，内页自行隐藏，不补假值。
+        let genre: String = {
+            if let value = info["genre"]?.string ?? info["genres"]?.string {
+                return value
+            }
+            let list = info["genre"]?.array ?? info["genres"]?.array ?? []
+            return list.compactMap(\.string).filter { !$0.isEmpty }.joined(separator: " / ")
+        }()
+        let copyright = info["copyright"]?.string ?? ""
         var object: [String: Any] = [
             "id": id, "name": metadata?.name ?? item.name,
             "picUrl": (metadata?.coverURL ?? item.coverURL)?.absoluteString ?? "",
             "description": info["description"]?.string ?? "", "company": info["company"]?.string ?? "",
             "publishTime": metadata?.releaseDateMS ?? 0, "subType": metadata?.releaseType ?? "",
+            "genre": genre, "copyright": copyright,
         ]
         let songs = try await tracksAsync(value["songs"])
         object["size"] = songs.count

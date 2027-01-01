@@ -276,8 +276,8 @@ module.exports.activate = function (coda) {
 ### 专辑、歌手、分页
 
 ```js
-// Album（releaseDate 为毫秒时间戳）
-{ id, title, artists: [{ id, name }], coverUrl, trackCount, releaseDate, releaseType, description, company }
+// Album（releaseDate 为毫秒时间戳；genre / copyright 可选，没返回时宿主隐藏对应元信息）
+{ id, title, artists: [{ id, name }], coverUrl, trackCount, releaseDate, releaseType, description, company, genre, copyright }
 // Artist
 { id, name, coverUrl, description, aliases: ['别名'], songCount, albumCount }
 // Page<T>
