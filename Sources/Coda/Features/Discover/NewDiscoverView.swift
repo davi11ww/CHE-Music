@@ -106,7 +106,7 @@ struct NewDiscoverView: View {
         }
         .background {
             if phoneLayout.isEnabled {
-                AuroraBackdropView(coverURLs: model.coverURLs, vivid: true)
+                AuroraBackdropView(coverURLs: model.coverURLs, vivid: true, module: "新发现")
             }
         }
         .contentCrossfade(on: hasAnyContent)

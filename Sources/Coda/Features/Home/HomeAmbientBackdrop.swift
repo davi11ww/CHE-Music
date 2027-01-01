@@ -1,4 +1,5 @@
 import Combine
+import Foundation
 import QuartzCore
 import SwiftUI
 #if os(iOS)
@@ -149,22 +150,32 @@ private enum CALayerSpeedControl {
     }
 }
 
-// MARK: - #10 Aurora (soft, overlapping CA layers; instant hide off-tab; no residual)
+// MARK: - #10 Aurora (soft, overlapping CA layers; persistent static floor, freeze not hide)
 
 struct AuroraBackdropView: View {
     let coverURLs: [URL]
     var vivid = false
+    /// 诊断标签：推荐 / 新发现 / 精选 / 探索 / 音乐库。
+    var module: String = "背景"
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.tabVisibility) private var tabVisibility
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var colors: [PlatformColor] = AuroraBackdropView.platformFallbackColors
     @State private var tabVisible = true
-    @State private var appeared = false
     @ObservedObject private var capture = ScreenCaptureMonitor.shared
 
     private var base: Color { Theme.LikedMusic.background(colorScheme) }
     private var isDark: Bool { colorScheme == .dark }
+    /// 只由「当前 tab 可见 + scenePhase 活跃」决定是否流动。页面被播放页盖住、
+    /// 切到后台或切走 tab 时只冻结 CA 动画（speed=0），绝不销毁/隐藏极光层；
+    /// 返回或关闭播放页时由 SwiftUI 状态更新/窗口挂载回调自动恢复 speed。
+    private var auroraActive: Bool { tabVisible && scenePhase == .active }
+
+    private func diag(_ message: String) {
+        RunLog.info(.performance, "[极光诊断][模块:\(module)] \(message)")
+    }
 
     private static let vividRGB: [(CGFloat, CGFloat, CGFloat)] = [
         (0.92, 0.30, 0.56), (0.98, 0.56, 0.20), (0.14, 0.72, 0.84), (0.56, 0.34, 0.92),
@@ -183,13 +194,18 @@ struct AuroraBackdropView: View {
 
     var body: some View {
         ZStack {
+            // 不透明底色兜底永远在最底层；它与 AuroraBackingView 的四层 CA 静态
+            // 光团同时存在，任何状态下都不会出现全透明/纯黑背景。
             base
             AuroraPlatformRepresentable(
+                module: module,
                 colors: colors,
                 isDark: isDark,
                 vivid: vivid,
-                active: appeared && tabVisible && scenePhase == .active,
-                captureActive: capture.isCaptured
+                active: auroraActive,
+                captureActive: capture.isCaptured,
+                reduceMotion: reduceMotion,
+                context: "tabVisible=\(tabVisible) scene=\(scenePhase) lowPower=\(ProcessInfo.processInfo.isLowPowerModeEnabled) thermal=\(ProcessInfo.processInfo.thermalState.rawValue)"
             )
             .allowsHitTesting(false)
             // Same light readability veil as before: aurora stays clearly visible.
@@ -199,18 +215,26 @@ struct AuroraBackdropView: View {
         .allowsHitTesting(false)
         .accessibilityHidden(true)
         .onAppear {
-            appeared = true
-            tabVisible = tabVisibility?.isVisible.value ?? tabVisible
-            if vivid { colors = Self.platformVividColors }
-        }
-        .onDisappear { appeared = false }
-        .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { visible in
+            // 不再用 appeared 做永久门控：fullScreenCover / TabView 切换可能只触发
+            // onDisappear 而不补 onAppear，旧实现因此把极光永久挡在 active 之外。
+            let visible = tabVisibility?.isVisible.value ?? tabVisible
             tabVisible = visible
+            if vivid { colors = Self.platformVividColors }
+            diag("SwiftUI出现 tabVisible=\(visible) scene=\(scenePhase) reduceMotion=\(reduceMotion) capture=\(capture.isCaptured)")
+        }
+        .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { visible in
+            guard tabVisible != visible else { return }
+            tabVisible = visible
+            diag("tabVisibility=\(visible) scene=\(scenePhase) 动作=\(visible ? "恢复动效" : "冻结不隐藏")")
+        }
+        .onChange(of: auroraActive) { active in
+            diag("SwiftUI要求 active=\(active) 动作=\(active ? "恢复流动" : "仅冻结speed=0不隐藏") tabVisible=\(tabVisible) scene=\(scenePhase) capture=\(capture.isCaptured)")
         }
         .task(id: "\(coverURLs.prefix(12).map(\.absoluteString).joined(separator: "|"))|\(vivid)|\(scenePhase == .active)") {
             guard scenePhase == .active else { return }
             if vivid {
                 colors = Self.platformVividColors
+                diag("取色 结果=固定鲜色 数量=\(colors.count)")
             } else {
                 await loadCoverColors()
             }
@@ -221,11 +245,15 @@ struct AuroraBackdropView: View {
         let picks = [0, 3, 6, 9].compactMap { coverURLs.indices.contains($0) ? coverURLs[$0] : nil }
         guard !picks.isEmpty else {
             colors = Self.platformFallbackColors
+            diag("取色 结果=无封面候选 使用回退色 数量=4")
             return
         }
         var loaded: [PlatformColor] = []
         for url in picks {
-            if Task.isCancelled { return }
+            if Task.isCancelled {
+                diag("取色 结果=任务取消 保留旧色 已取=\(loaded.count)/\(picks.count)")
+                return
+            }
             if let assets = await DetailArtworkProvider.shared.assets(for: url) {
                 // Keep cover's natural hue (no extreme inverse-saturation math
                 // that created harsh posterised patches). Gentle lift for glow.
@@ -236,36 +264,58 @@ struct AuroraBackdropView: View {
                 loaded.append(PlatformColor(red: lift(assets.red), green: lift(assets.green), blue: lift(assets.blue), alpha: 1))
             }
         }
-        guard !loaded.isEmpty, !Task.isCancelled else { return }
+        if Task.isCancelled {
+            diag("取色 结果=任务取消 保留旧色 已取=\(loaded.count)/\(picks.count)")
+            return
+        }
+        guard !loaded.isEmpty else {
+            diag("取色 结果=全部失败 保留旧色 候选=\(picks.count)")
+            return
+        }
+        let realCount = loaded.count
         while loaded.count < 4 {
             loaded.append(Self.platformFallbackColors[loaded.count])
         }
         colors = loaded
+        diag("取色 结果=已就绪 有效封面=\(realCount)/\(picks.count) 总色=\(loaded.count)")
     }
 }
 
 private struct AuroraPlatformRepresentable: PlatformViewRepresentable {
+    let module: String
     let colors: [PlatformColor]
     let isDark: Bool
     let vivid: Bool
     let active: Bool
     let captureActive: Bool
+    let reduceMotion: Bool
+    let context: String
 
     #if os(iOS)
-    func makeUIView(context: Context) -> AuroraBackingView { AuroraBackingView() }
+    func makeUIView(context: Context) -> AuroraBackingView {
+        let view = AuroraBackingView()
+        view.configure(module: module)
+        return view
+    }
     func updateUIView(_ view: AuroraBackingView, context: Context) {
-        view.apply(colors: colors, isDark: isDark, vivid: vivid, active: active, captureActive: captureActive)
+        view.apply(module: module, colors: colors, isDark: isDark, vivid: vivid, active: active,
+                   captureActive: captureActive, reduceMotion: reduceMotion, context: self.context)
     }
     static func dismantleUIView(_ view: AuroraBackingView, coordinator: ()) {
-        view.forceHideImmediately()
+        view.tearDownForRemoval()
     }
     #elseif os(macOS)
-    func makeNSView(context: Context) -> AuroraBackingView { AuroraBackingView() }
+    func makeNSView(context: Context) -> AuroraBackingView {
+        let view = AuroraBackingView()
+        view.configure(module: module)
+        return view
+    }
     func updateNSView(_ view: AuroraBackingView, context: Context) {
-        view.apply(colors: colors, isDark: isDark, vivid: vivid, active: active, captureActive: captureActive)
+        view.apply(module: module, colors: colors, isDark: isDark, vivid: vivid, active: active,
+                   captureActive: captureActive, reduceMotion: reduceMotion, context: self.context)
     }
     static func dismantleNSView(_ view: AuroraBackingView, coordinator: ()) {
-        view.forceHideImmediately()
+        view.tearDownForRemoval()
     }
     #endif
 }
@@ -276,19 +326,35 @@ private final class AuroraBackingView: PlatformView {
     private let blobLayers: [CALayer] = (0..<4).map { _ in CALayer() }
     private var currentDiameter: CGFloat = 0
     private var currentColorKeys = ""
-    private var lastActiveState: Bool?
+    private var currentModule = "背景"
+    private var didLogInstall = false
+    private var didLogFirstFrame = false
+    private var lastLoggedBounds: CGSize = .zero
+    private var lastAnimationSize: CGSize = .zero
+    private var lastEffectiveActive: Bool?
     private var lastCaptureApplied: Bool?
+    private var lastDegradeSignature = ""
+
+    // 最近一次 SwiftUI 传入的期望状态。窗口挂载/布局/被系统隐藏后都以此自愈重装。
+    private var desiredColors: [PlatformColor] = []
+    private var desiredDark = false
+    private var desiredVivid = false
+    private var desiredActive = false
+    private var desiredCapture = false
+    private var desiredReduceMotion = false
+    private var desiredContext = ""
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         #if os(macOS)
         wantsLayer = true
         if layer == nil { layer = CALayer() }
-        #endif
-        #if os(iOS)
+        #elseif os(iOS)
         isUserInteractionEnabled = false
         backgroundColor = .clear
         #endif
+        isHidden = false
+        backingLayer?.isHidden = false
         backingLayer?.backgroundColor = nil
         if let rootLayer = backingLayer {
             rootLayer.masksToBounds = true
@@ -304,17 +370,76 @@ private final class AuroraBackingView: PlatformView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    private func diag(_ message: String) {
+        RunLog.info(.performance, "[极光诊断][模块:\(currentModule)] \(message)")
+    }
+
+    private func boundsText() -> String {
+        "\(Int(bounds.width.rounded()))x\(Int(bounds.height.rounded()))"
+    }
+
+    private func hostStateText() -> String {
+        let attached = window != nil ? "已挂载" : "未挂载"
+        let hidden = isHidden ? "true" : "false"
+        let layerHidden = (backingLayer?.isHidden ?? true) ? "true" : "false"
+        let contents = blobLayers.filter { $0.contents != nil }.count
+        let animated = blobLayers.filter {
+            $0.animation(forKey: "aurora.orbit") != nil && $0.animation(forKey: "aurora.breathe") != nil
+        }.count
+        let speed = blobLayers.first?.speed ?? 0
+        return "window=\(attached) bounds=\(boundsText()) alpha=\(String(format: "%.2f", alpha)) hidden=\(hidden) layerHidden=\(layerHidden) contents=\(contents)/4 anim=\(animated)/4 speed=\(String(format: "%.2f", speed))"
+    }
+
+    func configure(module: String) {
+        let changed = currentModule != module
+        currentModule = module
+        guard !didLogInstall || changed else { return }
+        didLogInstall = true
+        diag("安装 宿主=AuroraBackingView 静态兜底=四层CA光团常驻 \(hostStateText())")
+    }
+
     #if os(iOS)
     override func layoutSubviews() {
         super.layoutSubviews()
         updateLayoutFrames()
+        handleLayoutChange()
+    }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        handleWindowChange()
     }
     #elseif os(macOS)
     override func layout() {
         super.layout()
         updateLayoutFrames()
+        handleLayoutChange()
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        handleWindowChange()
     }
     #endif
+
+    private func handleLayoutChange() {
+        let size = bounds.size
+        guard size.width > 1, size.height > 1 else { return }
+        if abs(size.width - lastLoggedBounds.width) > 0.5 || abs(size.height - lastLoggedBounds.height) > 0.5 {
+            lastLoggedBounds = size
+            diag("宿主 bounds=\(boundsText()) window=\(window != nil ? "已挂载" : "未挂载") 要求active=\(desiredActive) 静态层=\(blobLayers.filter { $0.contents != nil }.count)/4")
+        }
+        guard !desiredColors.isEmpty else { return }
+        reconcile(reason: "layout")
+    }
+
+    private func handleWindowChange() {
+        if window != nil {
+            diag("宿主挂载 window=已挂载 bounds=\(boundsText()) 要求active=\(desiredActive) 颜色已存=\(desiredColors.isEmpty ? "否" : "是")")
+        } else {
+            diag("宿主卸载 window=nil 动作=冻结speed=0并保留静态层(不隐藏) contents=\(blobLayers.filter { $0.contents != nil }.count)/4")
+        }
+        guard !desiredColors.isEmpty else { return }
+        reconcile(reason: window != nil ? "window挂载" : "window卸载")
+    }
 
     private func updateLayoutFrames() {
         let size = bounds.size
@@ -382,31 +507,45 @@ private final class AuroraBackingView: PlatformView {
         return image
     }
 
-    func apply(colors: [PlatformColor], isDark: Bool, vivid: Bool, active: Bool, captureActive: Bool) {
+    func apply(module: String, colors: [PlatformColor], isDark: Bool, vivid: Bool, active: Bool,
+               captureActive: Bool, reduceMotion: Bool, context: String) {
+        configure(module: module)
         guard !colors.isEmpty, layer != nil else { return }
+        desiredColors = colors
+        desiredDark = isDark
+        desiredVivid = vivid
+        desiredActive = active
+        desiredCapture = captureActive
+        desiredReduceMotion = reduceMotion
+        desiredContext = context
+        reconcile(reason: "apply")
+    }
+
+    private func reconcile(reason: String) {
+        guard layer != nil, !desiredColors.isEmpty else { return }
         updateLayoutFrames()
-        let opacity: Float = Float(isDark ? (vivid ? 0.62 : 0.56) : (vivid ? 0.46 : 0.40))
-        let colorKey = colors.map { c in c.cgColor.components?.map { String(format: "%.2f", $0) }.joined(separator: ",") ?? "0" }
-            .joined(separator: "|") + "|\(opacity)"
 
-        if !active {
-            forceHideImmediately()
-            return
-        }
+        let opacity: Float = Float(desiredDark ? (desiredVivid ? 0.62 : 0.56) : (desiredVivid ? 0.46 : 0.40))
+        let colorKey = desiredColors.map { c in
+            c.cgColor.components?.map { String(format: "%.2f", $0) }.joined(separator: ",") ?? "0"
+        }.joined(separator: "|") + "|\(opacity)"
 
-        // Visible: unhide immediately (no crossfade of hidden bitmap) and
-        // add animations ONLY if not already running (idempotent -> no reset).
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        isHidden = false
-        backingLayer?.isHidden = false
-        if colorKey != currentColorKeys {
-            let colorChangedBefore = currentColorKeys.isEmpty
+        // 1) 配色/静态层：无论 active 与否都保持安装，且永不设置 hidden。
+        //    内存警告只清静态纹理缓存，已挂载的 blob.contents 仍被 CALayer 持有；
+        //    若 contents 意外为空则在这里立即重装，绝不留下全透明层。
+        let missingContents = blobLayers.contains { $0.contents == nil }
+        if colorKey != currentColorKeys || missingContents {
+            let firstInstall = currentColorKeys.isEmpty
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            isHidden = false
+            backingLayer?.isHidden = false
             for (i, blob) in blobLayers.enumerated() {
-                let targetColor = colors[i % colors.count]
+                let targetColor = desiredColors[i % desiredColors.count]
                 blob.opacity = opacity
                 if let image = Self.blobTexture(color: targetColor) {
-                    if colorChangedBefore {
+                    if firstInstall || missingContents || blob.contents == nil {
+                        blob.removeAnimation(forKey: "aurora.colorFade")
                         blob.contents = image
                     } else {
                         CATransaction.begin()
@@ -420,75 +559,167 @@ private final class AuroraBackingView: PlatformView {
                     }
                 }
             }
+            CATransaction.commit()
             currentColorKeys = colorKey
+            diag("配色更新 色数=\(desiredColors.count) 不透明度=\(String(format: "%.2f", opacity)) contents=\(blobLayers.filter { $0.contents != nil }.count)/4")
         }
-        CATransaction.commit()
 
-        let positions: [(CGFloat, CGFloat)] = [(0.24, 0.26), (0.78, 0.28), (0.25, 0.75), (0.76, 0.74)]
+        // 2) 自愈：若宿主被系统/SwiftUI 意外隐藏，立即恢复可见并记日志。
+        var healedHidden = false
+        if isHidden { isHidden = false; healedHidden = true }
+        if backingLayer?.isHidden == true { backingLayer?.isHidden = false; healedHidden = true }
+        if healedHidden {
+            diag("自愈重装 原因=宿主hidden意外为true 已恢复可见 \(hostStateText()) 来源=\(reason)")
+        }
+
         let size = bounds.size
-        guard size.width > 1, size.height > 1 else { return }
-        for (i, blob) in blobLayers.enumerated() {
-            let c = positions[i]
-            let baseCenter = CGPoint(x: size.width * c.0, y: size.height * c.1)
-            if blob.animation(forKey: "aurora.orbit") == nil {
-                let ampX = size.width * (i.isMultiple(of: 2) ? 0.13 : -0.13)
-                let ampY = size.height * 0.10
-                var values: [NSValue] = []
-                for k in 0...12 {
-                    let theta = CGFloat(k) / 12.0 * 2 * .pi
-                    let dx = cos(theta + CGFloat(i) * 0.7) * ampX
-                    let dy = sin(theta + CGFloat(i) * 1.1) * ampY
-                    values.append(platformPointValue(CGPoint(x: baseCenter.x + dx, y: baseCenter.y + dy)))
-                }
-                let orbit = CAKeyframeAnimation(keyPath: "position")
-                orbit.values = values
-                orbit.duration = CFTimeInterval(26 + i * 4)
-                orbit.repeatCount = .infinity
-                orbit.calculationMode = .linear
-                orbit.isRemovedOnCompletion = false
+        guard size.width > 1, size.height > 1 else {
+            // 还没有有效 bounds：保留静态层和期望状态，layoutSubviews 会再次唤醒。
+            return
+        }
 
-                let breathe = CABasicAnimation(keyPath: "transform.scale")
-                breathe.fromValue = 0.94
-                breathe.toValue = 1.08
-                breathe.autoreverses = true
-                breathe.repeatCount = .infinity
-                breathe.duration = CFTimeInterval(14 + i * 2)
-                breathe.isRemovedOnCompletion = false
-
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                blob.add(orbit, forKey: "aurora.orbit")
-                blob.add(breathe, forKey: "aurora.breathe")
-                CATransaction.commit()
+        // 3) 常驻 CA 动效：缺失即补装（首次安装或从异常中自愈）；旋转/分屏导致
+        //    bounds 变化时按新几何重装轨迹，避免旧轨迹把光团移出裁剪区。
+        let sizeChanged = lastAnimationSize != .zero
+            && (abs(size.width - lastAnimationSize.width) > 0.5 || abs(size.height - lastAnimationSize.height) > 0.5)
+        if sizeChanged {
+            for blob in blobLayers {
+                blob.removeAnimation(forKey: "aurora.orbit")
+                blob.removeAnimation(forKey: "aurora.breathe")
             }
-            let targetSpeed: Float = Platform.isReduceMotionEnabled ? 0 : (captureActive ? 0.2 : 1.0)
+        }
+        if lastAnimationSize == .zero || sizeChanged {
+            lastAnimationSize = size
+        }
+        let animatedBefore = blobLayers.filter {
+            $0.animation(forKey: "aurora.orbit") != nil && $0.animation(forKey: "aurora.breathe") != nil
+        }.count
+        if animatedBefore < blobLayers.count {
+            installMissingAnimations(size: size)
+        }
+        let animatedAfter = blobLayers.filter {
+            $0.animation(forKey: "aurora.orbit") != nil && $0.animation(forKey: "aurora.breathe") != nil
+        }.count
+        if animatedAfter > animatedBefore {
+            if !didLogFirstFrame {
+                didLogFirstFrame = true
+                diag("首帧 静态极光+CA动效已安装 \(hostStateText()) 动作=\(desiredActive && window != nil ? "将运行" : "冻结待可见")")
+            } else {
+                diag("自愈重装 原因=\(sizeChanged ? "尺寸变化重建CA轨迹" : "CA动画缺失") 补装=\(animatedAfter - animatedBefore) \(hostStateText()) 来源=\(reason)")
+            }
+        }
+
+        // 4) 速度：只有可见且前台且当前 tab 才流动；暂停/降级一律 speed=0 或 0.2，
+        //    绝不移除层、绝不设 hidden。CALayerSpeedControl 保留当前相位，恢复不跳。
+        let effectiveActive = desiredActive && window != nil
+        let degradeSignature: String
+        let runningSpeed: Float
+        let degradeAction: String
+        if desiredReduceMotion && desiredCapture {
+            degradeSignature = "ReduceMotion+录屏"
+            runningSpeed = 0
+            degradeAction = "CA静止speed=0(保留可见)"
+        } else if desiredReduceMotion {
+            degradeSignature = "ReduceMotion"
+            runningSpeed = 0
+            degradeAction = "CA静止speed=0(保留可见)"
+        } else if desiredCapture {
+            degradeSignature = "录屏"
+            runningSpeed = 0.2
+            degradeAction = "CA降速0.2(保留可见)"
+        } else {
+            degradeSignature = "无"
+            runningSpeed = 1.0
+            degradeAction = ""
+        }
+        let targetSpeed: Float = effectiveActive ? runningSpeed : 0
+        for blob in blobLayers {
             CALayerSpeedControl.setSpeed(targetSpeed, on: blob)
         }
 
-        if lastCaptureApplied != captureActive {
-            lastCaptureApplied = captureActive
-            ScreenCaptureMonitor.shared.noteApplied("背景极光", captureActive
+        if lastDegradeSignature != degradeSignature {
+            let previous = lastDegradeSignature
+            lastDegradeSignature = degradeSignature
+            if degradeSignature != "无" {
+                diag("降级进入 原因=\(degradeSignature) 动作=\(degradeAction) 当前=\(effectiveActive ? "生效" : "已冻结待恢复") \(hostStateText()) 低电量=\(ProcessInfo.processInfo.isLowPowerModeEnabled) 过热=\(ProcessInfo.processInfo.thermalState.rawValue)")
+            } else if !previous.isEmpty {
+                diag("降级退出 原因=\(previous) 恢复=\(effectiveActive ? "speed=1.0" : "保持冻结待可见") \(hostStateText())")
+            }
+        }
+
+        if let previousActive = lastEffectiveActive, previousActive != effectiveActive {
+            if effectiveActive {
+                let action = desiredReduceMotion ? "静止speed=0" : (desiredCapture ? "降速0.2" : "流动1.0")
+                diag("恢复 动作=\(action) \(hostStateText()) 来源=\(desiredContext)")
+            } else {
+                let why = !desiredActive ? "SwiftUI要求active=false(播放页打开/切走/后台)" : "window=nil"
+                diag("暂停 原因=\(why) 动作=CA冻结speed=0(静态极光保留可见,绝不隐藏) \(hostStateText()) 来源=\(desiredContext)")
+            }
+        }
+        lastEffectiveActive = effectiveActive
+
+        if effectiveActive, lastCaptureApplied != desiredCapture {
+            lastCaptureApplied = desiredCapture
+            ScreenCaptureMonitor.shared.noteApplied("背景极光", desiredCapture
                 ? "CA层平滑降速 speed=0.2（渲染服务器执行，主线程零每帧更新，极光保留）"
                 : "CA层正常速度 speed=1.0")
         }
-        lastActiveState = true
     }
 
-    func forceHideImmediately() {
+    private func installMissingAnimations(size: CGSize) {
+        let positions: [(CGFloat, CGFloat)] = [(0.24, 0.26), (0.78, 0.28), (0.25, 0.75), (0.76, 0.74)]
+        for (i, blob) in blobLayers.enumerated() {
+            let hasOrbit = blob.animation(forKey: "aurora.orbit") != nil
+            let hasBreathe = blob.animation(forKey: "aurora.breathe") != nil
+            guard !hasOrbit || !hasBreathe else { continue }
+            let c = positions[i]
+            let baseCenter = CGPoint(x: size.width * c.0, y: size.height * c.1)
+            let ampX = size.width * (i.isMultiple(of: 2) ? 0.13 : -0.13)
+            let ampY = size.height * 0.10
+            var values: [NSValue] = []
+            for k in 0...12 {
+                let theta = CGFloat(k) / 12.0 * 2 * .pi
+                let dx = cos(theta + CGFloat(i) * 0.7) * ampX
+                let dy = sin(theta + CGFloat(i) * 1.1) * ampY
+                values.append(platformPointValue(CGPoint(x: baseCenter.x + dx, y: baseCenter.y + dy)))
+            }
+            let orbit = CAKeyframeAnimation(keyPath: "position")
+            orbit.values = values
+            orbit.duration = CFTimeInterval(26 + i * 4)
+            orbit.repeatCount = .infinity
+            orbit.calculationMode = .linear
+            orbit.isRemovedOnCompletion = false
+
+            let breathe = CABasicAnimation(keyPath: "transform.scale")
+            breathe.fromValue = 0.94
+            breathe.toValue = 1.08
+            breathe.autoreverses = true
+            breathe.repeatCount = .infinity
+            breathe.duration = CFTimeInterval(14 + i * 2)
+            breathe.isRemovedOnCompletion = false
+
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            blob.add(orbit, forKey: "aurora.orbit")
+            blob.add(breathe, forKey: "aurora.breathe")
+            CATransaction.commit()
+        }
+    }
+
+    /// SwiftUI dismantle 时调用：只停止相位并清理动画，不把节点改成 hidden/透明，
+    /// 避免切换器抓图或视图回收瞬间出现空白块。
+    func tearDownForRemoval() {
+        diag("移除 原因=SwiftUI dismantle 保留静态层contents=\(blobLayers.filter { $0.contents != nil }.count)/4")
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for blob in blobLayers {
+            CALayerSpeedControl.setSpeed(0, on: blob)
             blob.removeAllAnimations()
-            blob.speed = 1
-            blob.timeOffset = 0
-            blob.beginTime = 0
         }
-        // Remove CATransition too so hidden->visible never shows a ghost snapshot.
         backingLayer?.removeAllAnimations()
-        isHidden = true
-        backingLayer?.isHidden = true
         CATransaction.commit()
-        lastActiveState = false
+        desiredActive = false
+        lastEffectiveActive = false
         lastCaptureApplied = nil
     }
 
@@ -1115,4 +1346,5 @@ private struct WallConveyorRow: View {
 func trimHomeAmbientImageCaches() {
     CoverWallImageHub.shared.handleMemoryWarning()
     AuroraBackingView.trimTextureCache()
+    RunLog.info(.performance, "[极光诊断] 内存警告 仅清理Aurora静态纹理缓存 已挂载layer.contents保留=是 不隐藏极光=是")
 }

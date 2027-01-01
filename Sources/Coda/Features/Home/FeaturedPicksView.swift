@@ -181,7 +181,7 @@ struct FeaturedPicksView: View {
         }
         .background {
             if phoneLayout.isEnabled {
-                AuroraBackdropView(coverURLs: model.ambientCoverURLs, vivid: true)
+                AuroraBackdropView(coverURLs: model.ambientCoverURLs, vivid: true, module: "精选")
             }
         }
         .contentCrossfade(on: hasAnyContent)

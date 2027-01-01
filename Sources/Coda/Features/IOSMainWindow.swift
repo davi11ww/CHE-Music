@@ -934,7 +934,9 @@ public struct IOSMainWindow: View {
             // tab's ambient/automatic animation while Now Playing is up: otherwise
             // the home cover wall / featured carousel CADisplayLink / aurora keep
             // burning a second GPU/CPU budget behind the opaque player.
-            .modifier(PlayerChromeTabPause { _ in syncTabVisibility() })
+            .modifier(PlayerChromeTabPause { presented in
+                syncTabVisibility(playerPresented: presented, source: "播放页onReceive")
+            })
             .task {
                 // Off the cold-start critical path: the splash and first
                 // frame come first, warm-up follows.
@@ -1040,6 +1042,13 @@ public struct IOSMainWindow: View {
     }
 
     private func finishPlayerDismissal() {
+        // 播放页关闭后强制校准四个模块的可见性（不依赖 @Published 在 willSet
+        // 时刻的旧值，也不依赖 fullScreenCover 是否补发底层 onAppear）。
+        syncTabVisibility(playerPresented: false, source: "播放页onDismiss")
+        DispatchQueue.main.async {
+            syncTabVisibility(playerPresented: PlayerChromeState.shared.showNowPlaying,
+                              source: "播放页onDismiss异步校准")
+        }
         // Only when a destination waits: writing even `nil` to this closure
         // state re-renders the window as the zoom lands (see `player` above).
         guard let destination = pendingPlayerDestination else { return }
@@ -1420,15 +1429,42 @@ public struct IOSMainWindow: View {
         // Constant reference per tab: switching updates the subject,
         // not the environment, so pages are not re-diffed on a switch.
         .environment(\.tabVisibility, tabVisibility[tab])
-        .onAppear { syncTabVisibility() }
-        .onChange(of: selectedTab) { _ in syncTabVisibility() }
-        .onChange(of: departingTabs) { _ in syncTabVisibility() }
+        .onAppear { syncTabVisibility(source: "tabStack.onAppear") }
+        .onChange(of: selectedTab) { _ in syncTabVisibility(source: "selectedTab变更") }
+        .onChange(of: departingTabs) { _ in syncTabVisibility(source: "departingTabs变更") }
     }
 
-    private func syncTabVisibility() {
-        let playerPresented = PlayerChromeState.shared.showNowPlaying
+    /// 单一可见性真相源。`playerPresented` 必须由 `$showNowPlaying` 的闭包参数
+    /// 显式传入：@Published 在 willSet 阶段发值，闭包里再读
+    /// `PlayerChromeState.shared.showNowPlaying` 会拿到变化前的旧值（打开播放页时
+    /// 误判为 false、关闭时误判为 true），导致关闭后四个模块一起被设为不可见。
+    private func syncTabVisibility(playerPresented: Bool? = nil, source: String) {
+        let presented = playerPresented ?? PlayerChromeState.shared.showNowPlaying
+        let order: [IOSTab] = [.home, .discover, .picks, .search, .library]
+        func summary(_ values: [IOSTab: Bool]) -> String {
+            order.map { "\(diagTitle($0))=\(values[$0] == true ? 1 : 0)" }.joined(separator: " ")
+        }
+        let before = Dictionary(uniqueKeysWithValues: order.map { ($0, tabVisibility[$0]?.isVisible.value ?? false) })
+        var changed = false
         for (tab, visibility) in tabVisibility {
-            visibility.set(!playerPresented && (tab == selectedTab || departingTabs.contains(tab)))
+            let shouldShow = !presented && (tab == selectedTab || departingTabs.contains(tab))
+            if visibility.isVisible.value != shouldShow { changed = true }
+            visibility.set(shouldShow)
+        }
+        let after = Dictionary(uniqueKeysWithValues: order.map { ($0, tabVisibility[$0]?.isVisible.value ?? false) })
+        if changed || source.hasPrefix("播放页") {
+            RunLog.info(.performance,
+                "[极光诊断] 四模块可见性同步 来源=\(source) 播放页=\(presented ? "展示" : "关闭") 当前tab=\(diagTitle(selectedTab)) 前[\(summary(before))] 后[\(summary(after))]")
+        }
+    }
+
+    private func diagTitle(_ tab: IOSTab) -> String {
+        switch tab {
+        case .home: return "推荐"
+        case .discover: return "新发现"
+        case .picks: return "精选"
+        case .search: return "探索"
+        case .library: return "音乐库"
         }
     }
 

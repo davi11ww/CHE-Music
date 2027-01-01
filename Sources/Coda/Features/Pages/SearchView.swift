@@ -351,7 +351,7 @@ struct SearchView: View {
             // Pure aurora behind 探索 on phone, in the page's own
             // background (behind the iOS 26 TabView it would be covered).
             if phoneLayout.isEnabled {
-                AuroraBackdropView(coverURLs: homeModel.ambientCoverURLs)
+                AuroraBackdropView(coverURLs: homeModel.ambientCoverURLs, module: "探索")
             }
         }
         .onSubmit(of: .search) {

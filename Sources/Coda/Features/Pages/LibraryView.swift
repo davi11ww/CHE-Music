@@ -227,6 +227,6 @@ private struct LibraryAuroraBackground: View {
     @ObservedObject private var homeModel = AggregateHomeModel.shared
 
     var body: some View {
-        AuroraBackdropView(coverURLs: homeModel.ambientCoverURLs)
+        AuroraBackdropView(coverURLs: homeModel.ambientCoverURLs, module: "音乐库")
     }
 }

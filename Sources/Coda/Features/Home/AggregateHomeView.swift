@@ -12,7 +12,7 @@ private struct HomeBackdropLayer: View {
     @ObservedObject var model: AggregateHomeModel
 
     var body: some View {
-        AuroraBackdropView(coverURLs: model.ambientCoverURLs)
+        AuroraBackdropView(coverURLs: model.ambientCoverURLs, module: "推荐")
     }
 }
 
