@@ -2999,31 +2999,33 @@ struct LyricsMoreMenuRowStyle: ButtonStyle {
 final class NowPlayingScrubPreviewBus: ObservableObject {
     static let shared = NowPlayingScrubPreviewBus()
     @Published private(set) var mediaTime: TimeInterval?
-    private var pendingTime: TimeInterval?
-    private var publishScheduled = false
     private init() {}
     var publisher: AnyPublisher<TimeInterval?, Never> { $mediaTime.eraseToAnyPublisher() }
     func update(mediaTime time: TimeInterval) {
         guard time.isFinite else { return }
-        // Coalesce a fast scrub's burst to the latest value per runloop
-        // turn: lyrics get one seek per frame, never a queue of stale
-        // positions to step through.
-        pendingTime = time
-        guard !publishScheduled else { return }
-        publishScheduled = true
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.publishScheduled = false
-            guard let pending = self.pendingTime else { return }
-            self.pendingTime = nil
-            if let mediaTime = self.mediaTime, abs(mediaTime - pending) < 0.0005 { return }
-            self.mediaTime = pending
+        // DragGesture delivers on the main thread. Publish in the same
+        // runloop turn as the finger event so the lyric `.preview` target
+        // follows the scrubber without an extra frame of latency; ignore
+        // sub-half-millisecond repeats only.
+        if let current = mediaTime, abs(current - time) < 0.0005 { return }
+        if Thread.isMainThread {
+            mediaTime = time
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.mediaTime != time else { return }
+                self.mediaTime = time
+            }
         }
     }
     func clear() {
-        pendingTime = nil
         guard mediaTime != nil else { return }
-        mediaTime = nil
+        if Thread.isMainThread {
+            mediaTime = nil
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.mediaTime = nil
+            }
+        }
     }
 }
 
@@ -3065,7 +3067,7 @@ struct NowPlayingScrubber: View {
 
     private var updatesContinuously: Bool {
         player.isPlaying && !player.isBuffering && !isDragging
-            && windowVisibility.isVisible && scenePhase != .background
+            && windowVisibility.isVisible && scenePhase == .active
     }
 
     var body: some View {

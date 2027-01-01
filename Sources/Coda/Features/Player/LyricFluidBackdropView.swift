@@ -117,6 +117,13 @@ struct LyricFluidBackdropView: UIViewRepresentable {
         private var lastHadWindow = false
         private var becomeActiveObserver: NSObjectProtocol?
         private var resignActiveObserver: NSObjectProtocol?
+        private var enterBackgroundObserver: NSObjectProtocol?
+        /// Static image of the current aurora frame shown only while the app
+        /// is inactive/backgrounded. iOS app-switcher snapshots drop or clear
+        /// the Metal drawable; this UIImageView sits above it so the switcher
+        /// card keeps the aurora instead of falling back to blurred cover.
+        private var switcherSnapshotView: UIImageView?
+        private var hasSwitcherSnapshot = false
         private var pauseCycleStarted = false
         private var pauseDeadline: CFTimeInterval?
         private var screenMaxFPS = 120
@@ -138,7 +145,18 @@ struct LyricFluidBackdropView: UIViewRepresentable {
             resignActiveObserver = center.addObserver(
                 forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
             ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.stopTimer(reason: "后台冻结") }
+                MainActor.assumeIsolated {
+                    self?.captureSwitcherSnapshot()
+                    self?.stopTimer(reason: "后台冻结")
+                }
+            }
+            enterBackgroundObserver = center.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.captureSwitcherSnapshot()
+                    self?.stopTimer(reason: "后台冻结")
+                }
             }
         }
 
@@ -146,13 +164,56 @@ struct LyricFluidBackdropView: UIViewRepresentable {
             timer?.invalidate()
             if let becomeActiveObserver { NotificationCenter.default.removeObserver(becomeActiveObserver) }
             if let resignActiveObserver { NotificationCenter.default.removeObserver(resignActiveObserver) }
+            if let enterBackgroundObserver { NotificationCenter.default.removeObserver(enterBackgroundObserver) }
         }
 
         private func sceneDidBecomeActive() {
             guard let view = backdropView else { return }
             attachMetalViewIfNeeded(to: view)
+            hideSwitcherSnapshot()
             requestSingleFrame()
             syncTimer(for: view)
+        }
+
+        /// Render one small offscreen frame at resign-active and place it in a
+        /// UIImageView above the MTKView. The offscreen renderer uses the exact
+        /// same artwork/simulation state as the live Metal frame; at ~320 pt
+        /// wide it takes a fraction of a full-res frame and is only produced
+        /// once per scene deactivation. Active rendering never shows it.
+        private func captureSwitcherSnapshot() {
+            guard let view = backdropView, view.window != nil else { return }
+            let bounds = view.bounds
+            guard bounds.width > 1, bounds.height > 1 else { return }
+            let width = min(bounds.width, 320)
+            let size = CGSize(width: width, height: width * bounds.height / bounds.width)
+            guard let image = view.renderSnapshot(size: size) else { return }
+            let imageView: UIImageView
+            if let existing = switcherSnapshotView {
+                imageView = existing
+            } else {
+                let created = UIImageView()
+                created.contentMode = .scaleAspectFill
+                created.clipsToBounds = true
+                created.isUserInteractionEnabled = false
+                created.isAccessibilityElement = false
+                created.accessibilityElementsHidden = true
+                view.addSubview(created)
+                switcherSnapshotView = created
+                imageView = created
+            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            imageView.frame = bounds
+            CATransaction.commit()
+            imageView.image = UIImage(cgImage: image)
+            imageView.isHidden = false
+            view.bringSubviewToFront(imageView)
+            hasSwitcherSnapshot = true
+        }
+
+        private func hideSwitcherSnapshot() {
+            guard let imageView = switcherSnapshotView, !imageView.isHidden else { return }
+            imageView.isHidden = true
         }
 
         /// One explicit redraw, right now. The MTKView may have lost its
@@ -203,6 +264,22 @@ struct LyricFluidBackdropView: UIViewRepresentable {
             // setNeedsDisplay(); MTKView's own CADisplayLink stays disabled.
             if !metal.enableSetNeedsDisplay {
                 metal.enableSetNeedsDisplay = true
+            }
+            // The aurora is a very soft, low-frequency colour wash; rendering
+            // its drawable at <=1.5x instead of the 3x native drawable cuts
+            // fragment work by ~4x with no perceptible visual difference.
+            // The CAMetalLayer scales the drawable to the view bounds.
+            if metal.autoResizeDrawable { metal.autoResizeDrawable = false }
+            let nativeScale = view.window?.screen.scale ?? UIScreen.main.scale
+            let scale = min(max(1.0, nativeScale), 1.5)
+            let bounds = view.bounds
+            if bounds.width > 1, bounds.height > 1 {
+                let desired = CGSize(width: (bounds.width * scale).rounded(),
+                                     height: (bounds.height * scale).rounded())
+                if abs(metal.drawableSize.width - desired.width) > 0.5
+                    || abs(metal.drawableSize.height - desired.height) > 0.5 {
+                    metal.drawableSize = desired
+                }
             }
             if !metal.isPaused {
                 metal.isPaused = true
@@ -283,6 +360,12 @@ struct LyricFluidBackdropView: UIViewRepresentable {
             let hasWindow = view.window != nil
             let windowReattached = hasWindow && !lastHadWindow
             lastHadWindow = hasWindow
+            if foreground && UIApplication.shared.applicationState == .active {
+                hideSwitcherSnapshot()
+            } else if !foreground && hasSwitcherSnapshot, view.window != nil {
+                switcherSnapshotView?.frame = view.bounds
+                switcherSnapshotView?.isHidden = false
+            }
             if foreground && (!wasForeground || artworkChanged || sizeChanged || windowReattached) {
                 requestSingleFrame()
             }
@@ -410,10 +493,14 @@ struct LyricFluidBackdropView: UIViewRepresentable {
         func stopTimerForTeardown() {
             stopTimer(reason: "视图销毁")
             fallbackGradient.removeFromSuperlayer()
+            switcherSnapshotView?.removeFromSuperview()
+            switcherSnapshotView = nil
             if let becomeActiveObserver { NotificationCenter.default.removeObserver(becomeActiveObserver) }
             if let resignActiveObserver { NotificationCenter.default.removeObserver(resignActiveObserver) }
+            if let enterBackgroundObserver { NotificationCenter.default.removeObserver(enterBackgroundObserver) }
             becomeActiveObserver = nil
             resignActiveObserver = nil
+            enterBackgroundObserver = nil
         }
 
         private func timerFired() {

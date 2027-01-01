@@ -1409,9 +1409,11 @@ final class PlayerService: ObservableObject {
     private var clockSampleInterval: Duration {
         guard clockIsActive else { return .seconds(1) }
         #if os(iOS)
-        if appIsInBackground {
-            // Background audio only needs a light 1 Hz clock watchdog for
-            // stall recovery / 20 s checkpoint; foreground stays 33/200 ms.
+        // Background audio only needs a light 1 Hz clock watchdog for stall
+        // recovery / 20 s checkpoint. The app switcher (`.inactive`) is not
+        // rendering the lyrics page either; drop from 30 Hz to 1 Hz until
+        // active so opening the switcher does not keep the main runloop busy.
+        if appIsInBackground || UIApplication.shared.applicationState != .active {
             return .seconds(1)
         }
         let showsLyrics = showNowPlaying || activePanel == .lyrics
@@ -1426,7 +1428,7 @@ final class PlayerService: ObservableObject {
 
     private func syncSpectrumSamplingEnabled() {
         #if os(iOS)
-        let visible = UIApplication.shared.applicationState != .background
+        let visible = UIApplication.shared.applicationState == .active
         #else
         let visible = MainWindowVisibility.shared.isVisible
         #endif

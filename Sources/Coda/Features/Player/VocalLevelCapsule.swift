@@ -329,7 +329,7 @@ struct VocalLevelSheet: View {
 ///
 /// One persistent view morphs between the compact mic square (34×34, r9),
 /// the open vertical capsule (38×96) and the enlarged adjusting capsule
-/// (46×100 + 1.06 scale). `openAmount` and `adjustAmount` are animatable so a
+/// (46×100 + outer spring scale). `openAmount` and `adjustAmount` are animatable so a
 /// spring interpolates geometry, fill, glyph size and glass radius every
 /// frame; there is no conditional two-view crossfade and no one-frame
 /// layout jump. The
@@ -361,8 +361,8 @@ struct AMVocalControlFace: View, Animatable {
         let height = 34 + (96 - 34) * open + (100 - 96) * adjust
         let radius = 9 + (min(width, height) * 0.5 - 9) * open
         let fillHeight = height * clamped * open
-        let glyphSize = 21 + 1 * open + 3 * adjust
-        let glyphScale = 1 + 0.14 * adjust
+        let glyphSize = 21 + 1 * open + 4 * adjust
+        let glyphScale = 1 + 0.26 * adjust
         let glyphBottom = 6.5 + (max(8, height * 0.085) - 6.5) * open
 
         let edgeVisibility = min(1, max(0, min(clamped, 1 - clamped) / 0.04))
@@ -421,7 +421,7 @@ struct AMVocalControlFace: View, Animatable {
 /// - **Single tap**: finger moves <= 8 pt (`tapSlop`) and lifts before the
 ///   long-press threshold -> toggle open/close only; never changes
 ///   `vocalLevel`, no wait before reacting. While the finger is down on the
-///   closed mic the control press-scales to 1.12 as feedback (see `body`);
+///   closed mic the control press-scales to 1.14 as feedback (see `body`);
 ///   that visual scale never feeds back into hit-testing or the tap path.
 /// - **Direct drag on the open capsule**: movement > 8 pt enters adjustment
 ///   immediately (no long-press required), with an 8 pt dead-zone then 1:1
@@ -501,7 +501,22 @@ struct LyricsVocalControl: View {
 
     private var interactionAnimation: Animation? {
         if reduceMotion { return nil }
-        return .spring(response: 0.34, dampingFraction: 0.78)
+        // A slightly under-damped spring gives the mic an obvious press
+        // enlargement and a visible rebound on release without jitter.
+        return .spring(response: 0.34, dampingFraction: 0.66)
+    }
+
+    /// Whole-control scale (applied after `.frame` so the glass capsule and
+    /// glyph really enlarge; before `.overlay` so the hit target stays put):
+    /// - touch-down on closed mic: 1.14 (immediate press feedback)
+    /// - long press / adjustment: 1.20 (the "long-press enlarge" state)
+    /// - press on already-open capsule: 1.06
+    private var pressScale: CGFloat {
+        if isAdjusting { return 1.20 }
+        if pressActive && !movedTooFar && !touchSuppressed {
+            return isOpen ? 1.06 : 1.14
+        }
+        return 1
     }
 
     var body: some View {
@@ -509,15 +524,16 @@ struct LyricsVocalControl: View {
                            adjustAmount: isAdjusting ? 1 : 0,
                            level: level,
                            isSingingActive: isSingingActive)
-            // 闭合按下与长按/展开拖动共用同一弹簧和同一 scaleEffect。
-            // 展开态也从几乎不可见的 1.06 提高到 1.12；不新增手势或 Timer。
-            .scaleEffect(isAdjusting ? 1.12
-                         : (pressActive && !isOpen && !movedTooFar && !touchSuppressed ? 1.12 : 1),
-                         anchor: .bottom)
-            // Closed: 44pt hit target. Open: 96pt layout height anchored at
+            // Closed: 44pt hit target. Open: 100pt layout height anchored at
             // the bottom, so callers bottom-aligned grow only upward and
             // never move the button, lyrics or scrubber.
-            .frame(width: 44, height: isOpen ? 96 : 44, alignment: .bottom)
+            .frame(width: 44, height: isOpen ? 100 : 44, alignment: .bottom)
+            // Scale AFTER the frame: the previous 1.12 was applied to the
+            // inner face before `.frame`, and on a long press `isOpen` flips
+            // true so the closed-press branch was skipped; the visible result
+            // was only the capsule morph with a barely perceptible 12%. Now
+            // the entire glass surface + glyph scale with a bouncy spring.
+            .scaleEffect(reduceMotion ? 1 : pressScale, anchor: .bottom)
             .contentShape(Rectangle())
             // The UIKit touch surface covers the whole hit frame (44x44
             // closed, 44x96 open) and is the only touch receiver: the face
@@ -536,6 +552,7 @@ struct LyricsVocalControl: View {
             .animation(interactionAnimation, value: isOpen)
             .animation(interactionAnimation, value: isAdjusting)
             .animation(interactionAnimation, value: pressActive)
+            .animation(interactionAnimation, value: pressScale)
             .animation(interactionAnimation, value: movedTooFar)
             .onChange(of: resetToken) { _ in cancelInteraction() }
             .onChange(of: isOpen) { open in

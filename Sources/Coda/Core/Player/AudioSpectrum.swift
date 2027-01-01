@@ -3,6 +3,13 @@ import AVFoundation
 import Foundation
 import os
 
+/// Lock-protected foreground / visible-visualizer gate shared with the audio thread.
+private struct SpectrumSamplingGate {
+    var enabled = true
+    var visualizerDemand = 0
+    var allowsSampling: Bool { enabled && visualizerDemand > 0 }
+}
+
 /// Real-time band levels pulled out of the playing audio.
 ///
 /// Each deck delivers decoded PCM through its player's frame filter. Each track
@@ -76,13 +83,28 @@ final class AudioSpectrum {
         TimeInterval(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) / 1_000_000_000
     }
 
-    /// Set to false while the app is backgrounded or occluded so the audio tap
-    /// skips FFT work when no visualizer can be seen.
-    private nonisolated static let samplingEnabled = OSAllocatedUnfairLock(initialState: true)
+    /// Set to false while the app is backgrounded/inactive. A second gate
+    /// counts visible spectrum-bar hosts: the FFT tap runs only when both the
+    /// app is foreground and at least one `SpectrumBarsView` is actually on
+    /// screen. Previously every decoded buffer paid for the FFT even on the
+    /// player page / pages with no visualizer.
+    private nonisolated static let samplingGate = OSAllocatedUnfairLock(initialState: SpectrumSamplingGate())
 
     nonisolated static var isSamplingEnabled: Bool {
-        get { samplingEnabled.withLock { $0 } }
-        set { samplingEnabled.withLock { $0 = newValue } }
+        get { samplingGate.withLock { $0.enabled } }
+        set { samplingGate.withLock { $0.enabled = newValue } }
+    }
+
+    nonisolated static var allowsSampling: Bool {
+        samplingGate.withLock { $0.allowsSampling }
+    }
+
+    nonisolated static func acquireVisualizerDemand() {
+        samplingGate.withLock { $0.visualizerDemand += 1 }
+    }
+
+    nonisolated static func releaseVisualizerDemand() {
+        samplingGate.withLock { $0.visualizerDemand = max(0, $0.visualizerDemand - 1) }
     }
 
     /// An isolated analyzer for a deck whose audio is not yet the displayed track
@@ -330,7 +352,7 @@ private final class SpectrumStore: @unchecked Sendable {
     /// first buffer of the list either way, which is the left channel there and
     /// the interleaved frames if the format ever changes under us.
     func ingest(_ buffer: AVAudioPCMBuffer) {
-        guard AudioSpectrum.isSamplingEnabled else { return }
+        guard AudioSpectrum.allowsSampling else { return }
         adoptIfNeeded(buffer.format.streamDescription.pointee)
         process(buffer.mutableAudioBufferList, frames: Int(buffer.frameLength))
     }

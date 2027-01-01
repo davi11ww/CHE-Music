@@ -718,12 +718,17 @@ struct PlayingIndicator: View {
     var color: Color = Theme.accent
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.tabVisibility) private var tabVisibility
+    @ObservedObject private var chrome = PlayerChromeState.shared
     @State private var tabVisible = true
 
     /// The pager keeps hidden tab roots mounted; a hidden tab's playing
     /// indicator must not keep its 30 Hz spectrum timer alive behind the page.
+    /// The full-screen player cover also keeps the presenting list mounted:
+    /// stop the timer and the spectrum FFT demand while the player is up or
+    /// the scene is inactive.
     var body: some View {
-        SpectrumBars(animating: animating && tabVisible && scenePhase != .background, color: color)
+        SpectrumBars(animating: animating && tabVisible && !chrome.showNowPlaying && scenePhase == .active,
+                     color: color)
             .frame(width: SpectrumBarsView.width, height: SpectrumBarsView.maxHeight)
             .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { tabVisible = $0 }
     }
@@ -767,6 +772,7 @@ final class SpectrumBarsView: PlatformView {
     private var bars: [CALayer] = []
     private var timer: Timer?
     private var startedAt = CACurrentMediaTime()
+    private var holdsSpectrumDemand = false
     #if os(macOS)
     private var visibilityObserver: AnyCancellable?
     #else
@@ -790,6 +796,9 @@ final class SpectrumBarsView: PlatformView {
         #else
         let center = NotificationCenter.default
         backgroundObservers = [
+            center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.syncTimerState() }
+            },
             center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.syncTimerState() }
             },
@@ -806,6 +815,7 @@ final class SpectrumBarsView: PlatformView {
 
     deinit {
         timer?.invalidate()
+        releaseSpectrumDemandIfNeeded()
         #if os(iOS)
         let center = NotificationCenter.default
         for observer in backgroundObservers { center.removeObserver(observer) }
@@ -828,13 +838,25 @@ final class SpectrumBarsView: PlatformView {
         #if os(macOS)
         let visible = window != nil && MainWindowVisibility.shared.isVisible
         #else
-        let visible = window != nil && UIApplication.shared.applicationState != .background
+        let visible = window != nil && UIApplication.shared.applicationState == .active
         #endif
         if animating && visible {
             start()
         } else {
             stop()
         }
+    }
+
+    private func acquireSpectrumDemandIfNeeded() {
+        guard !holdsSpectrumDemand else { return }
+        holdsSpectrumDemand = true
+        AudioSpectrum.acquireVisualizerDemand()
+    }
+
+    private func releaseSpectrumDemandIfNeeded() {
+        guard holdsSpectrumDemand else { return }
+        holdsSpectrumDemand = false
+        AudioSpectrum.releaseVisualizerDemand()
     }
 
     /// `NSView.layer` is optional; `UIView.layer` is not.
@@ -878,6 +900,7 @@ final class SpectrumBarsView: PlatformView {
 
     private func start() {
         guard timer == nil else { return }
+        acquireSpectrumDemandIfNeeded()
         startedAt = CACurrentMediaTime()
         // Common mode so the bars keep moving while a list is being scrolled.
         let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
@@ -890,6 +913,7 @@ final class SpectrumBarsView: PlatformView {
     private func stop() {
         timer?.invalidate()
         timer = nil
+        releaseSpectrumDemandIfNeeded()
         apply(scaleForAll: Self.minHeight / Self.maxHeight)
     }
 

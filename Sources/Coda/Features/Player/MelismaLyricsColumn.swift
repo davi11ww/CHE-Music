@@ -27,6 +27,26 @@ extension EnvironmentValues {
 }
 #endif
 
+private final class LyricsClockState {
+    var lastSyncedTime: TimeInterval?
+    var needsSeekOnNextSample = true
+    /// A tapped row runs MelismaKit's own cascade (staggered spring wave,
+    /// up to ~1 s). While it settles, clock samples must not turn a small
+    /// engine-time discontinuity into a second `.immediate` seek that wipes
+    /// the cascade and snaps the column.
+    var tapSeekGuardUntil: CFTimeInterval = 0
+    var lastMediaDuration: TimeInterval?
+    /// Set when the app leaves for the background; consumed once on return.
+    var needsForegroundResync = false
+    #if os(iOS)
+    /// Scroll delta accumulator for hiding/showing the player controls. It
+    /// changes on every scroll event and never affects this view's body;
+    /// keeping it out of `@State` avoids re-rendering `LyricsPlayer` per
+    /// finger movement.
+    var scrollAccumulation: Double = 0
+    #endif
+}
+
 /// Now-playing lyrics column backed by MelismaKit: word-by-word sweep,
 /// long-tone emphasis, background-vocal expansion, duet alignment,
 /// translation/romanization sub-lines and interlude dots.
@@ -66,23 +86,12 @@ struct MelismaLyricsColumn: View {
 
     @State private var controller = LyricsController()
     @State private var installedLyrics: ParsedLyrics?
-    @State private var lastSyncedTime: TimeInterval?
-    @State private var needsSeekOnNextSample = true
-    /// Set when the app leaves for the background. On return to `.active`
-    /// exactly one `seek: true` re-anchor restarts MelismaKit's display
-    /// link / render queue and snaps word highlight + follow-scroll to the
-    /// live playback time (or renders one static paused frame). The flag is
-    /// only consumed by that resync in `.active`: `surfacePresented` flips
-    /// back at `.inactive`, while the UIScene may still report
-    /// `.background`, where MelismaKit's `wake()` refuses to restart the
-    /// link — consuming a one-shot seek there (the build-246 behaviour)
-    /// left the returned lyrics static with no retry. No timer or display
-    /// link is added: it rides `scenePhase` and the 10 Hz sample loop.
-    @State private var needsForegroundResync = false
-    @State private var lastMediaDuration: TimeInterval?
-    @State private var lastScrubSyncAt: CFTimeInterval = 0
-    @State private var pendingScrubTime: TimeInterval?
-    @State private var scrubTrailingTask: Task<Void, Never>?
+    /// Non-UI clock bookkeeping. These fields change at 10 Hz from
+    /// `sampleClock()` and on every scrub event; keeping them in `@State`
+    /// invalidated this SwiftUI body on every write (re-creating the
+    /// `LyricsPlayer` value and re-diffing the player tree during drags).
+    /// A plain reference box stores them without publishing.
+    @State private var clockState = LyricsClockState()
     /// Opt-in (`设置 → 诊断 → 帧率浮层`, `diag.fpsOverlay`) probe of the
     /// **actual MelismaKit render cadence**. Zero work when the switch is off:
     /// `onFrame` is not even attached. See `LyricsFrameRateProbe`.
@@ -97,9 +106,6 @@ struct MelismaLyricsColumn: View {
     /// coalesced toggle is pending and is cancelled by the next tap.
     @State private var appliedShowsTranslation: Bool?
     @State private var translationApplyDeadline: Double = 0
-    #if os(iOS)
-    @State private var scrollAccumulation: Double = 0
-    #endif
 
     private func configuration(width: CGFloat) -> LyricsConfiguration {
         var config = LyricsConfiguration()
@@ -285,6 +291,12 @@ struct MelismaLyricsColumn: View {
                 // its play/pause state). nil on normal lyrics / Selfie Sing.
                 ktvMusicVideo?.requestLyricSeek(audioTime: mediaTarget)
                 #endif
+                // MelismaKit documents `.cascade` as the Apple-Music-style
+                // lyric-row tap choreography: bidirectional staggered wave
+                // with the configured spring. Protect that one-shot wave
+                // from the 10 Hz clock sampler re-seeking with `.immediate`
+                // while the engine finishes the same seek.
+                clockState.tapSeekGuardUntil = CACurrentMediaTime() + 0.9
                 controller.synchronize(
                     time: event.seekTime,
                     playing: player.lyricsClockIsAdvancing,
@@ -292,7 +304,8 @@ struct MelismaLyricsColumn: View {
                     seek: true,
                     motion: .cascade
                 )
-                lastSyncedTime = event.seekTime
+                clockState.lastSyncedTime = event.seekTime
+                clockState.needsSeekOnNextSample = false
             }
         #if os(iOS)
         view = view.onUserScroll { event in
@@ -342,9 +355,9 @@ struct MelismaLyricsColumn: View {
         // resync; it is consumed in `.active`, not by the first sample
         // after `surfacePresented` flips back at `.inactive`.
         if scenePhase == .background || UIApplication.shared.applicationState == .background {
-            needsForegroundResync = true
-            lastSyncedTime = nil
-            needsSeekOnNextSample = false
+            clockState.needsForegroundResync = true
+            clockState.lastSyncedTime = nil
+            clockState.needsSeekOnNextSample = false
             return
         }
         #endif
@@ -355,8 +368,8 @@ struct MelismaLyricsColumn: View {
             seek: false,
             motion: .immediate
         )
-        lastSyncedTime = nil
-        needsSeekOnNextSample = true
+        clockState.lastSyncedTime = nil
+        clockState.needsSeekOnNextSample = true
     }
 
     var body: some View {
@@ -394,9 +407,9 @@ struct MelismaLyricsColumn: View {
                     // flag survives `.inactive` and a hidden surface: it
                     // is consumed only by `foregroundResyncIfNeeded()`
                     // once the surface is presented in `.active`.
-                    needsForegroundResync = true
-                    lastSyncedTime = nil
-                    needsSeekOnNextSample = false
+                    clockState.needsForegroundResync = true
+                    clockState.lastSyncedTime = nil
+                    clockState.needsSeekOnNextSample = false
                 } else if phase == .active {
                     // Re-anchor immediately when the lyrics surface is
                     // already visible, instead of waiting for the next
@@ -408,7 +421,7 @@ struct MelismaLyricsColumn: View {
             #if os(iOS)
             .onChange(of: screenCapture.isCaptured) { _ in
                 screenCapture.noteApplied("歌词Metal渲染", frameRateRequestDescription)
-                lastSyncedTime = nil
+                clockState.lastSyncedTime = nil
                 if surfacePresented {
                     controller.synchronize(time: player.livePlaybackTime + player.lyricsTimeOffset,
                                            playing: player.lyricsClockIsAdvancing, rate: 1, seek: true, motion: .immediate)
@@ -481,7 +494,7 @@ struct MelismaLyricsColumn: View {
     /// until then the flag stays set and the next `.active` transition,
     /// surface presentation or sample retries it, exactly once.
     private func foregroundResyncIfNeeded() {
-        guard needsForegroundResync, surfacePresented, scenePhase == .active else { return }
+        guard clockState.needsForegroundResync, surfacePresented, scenePhase == .active else { return }
         let time = player.livePlaybackTime + player.lyricsTimeOffset
         guard time.isFinite else { return }
         controller.synchronize(
@@ -491,9 +504,9 @@ struct MelismaLyricsColumn: View {
             seek: true,
             motion: .immediate
         )
-        lastSyncedTime = time
-        needsSeekOnNextSample = false
-        needsForegroundResync = false
+        clockState.lastSyncedTime = time
+        clockState.needsSeekOnNextSample = false
+        clockState.needsForegroundResync = false
     }
 
     /// MelismaKit extrapolates between samples, so 10 Hz sampling of the
@@ -508,9 +521,9 @@ struct MelismaLyricsColumn: View {
             // before this surface was presented: perform the single seek
             // re-anchor here instead of an ordinary sample, and never let
             // an ordinary sample consume it early at `.inactive`.
-            if needsForegroundResync {
+            if clockState.needsForegroundResync {
                 foregroundResyncIfNeeded()
-                if needsForegroundResync {
+                if clockState.needsForegroundResync {
                     try? await Task.sleep(nanoseconds: 100_000_000)
                     continue
                 }
@@ -521,15 +534,18 @@ struct MelismaLyricsColumn: View {
             // engine stopped; extrapolating then and snapping back on
             // every sample is what made the lyrics twitch in place.
             let playing = player.lyricsClockIsAdvancing
-            if let duration = mediaDuration, duration != lastMediaDuration {
-                lastMediaDuration = duration
+            if let duration = mediaDuration, duration != clockState.lastMediaDuration {
+                clockState.lastMediaDuration = duration
                 controller.setMediaDuration(duration)
             }
             // A jump the extrapolation cannot explain is a seek (scrubber,
             // queue change); resync immediately instead of sweeping across.
-            let jumped = needsSeekOnNextSample
-                || (lastSyncedTime.map { abs(time - $0) > 1.5 } ?? false)
-            if jumped { needsSeekOnNextSample = false }
+            // During a tap cascade, only advance the clock without a seek:
+            // a second `.immediate` seek here would cancel the cascade.
+            let inTapCascade = CACurrentMediaTime() < clockState.tapSeekGuardUntil
+            let jumped = !inTapCascade && (clockState.needsSeekOnNextSample
+                || (clockState.lastSyncedTime.map { abs(time - $0) > 1.5 } ?? false))
+            if jumped { clockState.needsSeekOnNextSample = false }
             controller.synchronize(
                 time: time,
                 playing: playing,
@@ -537,7 +553,7 @@ struct MelismaLyricsColumn: View {
                 seek: jumped,
                 motion: .immediate
             )
-            lastSyncedTime = time
+            clockState.lastSyncedTime = time
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
     }
@@ -545,40 +561,27 @@ struct MelismaLyricsColumn: View {
     private func handleScrubPreview(_ mediaTime: TimeInterval?) {
         guard surfacePresented else { return }
         if let mediaTime {
-            // Fast scrub: cap lyric seeks at 60 Hz with a trailing
-            // latest-value sync. 120 Hz touch events each forcing a
-            // seek/re-anchor made the column step and drop frames;
-            // the bar itself still tracks the finger 1:1.
-            let now = CACurrentMediaTime()
-            if now - lastScrubSyncAt < 1.0 / 60 {
-                pendingScrubTime = mediaTime
-                if scrubTrailingTask == nil {
-                    let delay = 1.0 / 60 - (now - lastScrubSyncAt)
-                    scrubTrailingTask = Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000))
-                        scrubTrailingTask = nil
-                        if let pending = pendingScrubTime {
-                            pendingScrubTime = nil
-                            handleScrubPreview(pending)
-                        }
-                    }
-                }
-                return
-            }
-            lastScrubSyncAt = now
-            pendingScrubTime = nil
+            // MelismaKit `.preview` is the SDK's dedicated scrubbing path:
+            // critically damped, bounce-free position springs that
+            // temporarily clear row blur while the finger moves, instead of
+            // `.immediate` re-anchoring (which snapped and restarted every
+            // spring on each drag event). The progress bus already coalesces
+            // per touch event, so no extra 60 Hz timer/Task is needed.
+            clockState.tapSeekGuardUntil = 0
             controller.synchronize(time: mediaTime + player.lyricsTimeOffset,
-                                   playing: false, rate: 1, seek: true, motion: .immediate)
-            needsSeekOnNextSample = false
+                                   playing: false, rate: 1, seek: true, motion: .preview)
+            clockState.lastSyncedTime = mediaTime + player.lyricsTimeOffset
+            clockState.needsSeekOnNextSample = false
         } else {
-            scrubTrailingTask?.cancel()
-            scrubTrailingTask = nil
-            pendingScrubTime = nil
+            // Release: the bus clears in the same gesture callback as the
+            // final player.seek(). Settle with the same bounce-free preview
+            // motion and restore the live playing clock; the next 10 Hz
+            // sample continues without another seek.
             let live = player.livePlaybackTime + player.lyricsTimeOffset
             controller.synchronize(time: live, playing: player.lyricsClockIsAdvancing,
-                                   rate: 1, seek: true, motion: .immediate)
-            lastSyncedTime = live
-            needsSeekOnNextSample = false
+                                   rate: 1, seek: true, motion: .preview)
+            clockState.lastSyncedTime = live
+            clockState.needsSeekOnNextSample = false
         }
     }
 
@@ -589,12 +592,12 @@ struct MelismaLyricsColumn: View {
     #if os(iOS)
     private func applyScrollControlsToggle() {
         guard let lyricsInterface else { return }
-        if scrollAccumulation > 90, lyricsInterface.isVisible {
+        if clockState.scrollAccumulation > 90, lyricsInterface.isVisible {
             lyricsInterface.onVisibilityChange(false)
-            scrollAccumulation = 0
-        } else if scrollAccumulation < -24, !lyricsInterface.isVisible {
+            clockState.scrollAccumulation = 0
+        } else if clockState.scrollAccumulation < -24, !lyricsInterface.isVisible {
             lyricsInterface.onVisibilityChange(true)
-            scrollAccumulation = 0
+            clockState.scrollAccumulation = 0
         }
     }
 
@@ -604,9 +607,9 @@ struct MelismaLyricsColumn: View {
         guard let lyricsInterface else { return }
         switch event.phase {
         case .began:
-            scrollAccumulation = 0
+            clockState.scrollAccumulation = 0
         case .changed:
-            scrollAccumulation += event.delta
+            clockState.scrollAccumulation += event.delta
             // Finger swiping up (toward later lyrics) tucks the controls
             // away; a short downward swipe pops them straight back out —
             // no long drag needed to reach the playback bar again.
@@ -619,7 +622,7 @@ struct MelismaLyricsColumn: View {
             // Applied on .ended below.
         case .ended:
             applyScrollControlsToggle()
-            scrollAccumulation = 0
+            clockState.scrollAccumulation = 0
         @unknown default:
             break
         }
@@ -631,14 +634,14 @@ struct MelismaLyricsColumn: View {
     private func installIfNeeded() {
         guard installedLyrics != lyrics else { return }
         installedLyrics = lyrics
-        lastMediaDuration = mediaDuration
+        clockState.lastMediaDuration = mediaDuration
         controller.install(
             document: Self.document(from: lyrics, title: player.currentTrack?.name),
             mediaDuration: mediaDuration,
             time: player.livePlaybackTime + player.lyricsTimeOffset,
             playing: player.lyricsClockIsAdvancing
         )
-        lastSyncedTime = nil
+        clockState.lastSyncedTime = nil
     }
 
     /// Lyric feeds occasionally embed emoji, private-use codepoints or
