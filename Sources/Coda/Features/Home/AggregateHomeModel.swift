@@ -44,8 +44,6 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
     /// 仅供首页模型观察：精选卡片依赖的数据（daily / radars / 发现页歌单）
     /// 一变化就尝试立即刷新卡片，不等 600ms 合并节流（仅占位阶段）。
     var onFeatureDataChanged: (() -> Void)?
-    /// 冷启动磁盘快照是否已经尝试播种过（预加载晚到时再补一次）。
-    private var didAttemptCacheSeed = false
 
     init(provider: MusicProvider, userID: String) {
         self.provider = provider
@@ -70,9 +68,9 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
     /// 已经到达的实时数据；不写 settledParts / gate 成功态，网络刷新照常执行。
     @discardableResult
     func seedCachedFeatureDataIfNeeded() -> Bool {
-        guard !didAttemptCacheSeed else { return false }
+        // 不再用一次性 `didAttemptCacheSeed`：冷启动先到的是只含精选卡的快速通道，
+        // 全量快照稍后补齐 albums/discover；两段都必须能往空字段里补。
         guard let snapshot = HomeFeatureCache.snapshot(provider: provider, userID: userID) else { return false }
-        didAttemptCacheSeed = true
         var parts: [String] = []
         if daily.isEmpty, !snapshot.daily.isEmpty {
             daily = Array(snapshot.daily.prefix(15))
@@ -535,11 +533,14 @@ final class AggregateHomeModel: ObservableObject {
     private var loadedHomeIDs = Set<String>()
     private var didLogFirstFeatureCard = false
     private var didLogAllFeatureCards = false
+    private var didLogColdSync = false
+    private var didLogColdCachedSync = false
 
     private init() {
         // 首帧只做内存状态建立。磁盘属性读取、Data(contentsOf:) 和 JSON
         // 解码全部在 userInitiated 后台预载；首帧先显示既有骨架/空态，
         // cachePreloadDidFinish() 到位后播种上次的真实缓存卡片。
+        DiagFlags.mark("home.cold.model.init")
         HomeFeatureCache.preload()
         sync()
         // A card may borrow its cover from the account's playlists, which arrive after the page.
@@ -563,17 +564,29 @@ final class AggregateHomeModel: ObservableObject {
     /// 已保存/基准账号 home 摆出来（缓存卡片先上屏，网络随后原位替换）。
     func sync() {
         let mode = AggregateMode.shared
+        let syncBegan = DispatchTime.now()
         var next = mode.browsingProviders.map { provider -> AggregateProviderHome in
             let userID = mode.userID(of: provider) ?? AggregateProviderHome.guestID
             return homes.first { $0.provider == provider && $0.userID == userID }
                 ?? AggregateProviderHome(provider: provider, userID: userID)
         }
+        let liveCount = next.count
+        var cachedCandidateCount = 0
         for account in mode.homeCacheAccounts() {
             guard !next.contains(where: { $0.provider == account.provider }) else { continue }
             guard HomeFeatureCache.snapshot(provider: account.provider, userID: account.userID) != nil else { continue }
+            cachedCandidateCount += 1
             let cached = homes.first { $0.provider == account.provider && $0.userID == account.userID }
                 ?? AggregateProviderHome(provider: account.provider, userID: account.userID)
             next.append(cached)
+        }
+        if !didLogColdSync {
+            didLogColdSync = true
+            let ms = Int((DispatchTime.now().uptimeNanoseconds - syncBegan.uptimeNanoseconds) / 1_000_000)
+            DiagFlags.mark("home.cold.sync live=\(liveCount) cached=\(cachedCandidateCount) total=\(next.count) cacheLoaded=\(HomeFeatureCache.isLoaded) ms=\(ms)")
+        } else if !didLogColdCachedSync, cachedCandidateCount > 0 {
+            didLogColdCachedSync = true
+            DiagFlags.mark("home.cold.syncCached live=\(liveCount) cached=\(cachedCandidateCount) total=\(next.count)")
         }
         if next.count > 1 {
             let rank = Dictionary(uniqueKeysWithValues: mode.order.enumerated().map { ($0.element, $0.offset) })
@@ -582,7 +595,7 @@ final class AggregateHomeModel: ObservableObject {
         guard next.map(\.id) != homes.map(\.id) else {
             // 集合没变也要补播种：home 可能在快照读完前就建好（空字段），
             // 旧逻辑直接 return 后只能等异步预加载回调；同步读/晚到时
-            // 这里立刻把缓存卡片摆上。seed 自带一次性守卫，重复 sync 无开销。
+            // 这里立刻把缓存卡片摆上。seed 只补空字段，重复 sync 无副作用。
             var seeded = false
             for home in homes where home.seedCachedFeatureDataIfNeeded() { seeded = true }
             if seeded {
@@ -618,6 +631,9 @@ final class AggregateHomeModel: ObservableObject {
         }
         homes = next
         for home in next {
+            // 晚于 cachePreloadDidFinish 才创建/切换出来的 home 也要立刻补空字段；
+            // 快照未加载时是 no-op，已加载时让缓存卡片不必等下一次网络返回。
+            home.seedCachedFeatureDataIfNeeded()
             home.onFeatureDataChanged = { [weak self] in self?.publishFeatureSlotsIfIncomplete() }
             home.discovery.onContentsChanged = { [weak self] in self?.publishFeatureSlotsIfIncomplete() }
         }
@@ -795,9 +811,14 @@ final class AggregateHomeModel: ObservableObject {
 
     /// HomeFeatureCache 异步预加载完成后调用：先标记“预加载已结束”，再补建缓存 home /
     /// 把快照补种进空字段。即使一条快照都没有，Published 变化也会让首页从骨架切到空态。
-    func cachePreloadDidFinish() {
-        if !cachePreloadFinished { cachePreloadFinished = true }
+    /// `featuredOnly` 为 true 时只代表精选卡快速通道已到，不能把全量预加载标记为结束
+    /// （「新发现」页还等全量 discover 快照）。
+    func cachePreloadDidFinish(featuredOnly: Bool = false) {
+        let began = DispatchTime.now()
+        if !featuredOnly, !cachePreloadFinished { cachePreloadFinished = true }
         refreshCachedFeatureSeeds()
+        let ms = Int((DispatchTime.now().uptimeNanoseconds - began.uptimeNanoseconds) / 1_000_000)
+        DiagFlags.mark("home.cold.seed featuredOnly=\(featuredOnly) homes=\(homes.count) ms=\(ms)")
     }
 
     /// HomeFeatureCache 异步预加载完成后调用：补建缓存 home / 把快照补种进空字段。
@@ -833,6 +854,7 @@ final class AggregateHomeModel: ObservableObject {
         if !didLogFirstFeatureCard, real > 0 {
             didLogFirstFeatureCard = true
             DiagFlags.mark("home.firstCard real=\(real) total=\(slots.count)")
+            DiagFlags.mark("home.cold.firstCard real=\(real) total=\(slots.count)")
         }
         if !didLogAllFeatureCards, real == slots.count {
             didLogAllFeatureCards = true

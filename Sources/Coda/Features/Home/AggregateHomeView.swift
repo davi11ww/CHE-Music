@@ -118,6 +118,7 @@ struct AggregateHomeView: View {
         }
         .onAppear {
             DiagFlags.mark("推荐页 appear")
+            DiagFlags.mark("home.cold.view.appear homes=\(model.homes.count) cacheLoaded=\(HomeFeatureCache.isLoaded) finished=\(model.cachePreloadFinished)")
             model.sync()
         }
         .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { tabVisible = $0 }
@@ -265,7 +266,7 @@ private struct LoopingFeaturedScroll: View {
             index += batch.count
             await withTaskGroup(of: Void.self) { group in
                 for url in batch where ImageCache.shared.cachedImage(for: url) == nil {
-                    group.addTask { _ = await ImageCache.shared.image(for: url) }
+                    group.addTask { _ = await ImageCache.shared.image(for: url, priority: .urgent) }
                 }
             }
             if index < urls.count {
@@ -376,6 +377,7 @@ private struct LoopingFeaturedCarousel: UIViewRepresentable {
         private var lastLoggedCapture: Bool?
         private var fadePlayed = false
         private var enteredIndices: Set<Int> = []
+        private var didLogInteractive = false
 
         /// Constant linear speed (points per second): fast enough to read clearly,
         /// slow enough to look editorial; continuous 30s+ with zero stops.
@@ -429,7 +431,12 @@ private struct LoopingFeaturedCarousel: UIViewRepresentable {
             let pitch = FeaturedCard.width + Theme.Spacing.control
             let sequenceWidth = CGFloat(perSequence) * pitch
             currentSequenceWidth = sequenceWidth
-            allReady = slots.filter { $0.feature != nil }.count >= 3
+            let realCount = slots.filter { $0.feature != nil }.count
+            allReady = realCount >= 3
+            if !didLogInteractive, realCount > 0, container.window != nil {
+                didLogInteractive = true
+                DiagFlags.mark("home.cold.row.interactive real=\(realCount) total=\(slots.count)")
+            }
 
             // Only rebuild hosting controllers when tile count changes.
             if slotCountInControllers != perSequence * 3 {

@@ -5,6 +5,17 @@ import ImageIO
 import os
 import SwiftUI
 
+/// 图片加载优先级：冷启动首屏专属精选卡必须排在装饰性封面墙/环境配色前面。
+enum ImageLoadPriority: Int, Comparable {
+    case deferred = 0
+    case normal = 1
+    case urgent = 2
+
+    static func < (lhs: ImageLoadPriority, rhs: ImageLoadPriority) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
 /// Two-tier (memory + disk) image cache with in-flight request coalescing.
 actor ImageCache {
     static let shared = ImageCache()
@@ -92,7 +103,8 @@ actor ImageCache {
 
     /// Surface local pixels before waiting for a larger version. The returned
     /// image still prefers the requested resolution, including after reconnect.
-    func image(for url: URL, onCachedImage: CachedImageHandler? = nil) async -> PlatformImage? {
+    func image(for url: URL, priority: ImageLoadPriority = .normal,
+               onCachedImage: CachedImageHandler? = nil) async -> PlatformImage? {
         if let cached = cachedImage(for: url) { return cached }
         guard !Task.isCancelled else { return nil }
         if url.isLikedPlaylistCover { return await likedPlaylistCover(for: url, onCachedImage: onCachedImage) }
@@ -113,7 +125,7 @@ actor ImageCache {
         // Register the complete load before its first actor hop. Recycled rows
         // requesting the same cover share disk I/O and decoding as well as HTTP.
         let task = Task<PlatformImage?, Never> { [self] in
-            guard await permits.acquire() else { return nil }
+            guard await permits.acquire(priority: priority) else { return nil }
             defer { permits.release() }
             if Task.isCancelled { return nil }
             if diskBytes == nil { try? trimDisk() }
@@ -553,11 +565,13 @@ extension CachedAsyncImage where Placeholder == DefaultCachedImagePlaceholder {
     }
 }
 
-/// 图片加载并发闸：FIFO、有等待上限、主线程卡死看门狗触发时整队放弃。
-/// 状态由 NSLock 保护（与 PlatformLoadGate 同一套路），continuation 只在锁外 resume。
+/// 图片加载并发闸：按优先级排队（同意级 FIFO）、有等待上限、主线程卡死看门狗
+/// 触发时整队放弃。状态由 NSLock 保护（与 PlatformLoadGate 同一套路），
+/// continuation 只在锁外 resume。
 final class LoadPermits: @unchecked Sendable {
     private struct Waiter {
         let id: UUID
+        let priority: ImageLoadPriority
         let continuation: CheckedContinuation<Bool, Never>
     }
     private let lock = NSLock()
@@ -571,7 +585,7 @@ final class LoadPermits: @unchecked Sendable {
         self.waitTimeout = waitTimeout
     }
 
-    func acquire() async -> Bool {
+    func acquire(priority: ImageLoadPriority = .normal) async -> Bool {
         if Task.isCancelled { return false }
         let id = UUID()
         return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
@@ -582,7 +596,13 @@ final class LoadPermits: @unchecked Sendable {
                 continuation.resume(returning: true)
                 return
             }
-            queue.append(Waiter(id: id, continuation: continuation))
+            // 高优先级插到所有低优先级之前；同优先级保持到达顺序（FIFO）。
+            let waiter = Waiter(id: id, priority: priority, continuation: continuation)
+            if let insertAt = queue.firstIndex(where: { $0.priority < priority }) {
+                queue.insert(waiter, at: insertAt)
+            } else {
+                queue.append(waiter)
+            }
             lock.unlock()
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + waitTimeout) { [weak self] in
                 self?.expire(id)

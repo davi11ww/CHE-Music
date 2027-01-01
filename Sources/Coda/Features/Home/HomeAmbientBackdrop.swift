@@ -511,7 +511,8 @@ private enum CoverWallLoader {
         for target in wallTileLoadURLs(for: poolURL) {
             if Task.isCancelled { return nil }
             if let cached = ImageCache.shared.cachedImage(for: target) { return cached }
-            if let image = await ImageCache.shared.image(for: target) { return image }
+            // 装饰性封面墙让位于首屏专属精选卡：同时候选时只填剩余名额。
+            if let image = await ImageCache.shared.image(for: target, priority: .deferred) { return image }
         }
         return nil
     }

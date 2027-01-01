@@ -865,7 +865,12 @@ public struct IOSMainWindow: View {
     @State private var libraryPath: [Destination] = []
     @State private var iPadPath: [Destination] = []
 
-    public init() {}
+    public init() {
+        // 比首屏 body / onAppear 更早启动专属精选快照的磁盘解码，与 SwiftUI
+        // 首帧布局并行；preload() 自带一次性守卫，重复调用无副作用。
+        DiagFlags.mark("home.cold.window.init")
+        HomeFeatureCache.preload()
+    }
 
     private static func applyWindowStyle(_ appearance: AppAppearance) {
         let style: UIUserInterfaceStyle = switch appearance {

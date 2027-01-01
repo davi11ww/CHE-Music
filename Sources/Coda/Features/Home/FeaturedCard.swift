@@ -1,4 +1,5 @@
 import Combine
+import Dispatch
 import SwiftUI
 
 /// A tall editorial card: a cover whose lower edge melts into a text area.
@@ -206,9 +207,15 @@ private struct FeaturedCoverArtwork: View {
                 imageState = CachedImageState(url: url, image: memoryHit)
             }
             guard memoryHit == nil else { return }
-            let cached = await ImageCache.shared.image(for: url) { preview in
+            let loadBegan = DispatchTime.now()
+            let cached = await ImageCache.shared.image(for: url, priority: .urgent) { preview in
                 guard !Task.isCancelled else { return }
                 imageState.finish(preview, for: url)
+            }
+            if let cached {
+                let ms = (DispatchTime.now().uptimeNanoseconds - loadBegan.uptimeNanoseconds) / 1_000_000
+                DiagFlags.firstRequest(source: "首页精选卡封面",
+                                       detail: "首个可见封面就绪 耗时=\(ms)ms host=\(url.host ?? "-")")
             }
             guard !Task.isCancelled, let cached else { return }
             imageState.finish(cached, for: url)

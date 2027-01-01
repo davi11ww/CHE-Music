@@ -72,25 +72,52 @@ struct CachedHomeFeatureSnapshot: Codable {
         self.discover = discover
         self.albums = albums
     }
+
+    /// 只保留首屏「专属精选卡」需要的字段，写独立的小文件。
+    /// 全量快照里 discover/albums 携带的 Track/Album 数组更大，冷启动时不能
+    /// 让首屏卡片等它们一起解码。
+    var featuredOnly: CachedHomeFeatureSnapshot {
+        CachedHomeFeatureSnapshot(daily: daily, radars: radars, playlists: playlists,
+                                  savedAt: savedAt, discover: nil, albums: nil)
+    }
 }
 
 enum HomeFeatureCache {
     private static let file = CodaPaths.applicationSupport
         .appendingPathComponent("home-feature-cache.json")
+    /// 只含专属精选卡字段（daily/radars/playlists）的快速通道，和全量文件同目录。
+    /// 旧版本升级后第一次启动没有它，会回退读全量文件并在后台补写。
+    private static let featuredFile = CodaPaths.applicationSupport
+        .appendingPathComponent("home-featured-cache.json")
     private static let lock = NSLock()
     private static var memory: [String: CachedHomeFeatureSnapshot]?
     private static var preloadStarted = false
     private static var pendingBatch: [String: CachedHomeFeatureSnapshot] = [:]
     private static var flushScheduled = false
     private static let saveQueue = DispatchQueue(label: "wow.caicai.coda.home-feature-cache", qos: .utility)
+    private static let preloadQueue = DispatchQueue(label: "wow.caicai.coda.home-feature-cache.preload", qos: .userInitiated)
 
     private static func key(provider: MusicProvider, userID: String) -> String {
         "\(provider.rawValue):\(userID)"
     }
 
-    /// 启动异步读盘 + 解码；完成后在主线程通知首页模型把快照播种进已有/新建的
-    /// 平台 home。首帧不得调用同步 Data/JSON 路径。QoS 用 userInitiated：
-    /// utility 队列在冷启动会被插件激活等工作饿死，快照迟迟不上屏。
+    private static func elapsedMilliseconds(since began: DispatchTime) -> Int {
+        let elapsed = DispatchTime.now().uptimeNanoseconds - began.uptimeNanoseconds
+        return Int(elapsed / 1_000_000)
+    }
+
+    private static func decodeSnapshots(at url: URL) -> (snapshots: [String: CachedHomeFeatureSnapshot], bytes: Int) {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return ([:], 0) }
+        let decoded = (try? JSONDecoder().decode([String: CachedHomeFeatureSnapshot].self, from: data)) ?? [:]
+        return (decoded, data.count)
+    }
+
+    /// 启动异步读盘 + 解码；两段通知首页模型：
+    /// 1. 先读 `home-featured-cache.json`（只有专属精选卡字段，体积/解码都远小于全量），
+    ///    立即把首屏卡片播种上屏；
+    /// 2. 再读全量文件补齐「新发现」/专辑分区，最后才置 `cachePreloadFinished`。
+    /// 首帧不得调用同步 Data/JSON 路径；QoS 用 userInitiated，utility 队列在冷启动
+    /// 会被插件激活等工作饿死。
     static func preload() {
         let shouldStart = lock.withLock { () -> Bool in
             guard !preloadStarted, memory == nil else { return false }
@@ -98,21 +125,122 @@ enum HomeFeatureCache {
             return true
         }
         guard shouldStart else { return }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let loaded = readOnce()
-            let count = loaded.count
-            Task { @MainActor in
-                DiagFlags.mark("home.cache.preload snapshots=\(count)")
-                AggregateHomeModel.shared.cachePreloadDidFinish()
+        let preloadBegan = DispatchTime.now()
+        DiagFlags.mark("home.cold.cache.start")
+        preloadQueue.async {
+            // ── 第一段：专属精选卡快速通道 ──────────────────────────────
+            let featuredBegan = DispatchTime.now()
+            let featured = decodeSnapshots(at: featuredFile)
+            let featuredMs = HomeFeatureCache.elapsedMilliseconds(since: featuredBegan)
+            let hasFeaturedSidecar = !featured.snapshots.isEmpty
+            if hasFeaturedSidecar {
+                lock.withLock {
+                    var merged = memory ?? [:]
+                    for (cacheKey, value) in featured.snapshots {
+                        if let existing = merged[cacheKey], existing.savedAt > value.savedAt { continue }
+                        merged[cacheKey] = value
+                    }
+                    memory = merged
+                }
+                DiagFlags.mark("home.cold.cache.featured ms=\(featuredMs) bytes=\(featured.bytes) snapshots=\(featured.snapshots.count)")
+                // 网络/解码都放到后台队列里提前启动，主线程还在首帧布局时封面已开始解。
+                prefetchFeaturedCovers(from: featured.snapshots)
+                publishPreload(featuredOnly: true, count: featured.snapshots.count,
+                               preloadBegan: preloadBegan, stageMs: featuredMs)
+            } else {
+                DiagFlags.mark("home.cold.cache.featured miss ms=\(featuredMs) bytes=\(featured.bytes)")
+            }
+
+            // ── 第二段：全量快照补齐其余分区 ────────────────────────────
+            let fullBegan = DispatchTime.now()
+            let full = decodeSnapshots(at: file)
+            let fullMs = HomeFeatureCache.elapsedMilliseconds(since: fullBegan)
+            if !full.snapshots.isEmpty {
+                lock.withLock {
+                    var merged = memory ?? [:]
+                    for (cacheKey, value) in full.snapshots {
+                        if let existing = merged[cacheKey] {
+                            let fillsMissing = (existing.discover == nil && value.discover != nil)
+                                || (existing.albums == nil && value.albums != nil)
+                            if !fillsMissing && value.savedAt < existing.savedAt { continue }
+                        }
+                        merged[cacheKey] = value
+                    }
+                    memory = merged
+                }
+                if !hasFeaturedSidecar {
+                    // 没有快速通道文件时，用全量里已解出的精选字段先预热封面。
+                    prefetchFeaturedCovers(from: full.snapshots)
+                }
+                DiagFlags.mark("home.cold.cache.full ms=\(fullMs) bytes=\(full.bytes) snapshots=\(full.snapshots.count)")
+            } else {
+                lock.withLock { if memory == nil { memory = [:] } }
+                DiagFlags.mark("home.cold.cache.full miss ms=\(fullMs) bytes=\(full.bytes)")
+            }
+            // 旧版本没有 home-featured-cache.json：本次全量解码完成后在后台补写，
+            // 下一次冷启动就能走第一段快速通道。
+            if !full.snapshots.isEmpty, !hasFeaturedSidecar || full.snapshots.count != featured.snapshots.count {
+                writeFeaturedSidecar(full.snapshots)
+            }
+            publishPreload(featuredOnly: false, count: full.snapshots.count,
+                           preloadBegan: preloadBegan, stageMs: fullMs)
+        }
+    }
+
+    private static func publishPreload(featuredOnly: Bool, count: Int,
+                                       preloadBegan: DispatchTime, stageMs: Int) {
+        let queuedAt = DispatchTime.now()
+        Task { @MainActor in
+            let hopMs = HomeFeatureCache.elapsedMilliseconds(since: queuedAt)
+            let totalMs = HomeFeatureCache.elapsedMilliseconds(since: preloadBegan)
+            DiagFlags.mark("home.cold.cache.mainHop featuredOnly=\(featuredOnly) delay=\(hopMs)ms total=\(totalMs)ms snapshots=\(count)")
+            AggregateHomeModel.shared.cachePreloadDidFinish(featuredOnly: featuredOnly)
+        }
+    }
+
+    /// 在后台队列里把首屏前几张精选封面提前送进 ImageCache（urgent 优先级）。
+    /// 这样主线程播种卡片时，ImageCache 内存里大概率已有解码结果；即使没有，
+    /// urgent 请求也会排在装饰性封面墙（deferred）前面。
+    private static func prefetchFeaturedCovers(from snapshots: [String: CachedHomeFeatureSnapshot]) {
+        var urls: [URL] = []
+        var seen = Set<String>()
+        func append(_ url: URL?) {
+            guard let url, urls.count < 4, seen.insert(url.absoluteString).inserted else { return }
+            urls.append(url)
+        }
+        let ordered = snapshots.values.sorted { $0.savedAt > $1.savedAt }
+        for snapshot in ordered {
+            append(snapshot.daily.first?.album.picUrl?.resizedImageURL(512))
+            for radar in snapshot.radars.prefix(2) {
+                append(radar.coverURL?.resizedImageURL(512))
+            }
+            for slot in snapshot.playlists.keys.sorted() {
+                append(snapshot.playlists[slot]?.first?.coverURL?.resizedImageURL(512))
+            }
+            if urls.count >= 4 { break }
+        }
+        guard !urls.isEmpty else { return }
+        Task.detached(priority: .userInitiated) {
+            for url in urls {
+                let began = DispatchTime.now()
+                let image = await ImageCache.shared.image(for: url, priority: .urgent)
+                DiagFlags.firstRequest(source: "冷启动精选封面",
+                                       detail: "预取成功=\(image != nil) 耗时=\(HomeFeatureCache.elapsedMilliseconds(since: began))ms host=\(url.host ?? "-")")
             }
         }
     }
 
+    private static func writeFeaturedSidecar(_ snapshots: [String: CachedHomeFeatureSnapshot]) {
+        let sidecar = snapshots.mapValues { $0.featuredOnly }
+        guard let data = try? JSONEncoder().encode(sidecar) else { return }
+        try? FileManager.default.createDirectory(
+            at: featuredFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? data.write(to: featuredFile, options: .atomic)
+    }
+
     private static func readOnce() -> [String: CachedHomeFeatureSnapshot] {
         if let existing = lock.withLock({ memory }) { return existing }
-        let decoded = (try? Data(contentsOf: file)).flatMap {
-            try? JSONDecoder().decode([String: CachedHomeFeatureSnapshot].self, from: $0)
-        } ?? [:]
+        let decoded = decodeSnapshots(at: file).snapshots
         return lock.withLock {
             if let existing = memory { return existing }
             memory = decoded
@@ -246,6 +374,9 @@ enum HomeFeatureCache {
             at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(all) {
             try? data.write(to: file, options: .atomic)
+        }
+        if let featuredData = try? JSONEncoder().encode(all.mapValues { $0.featuredOnly }) {
+            try? featuredData.write(to: featuredFile, options: .atomic)
         }
         let needsAnother: Bool = lock.withLock {
             guard !pendingBatch.isEmpty, !flushScheduled else { return false }
