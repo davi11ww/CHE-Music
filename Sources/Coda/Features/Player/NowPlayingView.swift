@@ -339,11 +339,11 @@ struct NowPlayingView: View {
         // mounted; without the scene gate this second full-screen Metal view
         // kept drawing at 30 fps while the app was in the background.
         #if os(iOS)
-        let backdropPlaying = player.isPlaying && scenePhase != .background && !immersive && !ktvDisplay
+        let backdropPlaying = player.isPlaying && player.showNowPlaying && scenePhase != .background && !immersive && !ktvDisplay
         // Let the renderer's pause-relax exhale finish only while this is the
         // visible foreground lyrics page; other hidden/background states stop
         // the backdrop timer immediately (zero per-frame wakeups).
-        let backdropSettleOnPause = scenePhase != .background && !immersive && !ktvDisplay
+        let backdropSettleOnPause = player.showNowPlaying && scenePhase != .background && !immersive && !ktvDisplay
         // iOS uses the on-demand wrapper so the backdrop's 30 fps cadence is
         // driven by a main-run-loop Timer instead of a second MTKView/CADisplayLink
         // declaring 30 fps to Core Animation's refresh arbitration. Same
@@ -352,12 +352,12 @@ struct NowPlayingView: View {
         if let artworkImage {
             backdropArtwork = LyricFluidBackdropView(
                 artwork: artworkImage, configuration: backdropConfiguration,
-                isPlaying: backdropPlaying, foreground: scenePhase != .background,
+                isPlaying: backdropPlaying, foreground: player.showNowPlaying && scenePhase != .background,
                 fallbackColors: colors, settleOnPause: backdropSettleOnPause)
         } else {
             backdropArtwork = LyricFluidBackdropView(
                 artwork: nil, configuration: backdropConfiguration,
-                isPlaying: backdropPlaying, foreground: scenePhase != .background,
+                isPlaying: backdropPlaying, foreground: player.showNowPlaying && scenePhase != .background,
                 fallbackColors: colors, settleOnPause: backdropSettleOnPause)
         }
         #else
@@ -378,7 +378,7 @@ struct NowPlayingView: View {
         // 播放页都不会卸载极光，层内只冻结不隐藏（见
         // LyricFluidBackdropView / KTVFluidBackdrop）。
         #if os(iOS)
-        let auroraEnabled = settings.auroraBackdropEnabled
+        let auroraEnabled = true // 冻结规格：无背景切换入口，极光常驻
         #else
         let auroraEnabled = true
         #endif
@@ -389,6 +389,21 @@ struct NowPlayingView: View {
                 NowPlayingFallbackGradient(colors: colors).opacity(0.88)
             } else {
                 ZStack {
+                    // 小尺寸静态封面只栅格化一次，放大后作为真正的模糊封面
+                    // 兜底；极光开启时它只提供底色，关闭时仍清晰可辨，绝不黑屏。
+                    if let artworkImage {
+                        Image(platformImage: artworkImage)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(width: 160, height: 160)
+                            .clipped()
+                            .blur(radius: 18)
+                            .drawingGroup()
+                            .scaleEffect(max(size.width, size.height) / 144)
+                            .frame(width: size.width, height: size.height)
+                            .opacity(auroraEnabled ? 0.30 : 0.68)
+                            .allowsHitTesting(false)
+                    }
                     NowPlayingFallbackGradient(colors: colors)
                         .opacity(auroraEnabled ? 0.38 : 0.88)
                     if auroraEnabled {
@@ -464,7 +479,7 @@ struct NowPlayingView: View {
                 //    scenePhase：进 app 切换器只冻结（foreground=false），
                 //    极光不消失、快照不黑。
                 Group {
-                    if settings.auroraBackdropEnabled {
+                    if true { // 极光常驻，无切换入口
                         KTVFluidBackdrop(
                             colors: colors,
                             artworkKey: currentArtworkURL?.absoluteString,
@@ -478,7 +493,7 @@ struct NowPlayingView: View {
                     }
                 }
                 .animation(reducePlayerMotion ? nil : .easeInOut(duration: 0.45),
-                           value: settings.auroraBackdropEnabled)
+                           value: true)
                 // 2) Blurred picture continuation on top at partial opacity so
                 //    the fluid glow shows through and the page reads as one
                 //    moving colour wash instead of a flat blur.
@@ -2534,9 +2549,6 @@ private struct NowPlayingTrackInfoRow: View {
             } else if actionsOnly {
                 if let track = player.currentTrack {
                     HStack {
-                        #if os(iOS)
-                        NowPlayingAuroraButton()
-                        #endif
                         favoriteButton(for: track)
                         Spacer()
                         NowPlayingTrackMoreMenu(track: track, onOpenDestination: onOpenDestination)
@@ -2550,9 +2562,6 @@ private struct NowPlayingTrackInfoRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
 
                     if showsActions, let track = player.currentTrack {
-                        #if os(iOS)
-                        NowPlayingAuroraButton()
-                        #endif
                         favoriteButton(for: track)
                         if !movesMoreToDeviceRow || showsMoreBesideFavorite {
                             NowPlayingTrackMoreMenu(track: track, onOpenDestination: onOpenDestination)
@@ -2604,41 +2613,6 @@ private struct NowPlayingTrackInfoRow: View {
         .accessibilityIdentifier("iPadAddToPlaylistButton")
     }
 }
-
-#if os(iOS)
-/// 播放页背景极光开关（真实生效）：关闭后播放页的极光/流体律动层不再挂载，
-/// 只保留模糊封面与封面色渐变兜底（绝不黑底）；再开即恢复。状态持久化于
-/// `SettingsManager.auroraBackdropEnabled`，默认开启。挂在曲目信息行右侧、
-/// 收藏与更多按钮之前，位于播放页顶部信息区，不被歌词层/背景/底栏遮挡。
-private struct NowPlayingAuroraButton: View {
-    @ObservedObject private var settings = SettingsManager.shared
-
-    var body: some View {
-        Button {
-            withAnimation(.easeInOut(duration: 0.45)) {
-                settings.auroraBackdropEnabled.toggle()
-            }
-        } label: {
-            Image(systemName: settings.auroraBackdropEnabled ? "sparkles" : "sparkle")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.white.opacity(settings.auroraBackdropEnabled ? 1 : 0.72))
-                .frame(width: 34, height: 34)
-                .background {
-                    Circle().fill(.white.opacity(settings.auroraBackdropEnabled ? 0.18 : 0.08))
-                }
-                .contentShape(Circle())
-                .frame(width: 44, height: 44)
-                .contentShape(Circle())
-        }
-        .buttonStyle(.pressable)
-        .accessibilityLabel("背景极光")
-        .accessibilityValue(settings.auroraBackdropEnabled ? "已开启" : "已关闭")
-        .accessibilityHint("关闭后播放页背景只保留模糊封面与封面色渐变")
-        .accessibilityAddTraits(settings.auroraBackdropEnabled ? [.isSelected] : [])
-        .accessibilityIdentifier("nowPlayingAuroraToggle")
-    }
-}
-#endif
 
 struct NowPlayingTrackMoreMenu: View {
     @EnvironmentObject private var player: PlayerService

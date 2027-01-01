@@ -163,13 +163,22 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         // 缓存 home：实时账号/插件就绪前只展示快照，不发请求、不占全局名额。
         guard isLiveBrowsingHome else { return }
         DiagFlags.mark("home.load 开始 \(provider.rawValue) force=\(force) picksOnly=\(forPicks) phase=\(phase.rawValue)")
-        // 全局加载预算（1 平台 + 冷却，与音乐库/收藏共用）。
-        // 22s 闸门内硬超时：即使某模块插件调用忽略取消，也不能永久占住
-        // 全局唯一加载名额让所有平台一直转菊花。
+        // featured 首卡阶段不再进入整段全局单槽；平台间由 runWave
+        // 有界并行，平台内 freshness gate 负责请求去重。
+        // tail / full 仍使用原 22s 全局闸门：即使某模块插件调用忽略取消，
+        // 也不能永久占住非首屏全局唯一加载名额让所有平台一直转菊花。
         let label = phase == .tail ? "首页补齐:\(provider.rawValue)" : "首页:\(provider.rawValue)"
-        await PlatformLoadGate.shared.withSlot(timeout: 22, label: label) {
-            guard !Task.isCancelled else { return }
+        if phase == .featured {
+            // 首卡网络不能再被“整段 load 的全局单槽”串行化。平台间由
+            // runWave 做最多 3 路有界并行，平台内仍由 daily/discovery/radar
+            // freshness gate 去重；响应转换与主线程发布继续走 ArrivalBudget。
+            // tail / 音乐库 / 收藏仍使用原全局闸门，不放大非首屏资源占用。
             await self.loadUngated(force: force, picksOnly: forPicks, phase: phase)
+        } else {
+            await PlatformLoadGate.shared.withSlot(timeout: 22, label: label) {
+                guard !Task.isCancelled else { return }
+                await self.loadUngated(force: force, picksOnly: forPicks, phase: phase)
+            }
         }
     }
 
@@ -528,9 +537,10 @@ final class AggregateHomeModel: ObservableObject {
     private var didLogAllFeatureCards = false
 
     private init() {
-        // 冷启动首帧：同步读有界快照并立刻 sync() 播种，首页 body 第一次
-        // 求值时 homes 里已经是上次的真卡片，不再先画空页/占位等异步预加载。
-        HomeFeatureCache.loadSynchronouslyIfNeeded()
+        // 首帧只做内存状态建立。磁盘属性读取、Data(contentsOf:) 和 JSON
+        // 解码全部在 userInitiated 后台预载；首帧先显示既有骨架/空态，
+        // cachePreloadDidFinish() 到位后播种上次的真实缓存卡片。
+        HomeFeatureCache.preload()
         sync()
         // A card may borrow its cover from the account's playlists, which arrive after the page.
         libraryObservation = AggregateMode.shared.$libraries.dropFirst()
@@ -733,10 +743,38 @@ final class AggregateHomeModel: ObservableObject {
         }
     }
 
-    /// 一平台接一平台顺序跑（全局预算在 PlatformLoadGate 里照旧收口），
-    /// 每平台整体超时 40s，与旧实现一致；循环内检查取消，取消即停。
+    /// 首卡按平台有界并行：网络等待不再一个平台挡住另一个平台；
+    /// 每个平台仍有 40s 隔离超时，tail 继续逐平台走原全局预算。
+    /// 不在主线程做批量解码/发布，谁先返回谁先通过既有合并路径上屏。
     private func runWave(_ homes: [AggregateProviderHome], phase: AggregateHomeLoadPhase,
                          forPicks: Bool, force: Bool) async {
+        if phase == .featured, homes.count > 1 {
+            var nextIndex = 0
+            await withTaskGroup(of: Void.self) { group in
+                for home in homes.prefix(3) {
+                    nextIndex += 1
+                    group.addTask { @MainActor in
+                        guard !Task.isCancelled else { return }
+                        await PlatformTimeout.run(seconds: 40, label: "\(home.provider.rawValue) 首页:\(phase.rawValue)") {
+                            await home.load(force: force, forPicks: forPicks, phase: phase)
+                        }
+                    }
+                }
+                while await group.next() != nil {
+                    guard !Task.isCancelled else { group.cancelAll(); break }
+                    guard nextIndex < homes.count else { continue }
+                    let home = homes[nextIndex]
+                    nextIndex += 1
+                    group.addTask { @MainActor in
+                        guard !Task.isCancelled else { return }
+                        await PlatformTimeout.run(seconds: 40, label: "\(home.provider.rawValue) 首页:\(phase.rawValue)") {
+                            await home.load(force: force, forPicks: forPicks, phase: phase)
+                        }
+                    }
+                }
+            }
+            return
+        }
         for home in homes {
             guard !Task.isCancelled else { return }
             await PlatformTimeout.run(seconds: 40, label: "\(home.provider.rawValue) 首页:\(phase.rawValue)") {

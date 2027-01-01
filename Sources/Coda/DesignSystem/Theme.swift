@@ -354,6 +354,27 @@ extension View {
         modifier(CompatibleGlassSurface(shape: shape, interactive: interactive, clear: true))
     }
 
+    /// One glass surface only. Unlike `compatGlass`, the compatibility branch
+    /// does not add a second translucent fill, stroke or shadow. Use this for
+    /// AM translation / Sing controls and compact action capsules where the
+    /// icon is placed directly on the material.
+    @ViewBuilder
+    func compatSingleGlass(interactive: Bool = false, in shape: some Shape) -> some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            if interactive {
+                glassEffect(.regular.interactive(), in: shape)
+            } else {
+                glassEffect(.regular, in: shape)
+            }
+        } else {
+            background { shape.fill(.ultraThinMaterial) }
+        }
+        #else
+        background { shape.fill(.ultraThinMaterial) }
+        #endif
+    }
+
     /// Associates a glass control with a morphing identity on OS 26+.
     @ViewBuilder
     func compatGlassEffectID<ID: Hashable & Sendable>(_ id: ID, in namespace: Namespace.ID) -> some View {

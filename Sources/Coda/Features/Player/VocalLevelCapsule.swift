@@ -168,7 +168,7 @@ struct AMVocalCapsuleFace: View {
     let height: CGFloat
     let isAdjusting: Bool
     let glyphSize: CGFloat
-    var fillOpacity: Double = 0.94
+    var fillOpacity: Double = 0.30
     var glyphColor: Color? = nil
 
     private var clampedLevel: CGFloat {
@@ -184,7 +184,7 @@ struct AMVocalCapsuleFace: View {
                 .frame(maxWidth: .infinity, alignment: .bottom)
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                AMSingGlyph(color: glyphColor ?? .black.opacity(isAdjusting ? 0.82 : 0.68))
+                AMSingGlyph(color: glyphColor ?? .white.opacity(isAdjusting ? 1 : 0.86))
                     .frame(width: glyphSize, height: glyphSize)
                     .scaleEffect(isAdjusting ? 1.14 : 1, anchor: .bottom)
             }
@@ -203,10 +203,6 @@ struct AMVocalCapsuleFace: View {
                 Capsule()
                     .fill(.white)
                     .frame(width: width * 0.66, height: 7)
-                    .overlay {
-                        Capsule().strokeBorder(.black.opacity(0.14 * handleOpacity), lineWidth: 0.5)
-                    }
-                    .shadow(color: .white.opacity(0.55 * handleOpacity), radius: 6)
                     .scaleEffect(0.72 + 0.28 * handleOpacity)
                     .opacity(handleOpacity)
                     .position(x: g.size.width / 2, y: y)
@@ -218,7 +214,7 @@ struct AMVocalCapsuleFace: View {
         .clipShape(Capsule())
         // 单层原生液态玻璃：玻璃层由 compatGlass 提供（iOS 26 原生 glassEffect、
         // 旧系统同一 LegacyGlassSurface 回退），不再自绘半透明白底 + 手动描边。
-        .compatGlass(in: Capsule())
+        .compatSingleGlass(in: Capsule())
         .accessibilityHidden(true)
     }
 }
@@ -373,27 +369,21 @@ struct AMVocalControlFace: View, Animatable {
         let handleOpacity = adjust * edgeVisibility
 
         ZStack(alignment: .bottom) {
-            // Bottom-up opaque fill; clipped by the outer capsule silhouette.
+            // 底部高度仍表示真实 vocalLevel，但使用低不透明度的功能填充，
+            // 不再把整条胶囊铺成实白底；玻璃本体只有 compatSingleGlass 一层。
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
                 Rectangle()
-                    .fill(.white.opacity(0.94 * open))
+                    .fill(.white.opacity((0.30 + 0.12 * adjust) * open))
                     .frame(width: width, height: max(0, fillHeight))
             }
             .frame(width: width, height: height, alignment: .bottom)
 
-            // Closed: white mic on the glass square. Open: dark mic near the
-            // bottom over the white fill. Crossfade continuously with `open`.
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
-                ZStack {
-                    AMSingGlyph(color: .white.opacity(isSingingActive ? 1 : 0.92))
-                        .opacity(1 - open)
-                    AMSingGlyph(color: .black.opacity(0.68 + 0.14 * adjust))
-                        .opacity(open)
-                }
-                .frame(width: glyphSize, height: glyphSize)
-                .scaleEffect(glyphScale, anchor: .bottom)
+                AMSingGlyph(color: .white.opacity(isSingingActive ? 1 : 0.88))
+                    .frame(width: glyphSize, height: glyphSize)
+                    .scaleEffect(glyphScale, anchor: .bottom)
             }
             .padding(.bottom, glyphBottom)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -405,10 +395,6 @@ struct AMVocalControlFace: View, Animatable {
                 Capsule()
                     .fill(.white)
                     .frame(width: width * 0.66, height: 7)
-                    .overlay {
-                        Capsule().strokeBorder(.black.opacity(0.14 * handleOpacity), lineWidth: 0.5)
-                    }
-                    .shadow(color: .white.opacity(0.55 * handleOpacity), radius: 6)
                     .scaleEffect(0.72 + 0.28 * handleOpacity)
                     .opacity(handleOpacity)
                     .position(x: g.size.width / 2, y: y)
@@ -421,7 +407,7 @@ struct AMVocalControlFace: View, Animatable {
         // 单层原生液态玻璃胶囊：玻璃层由 compatGlass 提供（iOS 26 原生 glassEffect、
         // 旧系统同一 LegacyGlassSurface 回退），不再自绘半透明白底 + 手动描边叠层；
         // 人声填充、话筒与拖拽把手是玻璃层之上的真实功能内容，不是仿玻璃层。
-        .compatGlass(in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .compatSingleGlass(in: RoundedRectangle(cornerRadius: radius, style: .continuous))
         .accessibilityHidden(true)
 
     }
@@ -523,14 +509,9 @@ struct LyricsVocalControl: View {
                            adjustAmount: isAdjusting ? 1 : 0,
                            level: level,
                            isSingingActive: isSingingActive)
-            // 长按放大：手指按住闭合话筒时平滑放大到 1.12，松手/取消按既有
-            // spring 回弹；识别为长按（或竖拖进入调节）后由 isAdjusting 的
-            // 1.06 放大接管（同一 scaleEffect 状态切换，无第二个动画源）。
-            // 纯视觉 scaleEffect，不改手势判定路径：命中框仍是下方未缩放的
-            // 44pt frame + UIKit 触摸面，点击仍走 toggleOpen。拖拽不误触：
-            // 位移越过 tapSlop（movedTooFar，如被忽略的横滑）或本次触摸被
-            // 抑制（touchSuppressed）即退出 1.12，不会拖着放大态误判为长按。
-            .scaleEffect(isAdjusting ? 1.06
+            // 闭合按下与长按/展开拖动共用同一弹簧和同一 scaleEffect。
+            // 展开态也从几乎不可见的 1.06 提高到 1.12；不新增手势或 Timer。
+            .scaleEffect(isAdjusting ? 1.12
                          : (pressActive && !isOpen && !movedTooFar && !touchSuppressed ? 1.12 : 1),
                          anchor: .bottom)
             // Closed: 44pt hit target. Open: 96pt layout height anchored at
@@ -604,7 +585,7 @@ struct LyricsVocalControl: View {
         // A fresh touch-down always starts clean: suppression only ever
         // applies to the remainder of the touch that was cancelled.
         touchSuppressed = false
-        pressActive = true
+        withAnimation(interactionAnimation) { pressActive = true }
         longPressFired = false
         movedTooFar = false
         hapticFired = false
@@ -723,12 +704,14 @@ struct LyricsVocalControl: View {
 
     private func finishPress() {
         let wasAdjusting = isAdjusting
-        pressActive = false
+        withAnimation(interactionAnimation) {
+            pressActive = false
+            if wasAdjusting { isAdjusting = false }
+        }
         longPressFired = false
         movedTooFar = false
         hapticFired = false
         if wasAdjusting {
-            withAnimation(interactionAnimation) { isAdjusting = false }
             onAdjustingChange(false)
         }
     }

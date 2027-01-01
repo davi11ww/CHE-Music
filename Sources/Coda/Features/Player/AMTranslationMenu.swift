@@ -62,14 +62,10 @@ struct AMTranslationMenu: View {
         .frame(width: Self.width)
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .background {
-            // 单层原生液态玻璃：与 compatGlass 路径一致（iOS 26 原生 glassEffect、
-            // 旧系统 LegacyGlassSurface 回退），不再手工叠 ultraThinMaterial +
-            // 黑色面板 + 描边仿玻璃。阴影只留一层用于浮层分离。
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(.clear)
-                .compatGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .compatSingleGlass(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
-        .shadow(color: .black.opacity(0.34), radius: 18, x: 0, y: 8)
         .environment(\.colorScheme, .dark)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("lyricsTranslationMenu")
@@ -202,7 +198,7 @@ struct AMTranslationControl: View {
                 // 单层原生液态玻璃（iOS 26 glassEffect / 旧系统回退），
                 // 不再自绘实心白圆叠层；开/关由字形明暗区分。
                 Color.clear
-                    .compatGlass(interactive: true, in: Circle())
+                    .compatSingleGlass(interactive: true, in: Circle())
                 AMTranslationGlyph(
                     ink: translationOn ? .white : .white.opacity(0.72))
                     .frame(width: 24, height: 24)

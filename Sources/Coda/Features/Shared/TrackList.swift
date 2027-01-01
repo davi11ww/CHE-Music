@@ -122,7 +122,7 @@ struct TrackRow: View {
     @Environment(\.denseTrackRows) private var denseRows
     @Environment(\.trackVersions) private var trackVersions
     @Environment(\.showsTrackPlatformMarks) private var showsPlatformMarks
-    @ScaledMetric(relativeTo: .body) private var compactAlbumRowHeight: CGFloat = 50
+    @ScaledMetric(relativeTo: .body) private var compactAlbumRowHeight: CGFloat = 56
     // Native cells retain this view graph when rebound to another song. Scope
     // transient state and asynchronous completions to the song they belong to.
     @State private var hoveredTrackID: Int?
@@ -390,7 +390,7 @@ struct TrackRow: View {
     private var artistLinks: some View {
         #if os(iOS)
         Text(track.artistNames)
-            .font(Theme.Typography.secondary)
+            .font(style == .albumTrack ? .system(size: 14) : Theme.Typography.secondary)
             .foregroundStyle(.secondary)
             .lineLimit(1)
         #else
@@ -460,7 +460,7 @@ struct TrackRow: View {
                 .buttonStyle(.pressable)
             } else {
                 Text(String(index))
-                    .font(.system(size: 12).monospacedDigit())
+                    .font(.system(size: style == .albumTrack ? 16 : 12).monospacedDigit())
                     .foregroundStyle(highlightsTopRanks && index <= 3 ? AnyShapeStyle(Color.red) : (style == .likedMusic || style == .albumTrack ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary)))
             }
         }
@@ -469,7 +469,7 @@ struct TrackRow: View {
 
     private var songTitle: Text {
         let title = Text(track.name)
-            .font(Theme.Typography.trackTitle)
+            .font(style == .albumTrack ? Theme.Typography.body : Theme.Typography.trackTitle)
             .foregroundColor(isCurrent ? (!isCompact && style == .likedMusic ? Theme.LikedMusic.accent(colorScheme) : Theme.accent) : .primary)
         guard let subtitle = track.subtitle, !subtitle.isEmpty, !isCompact else { return title }
         // One text run truncates once, after giving the main title its full width.
@@ -486,9 +486,9 @@ struct TrackRow: View {
                     contextMenuItems
                 } label: {
                     Image(systemName: "ellipsis")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -672,10 +672,10 @@ struct TrackRow: View {
 private struct ExplicitTrackBadge: View {
     var body: some View {
         Text("E")
-            .font(.system(size: 9, weight: .bold))
+            .font(.system(size: 8, weight: .bold))
             .foregroundStyle(.secondary)
-            .frame(width: 15, height: 15)
-            .background(Color.secondary.opacity(0.16), in: RoundedRectangle(cornerRadius: 3, style: .continuous))
+            .frame(width: 10, height: 11)
+            .background(Color.secondary.opacity(0.18), in: RoundedRectangle(cornerRadius: 2, style: .continuous))
             .accessibilityLabel("显式内容")
     }
 }

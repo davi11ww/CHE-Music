@@ -104,22 +104,38 @@ struct AlbumDetailView: View {
                 AlbumQualityDetailSheet(snapshot: quality)
             }
         }
-        .musicLibraryArtworkBackground(album?.picUrl, enabled: !usesDynamicHero)
+        .musicLibraryArtworkBackground(album?.picUrl, enabled: !usesFullBleedHero)
         .background {
-            if usesDynamicHero { Color.black.ignoresSafeArea() }
+            if usesFullBleedHero { Color.black.ignoresSafeArea() }
         }
-        .preference(key: AppPageBackgroundKey.self, value: usesDynamicHero ? Color.black : nil)
-        .preference(key: AppPageBleedKey.self, value: usesDynamicHero)
-        .environment(\.colorScheme, usesDynamicHero ? .dark : colorScheme)
+        .preference(key: AppPageBackgroundKey.self, value: usesFullBleedHero ? Color.black : nil)
+        .preference(key: AppPageBleedKey.self, value: usesFullBleedHero)
+        .environment(\.colorScheme, usesFullBleedHero ? .dark : colorScheme)
         .musicLibraryNavigationTitle(album.map(displayName) ?? String(localized: "专辑"), enabled: true)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
             if let album {
+                #if os(iOS)
+                if #available(iOS 26.0, *) {
+                    // iOS 26 让系统 ToolbarItemGroup 提供唯一的共享玻璃背景。
+                    // 旧实现又在这个系统容器里放了一只 compatGlass 胶囊，
+                    // ShareLink / Menu 也按工具栏控件渲染，实际会出现多层。
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        albumShareControl(album)
+                        albumMoreControl(album)
+                    }
+                } else {
+                    ToolbarItem(placement: .primaryAction) {
+                        albumTopCapsule(album)
+                    }
+                }
+                #else
                 ToolbarItem(placement: .primaryAction) {
                     albumTopCapsule(album)
                 }
+                #endif
             }
             if errorMessage != nil, downloads.network.connected, album != nil || savedCollectionID != nil {
                 ToolbarItem(placement: .primaryAction) {
@@ -153,7 +169,11 @@ struct AlbumDetailView: View {
         return name.isEmpty ? album.name : name
     }
 
-    private var usesDynamicHero: Bool { isCompact && motionArtworkURL != nil }
+    /// 冻结规格：有动态封面才全幅；无动态封面时静态封面框起来呈现，
+    /// 不冒充全幅。单一状态源只看 motionArtworkURL。
+    private var usesFullBleedHero: Bool {
+        isCompact && motionArtworkURL != nil
+    }
 
     private var isCollected: Bool {
         guard provider == account.provider else { return AggregateCollections.shared.isCollected(album: albumID) }
@@ -275,6 +295,14 @@ struct AlbumDetailView: View {
                     albumActionRow(album)
                     if let description {
                         descriptionSection(description.text, source: description.source)
+                    } else {
+                        // 冻结规格：介绍无数据占位保留，不整块消失。
+                        Text("专辑介绍暂无")
+                            .font(.system(size: 17, weight: .regular))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .padding(.horizontal, contentInset)
+                            .padding(.top, 18)
                     }
                     if !tracks.isEmpty {
                         albumTrackSection(album)
@@ -290,7 +318,7 @@ struct AlbumDetailView: View {
             }
             #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
-            .modifier(AlbumScrollTopBleed(enabled: usesDynamicHero))
+            .modifier(AlbumScrollTopBleed(enabled: usesFullBleedHero))
             #endif
             .onScrollGeometryChange(for: CGFloat.self) { geometry in
                 geometry.contentOffset.y + geometry.contentInsets.top
@@ -306,7 +334,7 @@ struct AlbumDetailView: View {
     @ViewBuilder
     private func albumHero(_ album: AlbumDetail, coverSide: CGFloat, columnWidth: CGFloat) -> some View {
         let progress = min(max(coverScrollProgress, 0), 1)
-        if usesDynamicHero {
+        if usesFullBleedHero {
             // AM: dynamic artwork bleeds to the very top (under status bar),
             // title/artist sit over its dissolving bottom edge into black.
             ZStack(alignment: .bottom) {
@@ -340,47 +368,38 @@ struct AlbumDetailView: View {
 
     @ViewBuilder
     private func albumTitleBlock(_ album: AlbumDetail, overArtwork: Bool) -> some View {
-        VStack(spacing: 4) {
-            // 标题字号按 AM 专辑页实测：手机 22pt bold、宽屏/平板 26pt。
-            // 标题不带 Explicit 后缀（见 displayName），显式标记在曲目行 E 标上。
+        VStack(alignment: (overArtwork || isCompact) ? .center : .leading, spacing: overArtwork ? 2 : 6) {
+            // 图1为 3× 截图：标题字形约 50px、艺人约 45px。这里采用
+            // 24pt Bold / 22pt Regular 的候选映射；最终文字基线仍需真机复核。
             Text(displayName(album))
-                .font(.system(size: isCompact ? 22 : 26, weight: .bold))
+                .font(.system(size: overArtwork ? 24 : (isCompact ? 22 : 26), weight: .bold))
                 .foregroundStyle(overArtwork ? Color.white : Color.primary)
-                .multilineTextAlignment(.center)
-                .lineLimit(3)
-                .minimumScaleFactor(0.7)
+                .multilineTextAlignment((overArtwork || isCompact) ? .center : .leading)
+                .lineLimit(2)
+                .minimumScaleFactor(0.85)
                 .fixedSize(horizontal: false, vertical: true)
-                .shadow(color: overArtwork ? .black.opacity(0.45) : .clear, radius: 8, y: 2)
                 .accessibilityAddTraits(.isHeader)
                 .appMainTitle()
             if let artist = album.artist, let name = cleaned(artist.name) {
-                // AM 专辑页艺人名 17pt semibold；压在动态封面上为白色，
-                // 静态封面下沿用强调色（背景随封面明暗适配，非目标版的纯黑底）。
                 Group {
                     if artist.id != 0 {
                         NavigationLink(value: Destination.artist(artist.id)) {
                             Text(name)
-                                .font(.system(size: 17, weight: .semibold))
-                                .foregroundStyle(overArtwork ? Color.white.opacity(0.92) : Theme.accent)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.8)
-                                .shadow(color: overArtwork ? .black.opacity(0.45) : .clear, radius: 6, y: 1)
                         }
-                        .buttonStyle(.plain)
                         .accessibilityLabel("查看歌手：\(name)")
                     } else {
                         Text(name)
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(overArtwork ? Color.white.opacity(0.92) : Theme.accent)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                            .shadow(color: overArtwork ? .black.opacity(0.45) : .clear, radius: 6, y: 1)
                     }
                 }
+                .font(.system(size: overArtwork ? 22 : 17, weight: .regular))
+                .foregroundStyle(overArtwork ? Color.white : Theme.accent)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
             }
+            .buttonStyle(.plain)
         }
         .padding(.horizontal, contentInset)
-        .frame(maxWidth: .infinity)
+        .frame(maxWidth: .infinity, alignment: (overArtwork || isCompact) ? .center : .leading)
     }
 
     private func topMetadata(_ album: AlbumDetail) -> String {
@@ -388,44 +407,52 @@ struct AlbumDetailView: View {
         if let genre = cleaned(album.genre) { parts.append(genre) }
         if album.publishTime > 0 {
             let date = Date(timeIntervalSince1970: TimeInterval(album.publishTime) / 1000)
-            parts.append(String(Calendar.current.component(.year, from: date)))
+            parts.append("\(Calendar.current.component(.year, from: date))年")
         }
         return parts.joined(separator: " · ")
     }
 
-    /// 流派、年份与音质徽标只占同一行（AM 实测在按钮排上方、左对齐）；
-    /// 放不下时由文本截断/缩小，不换行撑高。音质可点开详情。
+    /// 流派、年份与真实音质徽标保持同一行；紧凑全幅页照图1居中。
+    /// 不显示自加的 chevron，不补平台没有返回的字段，不换行撑高。
     @ViewBuilder
     private func metadataQualityRow(_ album: AlbumDetail) -> some View {
         let meta = topMetadata(album)
         let badges = currentQuality?.badges ?? []
-        if !meta.isEmpty || !badges.isEmpty {
-            HStack(spacing: 8) {
-                if !meta.isEmpty {
-                    Text(meta)
-                        .font(.system(size: 13, weight: .regular))
+        // 冻结规格：发布时间/音质无数据占位保留，不整块消失、不塌陷。
+        HStack(spacing: 8) {
+                Text(meta.isEmpty ? "发布时间暂无" : meta)
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .minimumScaleFactor(0.75)
                         .layoutPriority(1)
+                Text("·")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                if badges.isEmpty {
+                    Text("音质暂无")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 if let quality = currentQuality, !badges.isEmpty {
                     Button { showQualityDetails = true } label: {
                         HStack(spacing: 8) {
-                            ForEach(badges) { badge in
+                            ForEach(Array(badges.enumerated()), id: \.element.id) { index, badge in
+                                if index > 0 {
+                                    Text("·")
+                                        .font(.system(size: 14, weight: .semibold))
+                                }
                                 HStack(spacing: 3) {
                                     Image(systemName: badge.symbol)
-                                        .font(.system(size: 11, weight: .semibold))
-                                    Text(badge.title)
                                         .font(.system(size: 12, weight: .semibold))
+                                    Text(badge.title)
+                                        .font(.system(size: 14, weight: .semibold))
                                         .lineLimit(1)
                                         .minimumScaleFactor(0.75)
                                 }
                             }
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(.tertiary)
                         }
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -439,33 +466,31 @@ struct AlbumDetailView: View {
                 }
             }
             .lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: isCompact ? .center : .leading)
             .padding(.horizontal, contentInset)
-            .padding(.top, 6)
-        }
+            .padding(.top, usesFullBleedHero ? 0 : 8)
     }
 
-    /// AM 标题区下方：左侧圆形随机、中间透明玻璃播放、右侧圆形加号（真实加入/已加入状态）。
-    /// 三件直接浮在页面背景上，不垫整条背景条；尺寸按 AM 截图实测比例：圆钮 44×44、
-    /// 播放键 140×44（AM 宽键 w:h≈3.2，44 高折算）。
+    /// 图1的 3× 像素直接换算：圆钮 48×48、播放键 160×48、间距约 14。
+    /// 三个控件直接位于黑色页面背景上，不垫整条背景条。
     private func albumActionRow(_ album: AlbumDetail) -> some View {
         let songsAvailable = !displayedTracks.isEmpty
         let canCollect = provider.supports(.collectionAlbums)
-        return HStack(spacing: 10) {
+        return HStack(spacing: 14) {
             Button { shuffleAll(album) } label: {
                 Image(systemName: "shuffle")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 44, height: 44)
+                    .font(.system(size: 20, weight: .semibold))
+                    .frame(width: 48, height: 48)
             }
-            .buttonStyle(AlbumCircleActionButtonStyle(emphasized: false))
+            .buttonStyle(AlbumCircleActionButtonStyle())
             .disabled(!songsAvailable)
             .accessibilityLabel("随机播放")
             .accessibilityIdentifier("albumShuffleAll")
 
             Button { playAll(album) } label: {
                 Label("播放", systemImage: "play.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .frame(width: 140, height: 44)
+                    .font(.system(size: 17, weight: .semibold))
+                    .frame(width: 160, height: 48)
             }
             .buttonStyle(AlbumGlassPlayButtonStyle())
             .disabled(!songsAvailable)
@@ -473,10 +498,10 @@ struct AlbumDetailView: View {
 
             Button { toggleSubscribeFromPlus() } label: {
                 Image(systemName: isSubscribed ? "checkmark" : "plus")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 44, height: 44)
+                    .font(.system(size: 20, weight: .semibold))
+                    .frame(width: 48, height: 48)
             }
-            .buttonStyle(AlbumCircleActionButtonStyle(emphasized: isSubscribed))
+            .buttonStyle(AlbumCircleActionButtonStyle())
             .disabled(isSubscribing || isLoading || !canCollect)
             .accessibilityLabel(isSubscribed ? "已加入资料库，点按取消" : "加入资料库")
             .accessibilityValue(isSubscribed ? "已加入" : "未加入")
@@ -485,7 +510,7 @@ struct AlbumDetailView: View {
         .frame(maxWidth: 430)
         .frame(maxWidth: .infinity)
         .padding(.horizontal, contentInset)
-        .padding(.top, 20)
+        .padding(.top, usesFullBleedHero ? 8 : 16)
     }
 
     private func toggleSubscribeFromPlus() {
@@ -526,6 +551,7 @@ struct AlbumDetailView: View {
                     .frame(minHeight: 180)
                     .padding(.horizontal, contentInset)
             } else if !displayedTracks.isEmpty {
+                MusicLibrarySeparator(leadingInset: contentInset + 28, trailingInset: contentInset)
                 MusicTrackPanel(tracks: displayedTracks,
                                 scrollsHorizontally: false,
                                 source: .album(albumID),
@@ -545,7 +571,7 @@ struct AlbumDetailView: View {
                     .padding(.top, 2)
             }
         }
-        .padding(.top, 14)
+        .padding(.top, 18)
     }
 
     // MARK: - Album note
@@ -553,51 +579,72 @@ struct AlbumDetailView: View {
     @ViewBuilder
     private func descriptionSection(_ description: String, source: String?) -> some View {
         let needsToggle = descriptionToggleNeeded(description)
-        VStack(alignment: .leading, spacing: 6) {
-            // “专辑介绍”与“更多/收起”同一行（AM），更多在行尾。
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("专辑介绍")
-                    .font(Theme.Typography.sectionTitle.weight(.semibold))
-                    .foregroundStyle(.primary)
-                Spacer(minLength: 8)
+        // 图1没有“专辑介绍”标题或来源行：默认两行正文，更多与第二行
+        // 同基线；来源仍保留在数据模型中，但不自造一条可见来源文案。
+        VStack(alignment: .leading, spacing: 4) {
+            if descriptionExpanded {
+                Text(description)
+                    .font(.system(size: 17, weight: usesFullBleedHero ? .semibold : .regular))
+                    .foregroundStyle(.primary.opacity(0.72))
+                    .lineSpacing(0)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
                 if needsToggle {
-                    Button {
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
-                            descriptionExpanded.toggle()
-                        }
-                    } label: {
-                        Text(descriptionExpanded ? "收起" : "更多")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.accent)
-                            .frame(minHeight: 28, alignment: .trailing)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(descriptionExpanded ? "收起专辑介绍" : "展开完整专辑介绍")
-                    .accessibilityIdentifier("albumDescriptionToggle")
+                    descriptionToggleButton(expanded: true)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                 }
-            }
-            Text(description)
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(.primary.opacity(0.82))
-                .lineLimit(descriptionExpanded ? nil : 3)
-                .lineSpacing(2)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
+            } else {
+                HStack(alignment: .lastTextBaseline, spacing: 6) {
+                    Text(description)
+                        .font(.system(size: 17, weight: usesFullBleedHero ? .semibold : .regular))
+                        .foregroundStyle(.primary.opacity(0.72))
+                        .lineLimit(2)
+                        .lineSpacing(0)
+                        .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .layoutPriority(1)
+                    if needsToggle {
+                        descriptionToggleButton(expanded: false)
+                    }
+                }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: descriptionExpanded)
-            if let source {
-                Text("来源：\(source)")
-                    .font(.footnote)
-                    .foregroundStyle(.tertiary)
             }
         }
         .padding(.horizontal, contentInset)
-        .padding(.top, 14)
+        .padding(.top, 18)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: descriptionExpanded)
+    }
+
+    private func descriptionToggleButton(expanded: Bool) -> some View {
+        Button {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+                descriptionExpanded.toggle()
+            }
+        } label: {
+            Text(expanded ? "收起" : "更多")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.primary)
+                .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(expanded ? "收起专辑介绍" : "展开完整专辑介绍")
+        .accessibilityIdentifier("albumDescriptionToggle")
     }
 
     private func descriptionToggleNeeded(_ text: String) -> Bool {
-        text.count > 110 || text.filter { $0 == "\n" }.count >= 4
+        // 旧 110-character 阈值漏掉图1这种约两行、以中文为主的介绍。
+        // CJK 按约两个拉丁字符宽度计入；只是决定是否提供展开入口，
+        // 不伪造正文或音质字段。实际截断位置仍由 Text(lineLimit: 2) 决定。
+        let displayUnits = text.unicodeScalars.reduce(into: 0) { partial, scalar in
+            switch scalar.value {
+            case 0x2E80...0xA4CF, 0xAC00...0xD7AF, 0xF900...0xFAFF, 0xFE30...0xFE4F, 0xFF00...0xFF60:
+                partial += 2
+            default:
+                partial += 1
+            }
+        }
+        return displayUnits > 84 || text.filter { $0 == "\n" }.count >= 2
     }
 
     // MARK: - Release metadata
@@ -605,7 +652,16 @@ struct AlbumDetailView: View {
     @ViewBuilder
     private func releaseInfoSection(_ album: AlbumDetail) -> some View {
         let lines = releaseInfoLines(album)
-        if !lines.isEmpty {
+        if lines.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                SectionHeader(title: "发行信息")
+                Text("发布时间暂无")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, contentInset)
+            .padding(.top, 18)
+        } else {
             VStack(alignment: .leading, spacing: 8) {
                 SectionHeader(title: "发行信息")
                 VStack(alignment: .leading, spacing: 4) {
@@ -893,40 +949,48 @@ struct AlbumDetailView: View {
     }
 
     @ViewBuilder
-    private func albumTopCapsule(_ album: AlbumDetail) -> some View {
-        // 单层液态玻璃：只有胶囊本体一层玻璃，分享与更多两个图标直接压在同一层上，
-        // 中间仅一条细分隔线；图标不自带阴影/描边/第二层玻璃，并用 borderless
-        // 菜单样式禁止系统给三点再套按钮玻璃层。图标色用 .primary 随背景明暗适配
-        // （当前版静态封面非纯黑底，不照目标版写死白色）。
-        HStack(spacing: 0) {
-            ShareLink(item: albumShareText(album)) {
-                Image(systemName: "square.and.arrow.up")
-                    .font(.system(size: 15, weight: .semibold))
-                    .frame(width: 42, height: 36)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("分享专辑")
-            .accessibilityIdentifier("albumShare")
-            Rectangle()
-                .fill(Color.primary.opacity(0.22))
-                .frame(width: 0.5, height: 16)
-                .allowsHitTesting(false)
-            Menu {
-                albumMenuItems(album)
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 15, weight: .semibold))
-                    .frame(width: 42, height: 36)
-                    .contentShape(Rectangle())
-            }
-            .menuStyle(.borderlessButton)
-            .buttonStyle(.plain)
-            .accessibilityLabel("更多操作")
-            .accessibilityIdentifier("albumMoreActions")
+    private func albumShareControl(_ album: AlbumDetail) -> some View {
+        ShareLink(item: albumShareText(album)) {
+            Image(systemName: "square.and.arrow.up")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
-        .foregroundStyle(.primary)
-        .compatGlass(in: Capsule())
+        .accessibilityLabel("分享专辑")
+        .accessibilityIdentifier("albumShare")
+    }
+
+    @ViewBuilder
+    private func albumMoreControl(_ album: AlbumDetail) -> some View {
+        Menu {
+            albumMenuItems(album)
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("更多操作")
+        .accessibilityIdentifier("albumMoreActions")
+    }
+
+    @ViewBuilder
+    private func albumTopCapsule(_ album: AlbumDetail) -> some View {
+        // iOS 26 在 .toolbar 中直接使用 ToolbarItemGroup（见上），系统只生成
+        // 一个共享玻璃胶囊。这里仅是旧系统的单层材料回退，内部动作不再带
+        // 背景、描边、阴影或第二条玻璃；图1没有分隔线，因此不再自添分隔线。
+        HStack(spacing: 0) {
+            albumShareControl(album)
+            albumMoreControl(album)
+        }
+        .buttonStyle(.plain)
+        .menuStyle(.borderlessButton)
+        .foregroundStyle(.white)
+        .padding(.horizontal, 8)
+        .frame(height: 44)
+        .background { Capsule().compatSingleGlass() }
         .preparesPlatforms(of: page(album))
     }
 
@@ -981,11 +1045,8 @@ struct AlbumDetailView: View {
 
 // MARK: - Album artwork (still + optional silent motion)
 
-/// 专辑封面两种形态（照 Apple Music）：
-/// - 有动态封面：全幅 header，贴边满宽、高约宽的 1.22 倍（AM 的
-///   3:4 竖切），不框在方形卡片里，底部渐隐进封面底色再溶回页面；
-///   视频首帧就绪前静态封面同尺寸垫底，不闪黑。
-/// - 无动态封面：静态封面框起来——居中方形卡片，圆角、描边、阴影。
+/// 紧凑专辑页：静态封面始终全幅铺顶，动态视频就绪后在同一几何位置覆盖；
+/// 没有动态资源不再退回圆角卡片。宽屏/桌面仍保留既有 framed 布局。
 private struct AlbumDetailArtwork: View {
     let artworkURL: String?
     let side: CGFloat
@@ -996,11 +1057,18 @@ private struct AlbumDetailArtwork: View {
     var bleedsToTop = false
     @State private var motionReady = false
 
-    private var fullBleedHeight: CGFloat { min(columnWidth * 1.22, 540) + (bleedsToTop ? 104 : 0) }
+    /// 直接按用户提供的 1290×2796、3× AM 实机图换算：430pt 宽时，
+    /// 标题字形顶约 452pt。24/22pt 候选字体映射、行距与底部间距合计后，
+    /// 全幅 header 取约 510pt；元信息不再额外下移，按钮排仅留 8pt 间距。
+    /// 这是对本张实机图的几何标定，不冒充 Apple 官方字体度量；其它宽度平滑收缩。
+    private var fullBleedHeight: CGFloat {
+        guard bleedsToTop else { return min(columnWidth * 1.22, 540) }
+        return min(max(columnWidth + 80, 460), 560)
+    }
 
     var body: some View {
         Group {
-            if motionURL != nil {
+            if bleedsToTop || motionURL != nil {
                 fullBleed
             } else {
                 framed
@@ -1057,9 +1125,8 @@ private struct AlbumDetailArtwork: View {
     }
 }
 
-/// AM 风格透明液态玻璃播放键：字/图标直接压在单层玻璃胶囊上，不是实色大胶囊；
-/// 尺寸按 AM 截图比例取 140×44（w:h≈3.2），点按区 ≥44pt。前景用 .primary：
-/// 动态封面黑底时为白（同目标版），静态封面浅色背景时自动转深色保持可读。
+/// 图1中的 AM 播放键是实色白底黑字，不再沿用更早“透明玻璃播放键”的推测。
+/// 标签已给定 160×48 的实机换算尺寸，这里只负责颜色与轻量按压反馈。
 private struct AlbumGlassPlayButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.colorScheme) private var colorScheme
@@ -1077,12 +1144,14 @@ private struct AlbumGlassPlayButtonStyle: ButtonStyle {
 }
 
 private struct AlbumCircleActionButtonStyle: ButtonStyle {
-    let emphasized: Bool
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var colorScheme
     func makeBody(configuration: Configuration) -> some View {
+        let foreground = colorScheme == .dark ? Color.white : Theme.accent
+        let fill = colorScheme == .dark ? Color.white.opacity(0.16) : Theme.accent.opacity(0.12)
         configuration.label
-            .foregroundStyle(emphasized ? Theme.onAccent : Theme.accent)
-            .background(emphasized ? Theme.accent : Theme.accent.opacity(0.16), in: Circle())
+            .foregroundStyle(foreground)
+            .background(fill, in: Circle())
             .opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1) : 0.45)
             .scaleEffect(configuration.isPressed ? 0.96 : 1)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
