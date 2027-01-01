@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # build number = 101 + commit count (258 was the album-page build at 157 commits)
+          fetch-depth: 0 # build number = 102 + commit count (261 at 159 commits)
 
       - name: Check pinned Xcode
         run: |
@@ -48,7 +48,7 @@ jobs:
 
       - name: Build unsigned iOS IPA
         run: |
-          BUILD_NUMBER=$((101 + $(git rev-list --count HEAD)))
+          BUILD_NUMBER=$((102 + $(git rev-list --count HEAD)))
           set -o pipefail
           xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
             -configuration Release -destination 'generic/platform=iOS' \

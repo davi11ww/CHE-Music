@@ -58,6 +58,8 @@ struct Track: Codable, Hashable, Identifiable {
 
     /// The platform this song comes from.
     var provider: MusicProvider { platformSong.flatMap { MusicProvider(rawValue: $0.source.rawValue) } ?? .netease }
+    /// 仅平台真实返回 explicit=true 时标 E。
+    var isExplicit: Bool { platformSong?.isExplicit == true }
     var artistNames: String { artists.map(\.name).joined(separator: " / ") }
     var duration: TimeInterval { TimeInterval(durationMS) / 1000 }
     var subtitle: String? { transNames.first ?? alias.first }

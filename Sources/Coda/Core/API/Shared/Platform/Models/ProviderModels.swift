@@ -63,6 +63,14 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
     var qishui: QishuiTrackReference? { if case .qishui(let value) = reference { value } else { nil } }
     var bodian: BodianTrackReference? { if case .bodian(let value) = reference { value } else { nil } }
 
+    /// 平台/插件真实返回的显式内容标记；未提供时为 nil，绝不猜测。
+    var isExplicit: Bool? {
+        if case .plugin(_, let data) = reference {
+            return data[PluginModels.explicitKey]?.bool ?? data["explicit"]?.bool
+        }
+        return nil
+    }
+
     /// 跨平台唯一标识（避免网易云与 QQ 音乐歌曲 id 撞车）
     var identityKey: String {
         switch reference {

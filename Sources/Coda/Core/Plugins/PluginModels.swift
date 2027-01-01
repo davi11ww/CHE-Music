@@ -20,6 +20,7 @@ enum PluginModels {
     static let kindKey = "_kind"
     /// Lists the account cannot save to its library (generated or AI lists).
     static let fixedKey = "_fixed"
+    static let explicitKey = "_explicit"
 
     // MARK: Plugin → Coda
 
@@ -41,6 +42,9 @@ enum PluginModels {
         }
         let fee = object["fee"]?.int ?? (object["vip"]?.bool == true ? 1 : 0)
         if let kind = object["kind"]?.string, !kind.isEmpty { data[kindKey] = .string(kind) }
+        if let explicit = explicitFlag(object["explicit"]) ?? explicitFlag(data["explicit"]) ?? explicitFlag(object["contentRating"]) {
+            data[explicitKey] = .bool(explicit)
+        }
         return ProviderSong(
             id: Int(id) ?? 0, name: object["title"]?.string ?? object["name"]?.string ?? "",
             artists: artists.map(\.name).joined(separator: " / "), album: albumName,
@@ -145,6 +149,20 @@ enum PluginModels {
         return URL(string: text) ?? LXScriptRuntime.url(text)
     }
 
+    private static func explicitFlag(_ value: JSONValue?) -> Bool? {
+        switch value {
+        case .bool(let flag): return flag
+        case .number(let number): return number == 1 ? true : (number == 0 ? false : nil)
+        case .string(let raw):
+            switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "explicit", "true", "1", "yes", "e": return true
+            case "notexplicit", "cleaned", "clean", "false", "0", "no": return false
+            default: return nil
+            }
+        default: return nil
+        }
+    }
+
     private static func credits(_ value: JSONValue?) -> [(id: String?, name: String)] {
         switch value {
         case .string(let text):
@@ -174,6 +192,7 @@ enum PluginModels {
         ]
         object["artists"] = .array(song.artists.components(separatedBy: " / ").filter { !$0.isEmpty }.map { ["name": .string($0)] })
         if let cover = song.coverURL { object["coverUrl"] = .string(cover.absoluteString) }
+        if let explicit = song.isExplicit { object["explicit"] = .bool(explicit) }
         object["data"] = .object(data(of: song))
         return .object(object)
     }

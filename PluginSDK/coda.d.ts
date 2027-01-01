@@ -85,6 +85,8 @@ export interface Song {
   coverUrl?: string;
   /** 1 when the song needs a membership. */
   fee?: number;
+  /** True only when the platform really marks the track explicit; omit when unknown. */
+  explicit?: boolean;
   /** Optional kind: `'cloud'` for cloud-drive entries so their Coda id stays separate from catalog songs. */
   kind?: 'song' | 'cloud';
   /** Anything the plugin needs later; stored with the song and handed back unchanged. */

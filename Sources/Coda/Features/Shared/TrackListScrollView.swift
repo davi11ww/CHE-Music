@@ -788,18 +788,19 @@ extension View {
 
 private struct MusicLibraryArtworkBackground: ViewModifier {
     let artworkURL: String?
+    var enabled = true
 
     // Wrap the content so the artwork's light/dark verdict also sets the
     // foreground color scheme (white text on dark art, black on light art).
     // Off the phone layout, DetailArtworkBackground falls back to the plain
     // library background.
     func body(content: Content) -> some View {
-        content.modifier(DetailArtworkBackground(artworkURL: artworkURL))
+        content.modifier(DetailArtworkBackground(artworkURL: artworkURL, enabled: enabled, transparentWhenDisabled: !enabled))
     }
 }
 
 extension View {
-    func musicLibraryArtworkBackground(_ artworkURL: String?) -> some View {
-        modifier(MusicLibraryArtworkBackground(artworkURL: artworkURL))
+    func musicLibraryArtworkBackground(_ artworkURL: String?, enabled: Bool = true) -> some View {
+        modifier(MusicLibraryArtworkBackground(artworkURL: artworkURL, enabled: enabled))
     }
 }

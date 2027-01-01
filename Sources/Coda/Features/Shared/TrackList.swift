@@ -220,9 +220,14 @@ struct TrackRow: View {
             }
 
             VStack(alignment: .leading, spacing: denseRows ? Theme.Spacing.micro : Theme.Spacing.tight) {
-                songTitle
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                HStack(spacing: 5) {
+                    songTitle
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if style == .albumTrack, track.isExplicit {
+                        ExplicitTrackBadge()
+                    }
+                }
                 if showsAlbumTrackArtistLine {
                     HStack(spacing: Theme.Spacing.tight + 2) {
                         if style != .albumTrack, showsPlatformMarks {
@@ -476,13 +481,18 @@ struct TrackRow: View {
     private var likeAndDuration: some View {
         HStack(spacing: 8) {
             if style == .albumTrack {
-                if showsDuration {
-                    Text(Formatters.duration(track.duration))
-                        .font(Theme.Typography.caption.monospacedDigit())
+                // AM 专辑曲目行不显示时长，行尾是三点菜单（复用长按菜单）。
+                Menu {
+                    contextMenuItems
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: Self.durationColumnWidth, alignment: .trailing)
-                        .accessibilityLabel("时长 \(Formatters.duration(track.duration))")
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("更多操作：\(track.name)")
             } else {
             #if os(macOS)
             // A saved track already keeps the button visible through its own state.
@@ -656,6 +666,17 @@ struct TrackRow: View {
                 Text("分享")
             }
         }
+    }
+}
+
+private struct ExplicitTrackBadge: View {
+    var body: some View {
+        Text("E")
+            .font(.system(size: 9, weight: .bold))
+            .foregroundStyle(.secondary)
+            .frame(width: 15, height: 15)
+            .background(Color.secondary.opacity(0.16), in: RoundedRectangle(cornerRadius: 3, style: .continuous))
+            .accessibilityLabel("显式内容")
     }
 }
 

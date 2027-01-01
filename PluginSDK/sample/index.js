@@ -28,6 +28,7 @@ module.exports.activate = function (coda) {
       album: { id: item.collectionId ? String(item.collectionId) : undefined, name: item.collectionName || '' },
       durationMs: item.trackTimeMillis || 30000,
       coverUrl: cover(item.artworkUrl100),
+      ...(item.trackExplicitness ? { explicit: item.trackExplicitness === 'explicit' } : {}),
       // Anything needed later travels in `data` and comes back unchanged.
       data: { preview: item.previewUrl || null },
     };

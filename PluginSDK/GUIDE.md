@@ -243,6 +243,7 @@ module.exports.activate = function (coda) {
   durationMs: 215000,
   coverUrl: 'https://…',
   fee: 1,                                       // 需要会员时为 1
+  explicit: true,                               // 可选：平台真实标明显式内容时为 true；没字段就省略
   kind: 'cloud',                                // 仅云盘歌曲
   data: { mid: '…' },                           // 任意 JSON，之后原样交还
 }

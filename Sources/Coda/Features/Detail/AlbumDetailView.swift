@@ -104,16 +104,21 @@ struct AlbumDetailView: View {
                 AlbumQualityDetailSheet(snapshot: quality)
             }
         }
-        .musicLibraryArtworkBackground(album?.picUrl)
-        .preference(key: AppPageBleedKey.self, value: false)
-        .musicLibraryNavigationTitle(album?.name ?? String(localized: "专辑"), enabled: true)
+        .musicLibraryArtworkBackground(album?.picUrl, enabled: !usesDynamicHero)
+        .background {
+            if usesDynamicHero { Color.black.ignoresSafeArea() }
+        }
+        .preference(key: AppPageBackgroundKey.self, value: usesDynamicHero ? Color.black : nil)
+        .preference(key: AppPageBleedKey.self, value: usesDynamicHero)
+        .environment(\.colorScheme, usesDynamicHero ? .dark : colorScheme)
+        .musicLibraryNavigationTitle(album.map(displayName) ?? String(localized: "专辑"), enabled: true)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
             if let album {
                 ToolbarItem(placement: .primaryAction) {
-                    albumMoreMenu(album)
+                    albumTopCapsule(album)
                 }
             }
             if errorMessage != nil, downloads.network.connected, album != nil || savedCollectionID != nil {
@@ -135,6 +140,20 @@ struct AlbumDetailView: View {
     }
 
     private var provider: MusicProvider { account.provider(for: albumID) }
+
+    /// AM 标题不带 Explicit 后缀（显式标记在曲目行 E 标上）。
+    private func displayName(_ album: AlbumDetail) -> String {
+        var name = album.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        for suffix in [" (Explicit)", " [Explicit]", " - Explicit", "(Explicit)", "[Explicit]"] {
+            if name.lowercased().hasSuffix(suffix.lowercased()) {
+                name = String(name.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+        }
+        return name.isEmpty ? album.name : name
+    }
+
+    private var usesDynamicHero: Bool { isCompact && motionArtworkURL != nil }
 
     private var isCollected: Bool {
         guard provider == account.provider else { return AggregateCollections.shared.isCollected(album: albumID) }
@@ -250,11 +269,13 @@ struct AlbumDetailView: View {
             ScenePreservingScrollView {
                 VStack(spacing: 0) {
                     albumHero(album, coverSide: side, columnWidth: columnWidth)
-                    if !tracks.isEmpty {
-                        albumTrackSection(album)
-                    }
+                    albumActionRow(album)
                     if let description {
                         descriptionSection(description.text, source: description.source)
+                    }
+                    metadataQualityRow(album)
+                    if !tracks.isEmpty {
+                        albumTrackSection(album)
                     }
                     releaseInfoSection(album)
                     if !otherAlbums.isEmpty {
@@ -267,6 +288,7 @@ struct AlbumDetailView: View {
             }
             #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
+            .modifier(AlbumScrollTopBleed(enabled: usesDynamicHero))
             #endif
             .onScrollGeometryChange(for: CGFloat.self) { geometry in
                 geometry.contentOffset.y + geometry.contentInsets.top
@@ -282,38 +304,57 @@ struct AlbumDetailView: View {
     @ViewBuilder
     private func albumHero(_ album: AlbumDetail, coverSide: CGFloat, columnWidth: CGFloat) -> some View {
         let progress = min(max(coverScrollProgress, 0), 1)
-        let still = reduceMotion || lowPowerMode
-        let hasMotion = motionArtworkURL != nil
-        // 全幅动态封面不做缩小（会露出两侧空边），只随滚动渐隐；
-        // 框起的静态封面保持原来的缩小 + 渐隐。
-        let scale: CGFloat = (still || hasMotion) ? 1 : 1 - 0.08 * progress
-        let opacity: Double = still ? 1 - 0.35 * Double(progress) : 1 - 0.62 * Double(progress)
-        VStack(spacing: 0) {
-            AlbumDetailArtwork(artworkURL: album.picUrl, side: coverSide, columnWidth: columnWidth,
-                               motionURL: motionArtworkURL, motionBase: motionBaseColor,
-                               motionPlaying: motionPlaying)
-                .scaleEffect(scale, anchor: .top)
-                .opacity(opacity)
-                .padding(.top, hasMotion ? 0 : (isCompact ? 10 : 24))
+        if usesDynamicHero {
+            // AM: dynamic artwork bleeds to the very top (under status bar),
+            // title/artist sit over its dissolving bottom edge into black.
+            ZStack(alignment: .bottom) {
+                AlbumDetailArtwork(artworkURL: album.picUrl, side: coverSide, columnWidth: columnWidth,
+                                   motionURL: motionArtworkURL, motionBase: motionBaseColor,
+                                   motionPlaying: motionPlaying, bleedsToTop: true)
+                albumTitleBlock(album, overArtwork: true)
+                    .opacity(1 - Double(progress))
+                    .padding(.bottom, 18)
+            }
+            .frame(maxWidth: .infinity)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: motionArtworkURL)
+        } else {
+            let still = reduceMotion || lowPowerMode
+            let scale: CGFloat = still ? 1 : 1 - 0.08 * progress
+            let opacity: Double = still ? 1 - 0.35 * Double(progress) : 1 - 0.62 * Double(progress)
+            VStack(spacing: 0) {
+                AlbumDetailArtwork(artworkURL: album.picUrl, side: coverSide, columnWidth: columnWidth,
+                                   motionURL: motionArtworkURL, motionBase: motionBaseColor,
+                                   motionPlaying: motionPlaying)
+                    .scaleEffect(scale, anchor: .top)
+                    .opacity(opacity)
+                    .padding(.top, motionArtworkURL != nil ? 0 : (isCompact ? 10 : 24))
+                albumTitleBlock(album, overArtwork: motionArtworkURL != nil)
+                    .padding(.top, motionArtworkURL != nil ? -54 : 18)
+            }
+            .frame(maxWidth: .infinity)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: motionArtworkURL)
+        }
+    }
 
-            Text(album.name)
-                .font(.system(size: isCompact ? 24 : 28, weight: .bold))
+    @ViewBuilder
+    private func albumTitleBlock(_ album: AlbumDetail, overArtwork: Bool) -> some View {
+        VStack(spacing: 3) {
+            Text(displayName(album))
+                .font(.system(size: isCompact ? 27 : 30, weight: .bold))
+                .foregroundStyle(overArtwork ? Color.white : Color.primary)
                 .multilineTextAlignment(.center)
-                .lineLimit(3)
+                .lineLimit(2)
                 .minimumScaleFactor(0.75)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
                 .appMainTitle()
-                .padding(.top, 18)
-                .padding(.horizontal, contentInset)
-
             if let artist = album.artist, let name = cleaned(artist.name) {
                 Group {
                     if artist.id != 0 {
                         NavigationLink(value: Destination.artist(artist.id)) {
                             Text(name)
-                                .font(.system(size: isCompact ? 18 : 20, weight: .semibold))
-                                .foregroundStyle(Theme.accent)
+                                .font(.system(size: 18, weight: .semibold))
+                                .foregroundStyle(overArtwork ? Color.white.opacity(0.92) : Theme.accent)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.8)
                         }
@@ -321,109 +362,130 @@ struct AlbumDetailView: View {
                         .accessibilityLabel("查看歌手：\(name)")
                     } else {
                         Text(name)
-                            .font(.system(size: isCompact ? 18 : 20, weight: .semibold))
-                            .foregroundStyle(Theme.accent)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(overArtwork ? Color.white.opacity(0.92) : Theme.accent)
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                     }
                 }
-                .padding(.top, 4)
-                .padding(.horizontal, contentInset)
             }
-
-            let meta = topMetadata(album)
-            if !meta.isEmpty {
-                Text(meta)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                    .padding(.top, 6)
-                    .padding(.horizontal, contentInset)
-            }
-
-            if let quality = currentQuality, !quality.badges.isEmpty {
-                qualityRow(quality)
-            }
-
-            playShuffleButtons(album)
-                .padding(.top, 16)
-                .padding(.horizontal, contentInset)
         }
+        .padding(.horizontal, contentInset)
         .frame(maxWidth: .infinity)
-        // 动态封面取到后，静态方框平滑展开为全幅 header，不硬跳。
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: motionArtworkURL)
     }
 
     private func topMetadata(_ album: AlbumDetail) -> String {
         var parts: [String] = []
-        if let genre = cleaned(album.genre) {
-            parts.append(genre)
-        }
+        if let genre = cleaned(album.genre) { parts.append(genre) }
         if album.publishTime > 0 {
             let date = Date(timeIntervalSince1970: TimeInterval(album.publishTime) / 1000)
-            parts.append(String(Calendar.current.component(.year, from: date)))
+            parts.append("\(Calendar.current.component(.year, from: date))年")
         }
         return parts.joined(separator: " · ")
     }
 
-    private func qualityRow(_ snapshot: AlbumQualitySnapshot) -> some View {
-        Button {
-            showQualityDetails = true
-        } label: {
-            HStack(spacing: 10) {
-                ForEach(snapshot.badges) { badge in
-                    HStack(spacing: 4) {
-                        Image(systemName: badge.symbol)
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(badge.title)
-                            .font(.system(size: 12, weight: .semibold))
-                            .lineLimit(1)
-                    }
+    /// 流派 · 年份 · 音质同一行（AM），音质可点开详情。
+    @ViewBuilder
+    private func metadataQualityRow(_ album: AlbumDetail) -> some View {
+        let meta = topMetadata(album)
+        let quality = currentQuality.flatMap { $0.badges.isEmpty ? nil : $0 }
+        if !meta.isEmpty || quality != nil {
+            HStack(spacing: 6) {
+                if !meta.isEmpty {
+                    Text(meta)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.tertiary)
+                if let quality {
+                    if !meta.isEmpty { Text("·").foregroundStyle(.secondary) }
+                    Button { showQualityDetails = true } label: {
+                        HStack(spacing: 8) {
+                            ForEach(quality.badges) { badge in
+                                HStack(spacing: 4) {
+                                    Image(systemName: badge.symbol)
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(badge.title)
+                                        .font(.system(size: 13, weight: .medium))
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+                        .foregroundStyle(.secondary)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(quality.badgeAccessibilityLabel)
+                    .accessibilityHint("查看专辑音质详情")
+                    .accessibilityIdentifier("albumQualityBadges")
+                }
             }
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Color.primary.opacity(0.06), in: Capsule())
-            .contentShape(Capsule())
+            .lineLimit(1)
+            .minimumScaleFactor(0.75)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, contentInset)
+            .padding(.top, 14)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(snapshot.badgeAccessibilityLabel)
-        .accessibilityHint("查看专辑音质详情")
-        .accessibilityIdentifier("albumQualityBadges")
-        .padding(.top, 8)
-        .padding(.horizontal, contentInset)
     }
 
-    private func playShuffleButtons(_ album: AlbumDetail) -> some View {
-        HStack(spacing: 12) {
-            Button {
-                playAll(album)
-            } label: {
+    /// AM: 随机圆钮 + 宽播放 + 加号/对勾；滚动后整排浮玻璃。
+    private func albumActionRow(_ album: AlbumDetail) -> some View {
+        let floating = coverScrollProgress > 0.35
+        return HStack(spacing: 12) {
+            Button { shuffleAll(album) } label: {
+                Image(systemName: "shuffle")
+                    .font(.system(size: 17, weight: .semibold))
+                    .frame(width: 48, height: 48)
+            }
+            .buttonStyle(AlbumCircleActionButtonStyle(emphasized: false))
+            .disabled(displayedTracks.isEmpty)
+            .accessibilityLabel("随机播放")
+            .accessibilityIdentifier("albumShuffleAll")
+
+            Button { playAll(album) } label: {
                 Label("播放", systemImage: "play.fill")
                     .frame(maxWidth: .infinity)
                     .frame(height: 48)
             }
             .buttonStyle(AlbumPlayButtonStyle(primary: true))
             .disabled(displayedTracks.isEmpty)
+            .layoutPriority(1)
             .accessibilityIdentifier("albumPlayAll")
 
-            Button {
-                shuffleAll(album)
-            } label: {
-                Label("随机播放", systemImage: "shuffle")
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 48)
+            Button { toggleSubscribeFromPlus() } label: {
+                Image(systemName: isSubscribed ? "checkmark" : "plus")
+                    .font(.system(size: 17, weight: .semibold))
+                    .frame(width: 48, height: 48)
             }
-            .buttonStyle(AlbumPlayButtonStyle(primary: false))
-            .disabled(displayedTracks.isEmpty)
-            .accessibilityIdentifier("albumShuffleAll")
+            .buttonStyle(AlbumCircleActionButtonStyle(emphasized: isSubscribed))
+            .disabled(isSubscribing || isLoading || !provider.supports(.collectionAlbums))
+            .accessibilityLabel(isSubscribed ? "已加入资料库，点按取消" : "加入资料库")
+            .accessibilityIdentifier("albumSubscribe")
         }
         .frame(maxWidth: 430)
+        .padding(6)
+        .background {
+            if floating {
+                Capsule().fill(.ultraThinMaterial)
+                    .shadow(color: .black.opacity(0.25), radius: 14, y: 6)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: floating)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, contentInset)
+        .padding(.top, usesDynamicHero ? 4 : 16)
+    }
+
+    private func toggleSubscribeFromPlus() {
+        guard provider.supports(.collectionAlbums) else {
+            ToastCenter.shared.show(String(localized: "当前平台不支持收藏专辑"))
+            return
+        }
+        guard account.isLoggedIn(on: provider) else {
+            ToastCenter.shared.show(String(localized: "请先登录后再加入资料库"))
+            return
+        }
+        toggleSubscribe()
     }
 
     private func playAll(_ album: AlbumDetail) {
@@ -479,12 +541,11 @@ struct AlbumDetailView: View {
     @ViewBuilder
     private func descriptionSection(_ description: String, source: String?) -> some View {
         let needsToggle = descriptionToggleNeeded(description)
-        VStack(alignment: .leading, spacing: 8) {
-            SectionHeader(title: "专辑介绍")
+        VStack(alignment: .leading, spacing: 6) {
             Text(description)
-                .font(.body)
-                .foregroundStyle(.primary.opacity(0.82))
-                .lineLimit(descriptionExpanded ? nil : 4)
+                .font(.system(size: 15))
+                .foregroundStyle(.primary.opacity(0.78))
+                .lineLimit(descriptionExpanded ? nil : 3)
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -495,10 +556,10 @@ struct AlbumDetailView: View {
                         descriptionExpanded.toggle()
                     }
                 } label: {
-                    Text(descriptionExpanded ? "收起" : "展开")
+                    Text(descriptionExpanded ? "收起" : "更多")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Theme.accent)
-                        .frame(minHeight: 32, alignment: .leading)
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, minHeight: 28, alignment: .trailing)
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("albumDescriptionToggle")
@@ -510,11 +571,11 @@ struct AlbumDetailView: View {
             }
         }
         .padding(.horizontal, contentInset)
-        .padding(.top, 18)
+        .padding(.top, 16)
     }
 
     private func descriptionToggleNeeded(_ text: String) -> Bool {
-        text.count > 110 || text.filter { $0 == "\n" }.count >= 4
+        text.count > 90 || text.filter { $0 == "\n" }.count >= 3
     }
 
     // MARK: - Release metadata
@@ -786,43 +847,70 @@ struct AlbumDetailView: View {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    // MARK: - More menu
+    // MARK: - Top capsule (share + more)
+
+    private func albumShareText(_ album: AlbumDetail) -> String {
+        var lines = [displayName(album)]
+        if let artist = cleaned(album.artist?.name) { lines.append(artist) }
+        if provider == .netease, albumID > 0 {
+            lines.append("https://music.163.com/#/album?id=\(albumID)")
+        }
+        return lines.joined(separator: "\n")
+    }
 
     @ViewBuilder
-    private func albumMoreMenu(_ album: AlbumDetail) -> some View {
-        Menu {
-            if provider.supports(.collectionAlbums), account.isLoggedIn(on: provider) {
-                Button {
-                    toggleSubscribe()
-                } label: {
-                    Label(isSubscribed ? "取消收藏专辑" : "收藏专辑",
-                          systemImage: isSubscribed ? "star.slash" : "star")
-                }
-                .disabled(isSubscribing || isLoading)
-                .accessibilityIdentifier("albumSubscribe")
+    private func albumTopCapsule(_ album: AlbumDetail) -> some View {
+        HStack(spacing: 0) {
+            ShareLink(item: albumShareText(album)) {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 42, height: 36)
+                    .contentShape(Rectangle())
             }
-            if let artist = album.artist, artist.id != 0, let name = cleaned(artist.name) {
-                NavigationLink(value: Destination.artist(artist.id)) {
-                    Label("查看歌手：\(name)", systemImage: "person.fill")
-                }
+            .accessibilityLabel("分享专辑")
+            .accessibilityIdentifier("albumShare")
+            Rectangle().fill(Color.primary.opacity(0.22)).frame(width: 0.5, height: 18)
+            Menu {
+                albumMenuItems(album)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 42, height: 36)
+                    .contentShape(Rectangle())
             }
-            if resolvedDescription != nil {
-                Button {
-                    showFullDescription = true
-                } label: {
-                    Label("专辑简介", systemImage: "text.alignleft")
-                }
-            }
-            PlatformPageMenu(page: page(album), replace: replaceDestination)
-            DownloadCollectionButton(tracks: tracks, owner: "album:\(albumID)",
-                                     name: album.name, menuPresentation: true)
-        } label: {
-            Image(systemName: "ellipsis.circle")
-                .font(.system(size: 17, weight: .semibold))
+            .accessibilityLabel("更多操作")
+            .accessibilityIdentifier("albumMoreActions")
         }
+        .foregroundStyle(.primary)
+        .compatGlass(interactive: true, in: Capsule())
         .preparesPlatforms(of: page(album))
-        .accessibilityLabel("更多操作")
-        .accessibilityIdentifier("albumMoreActions")
+    }
+
+    @ViewBuilder
+    private func albumMenuItems(_ album: AlbumDetail) -> some View {
+        if provider.supports(.collectionAlbums), account.isLoggedIn(on: provider) {
+            Button { toggleSubscribe() } label: {
+                Label(isSubscribed ? "取消收藏专辑" : "收藏专辑",
+                      systemImage: isSubscribed ? "star.slash" : "star")
+            }
+            .disabled(isSubscribing || isLoading)
+        }
+        if let artist = album.artist, artist.id != 0, let name = cleaned(artist.name) {
+            NavigationLink(value: Destination.artist(artist.id)) {
+                Label("查看歌手：\(name)", systemImage: "person.fill")
+            }
+        }
+        if resolvedDescription != nil {
+            Button { showFullDescription = true } label: {
+                Label("专辑简介", systemImage: "text.alignleft")
+            }
+        }
+        ShareLink(item: albumShareText(album)) {
+            Label("分享专辑", systemImage: "square.and.arrow.up")
+        }
+        PlatformPageMenu(page: page(album), replace: replaceDestination)
+        DownloadCollectionButton(tracks: tracks, owner: "album:\(albumID)",
+                                 name: album.name, menuPresentation: true)
     }
 
     private func toggleSubscribe() {
@@ -861,9 +949,10 @@ private struct AlbumDetailArtwork: View {
     let motionURL: URL?
     let motionBase: Color?
     let motionPlaying: Bool
+    var bleedsToTop = false
     @State private var motionReady = false
 
-    private var fullBleedHeight: CGFloat { min(columnWidth * 1.22, 540) }
+    private var fullBleedHeight: CGFloat { min(columnWidth * 1.22, 540) + (bleedsToTop ? 104 : 0) }
 
     var body: some View {
         Group {
@@ -907,17 +996,18 @@ private struct AlbumDetailArtwork: View {
                 }
                 #endif
                 // 底部渐隐进封面底色，与下方溶回页面的色带接成一片。
-                LinearGradient(stops: [.init(color: .clear, location: 0.62),
-                                       .init(color: (motionBase ?? .black).opacity(0.72), location: 0.88),
-                                       .init(color: motionBase ?? .black, location: 1)],
+                LinearGradient(stops: [.init(color: .clear, location: 0.48),
+                                       .init(color: (bleedsToTop ? Color.black : (motionBase ?? .black)).opacity(0.82), location: 0.82),
+                                       .init(color: bleedsToTop ? Color.black : (motionBase ?? .black), location: 1)],
                                startPoint: .top, endPoint: .bottom)
                     .allowsHitTesting(false)
             }
             .frame(width: columnWidth, height: fullBleedHeight)
             .clipped()
-            LinearGradient(colors: [motionBase ?? .black, (motionBase ?? .black).opacity(0)],
+            LinearGradient(colors: [bleedsToTop ? Color.black : (motionBase ?? .black),
+                                    (bleedsToTop ? Color.black : (motionBase ?? .black)).opacity(0)],
                            startPoint: .top, endPoint: .bottom)
-                .frame(width: columnWidth, height: 44)
+                .frame(width: columnWidth, height: bleedsToTop ? 0 : 44)
                 .allowsHitTesting(false)
         }
     }
@@ -936,6 +1026,31 @@ private struct AlbumPlayButtonStyle: ButtonStyle {
             .scaleEffect(configuration.isPressed ? 0.985 : 1)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
             .contentShape(Capsule())
+    }
+}
+
+private struct AlbumCircleActionButtonStyle: ButtonStyle {
+    let emphasized: Bool
+    @Environment(\.isEnabled) private var isEnabled
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(emphasized ? Theme.onAccent : Theme.accent)
+            .background(emphasized ? Theme.accent : Theme.accent.opacity(0.16), in: Circle())
+            .opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1) : 0.45)
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+            .contentShape(Circle())
+    }
+}
+
+private struct AlbumScrollTopBleed: ViewModifier {
+    let enabled: Bool
+    @ViewBuilder func body(content: Content) -> some View {
+        #if os(iOS)
+        if enabled { content.ignoresSafeArea(.container, edges: .top) } else { content }
+        #else
+        content
+        #endif
     }
 }
 
