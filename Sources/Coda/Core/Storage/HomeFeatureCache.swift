@@ -201,23 +201,31 @@ enum HomeFeatureCache {
     /// 在后台队列里把首屏前几张精选封面提前送进 ImageCache（urgent 优先级）。
     /// 这样主线程播种卡片时，ImageCache 内存里大概率已有解码结果；即使没有，
     /// urgent 请求也会排在装饰性封面墙（deferred）前面。
+    ///
+    /// 先每个账号/平台各取首张每日推荐封面（专属精选卡的第一张），再补雷达/
+    /// 歌单封面。旧实现按 savedAt 顺序把某几个平台的 daily/雷达/歌单混着
+    /// 取满 4 张，不保证每个平台的首卡封面都进预热队列（日志只对首张
+    /// 打点：22:20:17.546 migu 用 35ms 成功，其余封面无单独日志）。
+    /// 上限保持 5（与音乐平台数一致），不放大启动网络。
     private static func prefetchFeaturedCovers(from snapshots: [String: CachedHomeFeatureSnapshot]) {
         var urls: [URL] = []
         var seen = Set<String>()
         func append(_ url: URL?) {
-            guard let url, urls.count < 4, seen.insert(url.absoluteString).inserted else { return }
+            guard let url, urls.count < 5, seen.insert(url.absoluteString).inserted else { return }
             urls.append(url)
         }
         let ordered = snapshots.values.sorted { $0.savedAt > $1.savedAt }
         for snapshot in ordered {
             append(snapshot.daily.first?.album.picUrl?.resizedImageURL(512))
+        }
+        for snapshot in ordered {
             for radar in snapshot.radars.prefix(2) {
                 append(radar.coverURL?.resizedImageURL(512))
             }
             for slot in snapshot.playlists.keys.sorted() {
                 append(snapshot.playlists[slot]?.first?.coverURL?.resizedImageURL(512))
             }
-            if urls.count >= 4 { break }
+            if urls.count >= 5 { break }
         }
         guard !urls.isEmpty else { return }
         Task.detached(priority: .userInitiated) {

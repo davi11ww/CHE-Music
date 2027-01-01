@@ -948,29 +948,43 @@ struct AlbumDetailView: View {
         return lines.joined(separator: "\n")
     }
 
+    /// iOS 26 的 ToolbarItemGroup 自己给每个按钮 44pt 命中区。如果图标标签里
+    /// 再套一个 44×44 的 frame，系统会把它当成「一个 44pt 宽的普通内容」再套
+    /// 一层玻璃按钮内边距：实测整只胶囊从 AM 的 104pt 涨到 140pt（图标中心
+    /// 距约 56pt→74pt；图标本体和点间距几乎一致）。
+    /// 因此系统工具栏路径只给原尺寸 SF Symbol，由系统排版；旧系统自绘胶囊
+    /// 仍保留 44×44 命中区和 8pt 水平内边距（总宽同样是 44+44+16=104pt）。
+    private func albumShareGlyph(legacyHitTarget: Bool) -> some View {
+        Image(systemName: "square.and.arrow.up")
+            .font(.system(size: 17, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: legacyHitTarget ? 44 : nil, height: legacyHitTarget ? 44 : nil)
+            .contentShape(Rectangle())
+    }
+
+    private func albumMoreGlyph(legacyHitTarget: Bool) -> some View {
+        Image(systemName: "ellipsis")
+            .font(.system(size: 17, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: legacyHitTarget ? 44 : nil, height: legacyHitTarget ? 44 : nil)
+            .contentShape(Rectangle())
+    }
+
     @ViewBuilder
-    private func albumShareControl(_ album: AlbumDetail) -> some View {
+    private func albumShareControl(_ album: AlbumDetail, legacyHitTarget: Bool = false) -> some View {
         ShareLink(item: albumShareText(album)) {
-            Image(systemName: "square.and.arrow.up")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+            albumShareGlyph(legacyHitTarget: legacyHitTarget)
         }
         .accessibilityLabel("分享专辑")
         .accessibilityIdentifier("albumShare")
     }
 
     @ViewBuilder
-    private func albumMoreControl(_ album: AlbumDetail) -> some View {
+    private func albumMoreControl(_ album: AlbumDetail, legacyHitTarget: Bool = false) -> some View {
         Menu {
             albumMenuItems(album)
         } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+            albumMoreGlyph(legacyHitTarget: legacyHitTarget)
         }
         .accessibilityLabel("更多操作")
         .accessibilityIdentifier("albumMoreActions")
@@ -982,8 +996,8 @@ struct AlbumDetailView: View {
         // 一个共享玻璃胶囊。这里仅是旧系统的单层材料回退，内部动作不再带
         // 背景、描边、阴影或第二条玻璃；图1没有分隔线，因此不再自添分隔线。
         HStack(spacing: 0) {
-            albumShareControl(album)
-            albumMoreControl(album)
+            albumShareControl(album, legacyHitTarget: true)
+            albumMoreControl(album, legacyHitTarget: true)
         }
         .buttonStyle(.plain)
         .menuStyle(.borderlessButton)

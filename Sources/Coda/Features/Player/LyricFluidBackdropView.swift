@@ -6,6 +6,33 @@ import QuartzCore
 import SwiftUI
 import UIKit
 
+/// `UIViewRepresentable.makeUIView` runs while a full-screen player sheet is
+/// still being assembled, often before the hosting view is attached to a
+/// window. The old coordinator only called `syncTimer` from `makeUIView` /
+/// `updateUIView` / `didBecomeActive`; the one async main-queue retry could
+/// still see `view.window == nil`, stop with "无窗口", and never run again
+/// when the sheet later attached. Meanwhile `enableSetNeedsDisplay = true`
+/// had already paused MTKView's internal display link, so no timer and no
+/// internal loop meant zero live frames while the static fallback stayed on
+/// screen. This tiny clear subview receives `didMoveToWindow` / layout
+/// callbacks at exactly the missing moments and re-arms the event-driven
+/// renderer from the coordinator.
+@MainActor
+private final class BackdropHostObserver: UIView {
+    var onWindowChange: (() -> Void)?
+    var onLayout: (() -> Void)?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        onWindowChange?()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayout?()
+    }
+}
+
 /// iOS-only drop-in replacement for `MelismaBackdropView` that keeps the exact
 /// same `MelismaBackground.FluidBackdropView` renderer, artwork crossfade and
 /// configuration, while removing its embedded `MTKView` from Core Animation's
@@ -28,14 +55,14 @@ import UIKit
 ///   foreground pause gets only the renderer's own short `pauseRelax` exhale.
 ///
 /// App-switcher resilience: under the Metal surface sits a **persistent**
-/// static aurora image (procedural palette render, then upgraded with a real
-/// `renderSnapshot` frame while active). It is created on every palette change
-/// and lives in the UIKit hierarchy permanently, so SpringBoard's switcher
-/// snapshot includes it even when the CAMetalLayer drawable is dropped or
-/// cleared. The old approach — rendering a snapshot inside `willResignActive`
-/// and inserting a new image view at that moment — was too late and blocked
-/// the main thread on `waitUntilCompleted()`; nothing now depends on that
-/// notification's timing.
+/// procedural static aurora image. It is created on every palette change and
+/// lives in the UIKit hierarchy permanently, so SpringBoard's switcher snapshot
+/// includes it even when the CAMetalLayer drawable is dropped or cleared.
+/// It deliberately does NOT call `renderSnapshot` / `renderOffscreen` on the
+/// main actor: that path ends in `waitUntilCompleted()` and was measured in
+/// the 22:23 run log as a 538–1082 ms install→upgrade gap on every player open
+/// (450 ms sleep + synchronous GPU wait). The live MTKView now paints the
+/// real aurora; the procedural layer is only the switcher/empty-drawable floor.
 ///
 /// Resilience (never black): `foreground` is decoupled from playback/page
 /// visibility. Backgrounding stops the timer but keeps the view, its GPU
@@ -131,10 +158,10 @@ struct LyricFluidBackdropView: UIViewRepresentable {
         /// scene deactivation, so the app-switcher snapshot never depends on
         /// work done inside `willResignActive` / `didEnterBackground`.
         private var staticAuroraView: UIImageView?
-        private var staticAuroraPaletteKey = ""
-        private var liveAuroraCaptureTask: Task<Void, Never>?
+        private weak var hostObserver: BackdropHostObserver?
         private var didLogAuroraFallback = false
-        private var didLogAuroraCaptureUpgrade = false
+        private var didLogLiveAuroraTimer = false
+        private var didLogLiveAuroraFrame = false
         private var pauseCycleStarted = false
         private var pauseDeadline: CFTimeInterval?
         private var screenMaxFPS = 120
@@ -175,15 +202,27 @@ struct LyricFluidBackdropView: UIViewRepresentable {
             syncTimer(for: view)
         }
 
-        /// One explicit redraw, right now. The MTKView may have lost its
-        /// drawable while backgrounded / resized / detached; this recreates
-        /// it without touching the simulation phase. No-op in background.
+        /// Manual event-driven redraw. With `enableSetNeedsDisplay = true`
+        /// MTKView's own CADisplayLink is disabled so it cannot declare a
+        /// second 30 fps source; calling `draw()` directly (documented for
+        /// paused/manual MTKView use) guarantees the delegate is invoked
+        /// immediately even if the runloop display pass coalesces or skips
+        /// `setNeedsDisplay()` during a sheet transition.
         func requestSingleFrame() {
+            drawFrameNow()
+        }
+
+        private func drawFrameNow() {
             guard let view = backdropView, let metal = metalView,
-                  view.window != nil,
-                  UIApplication.shared.applicationState != .background else { return }
+                  view.window != nil, foreground,
+                  UIApplication.shared.applicationState == .active else { return }
             enforceOnDemand(on: view)
-            metal.setNeedsDisplay()
+            metal.draw()
+            if !didLogLiveAuroraFrame {
+                didLogLiveAuroraFrame = true
+                RunLog.info(.performance,
+                    "[歌词帧率调度] 流体背景 首帧请求 drawable=\(Int(metal.drawableSize.width))x\(Int(metal.drawableSize.height)) bounds=\(Int(view.bounds.width))x\(Int(view.bounds.height)) paused=\(metal.isPaused) eventDriven=\(metal.enableSetNeedsDisplay)")
+            }
         }
 
         func attachMetalViewIfNeeded(to view: FluidBackdropView) {
@@ -195,6 +234,52 @@ struct LyricFluidBackdropView: UIViewRepresentable {
             } else {
                 screenMaxFPS = max(60, min(120, UIScreen.main.maximumFramesPerSecond))
             }
+            installHostObserverIfNeeded(on: view)
+        }
+
+        private func installHostObserverIfNeeded(on view: FluidBackdropView) {
+            guard hostObserver == nil else { return }
+            let observer = BackdropHostObserver(frame: view.bounds)
+            observer.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            observer.backgroundColor = .clear
+            observer.isOpaque = false
+            observer.isUserInteractionEnabled = false
+            observer.isAccessibilityElement = false
+            observer.accessibilityElementsHidden = true
+            observer.onWindowChange = { [weak self, weak view] in
+                guard let self, let view else { return }
+                self.hostDidChangeWindow(view)
+            }
+            observer.onLayout = { [weak self, weak view] in
+                guard let self, let view else { return }
+                self.hostDidLayout(view)
+            }
+            // Keep it behind the Metal view / static aurora so it never alters
+            // pixels; UIKit still calls didMoveToWindow on every hierarchy move.
+            view.insertSubview(observer, at: 0)
+            hostObserver = observer
+        }
+
+        private func hostDidChangeWindow(_ view: FluidBackdropView) {
+            attachMetalViewIfNeeded(to: view)
+            guard view.window != nil else { return }
+            if let window = view.window {
+                screenMaxFPS = max(60, min(120, window.screen.maximumFramesPerSecond))
+            }
+            enforceOnDemand(on: view)
+            layoutStaticAurora(in: view)
+            requestSingleFrame()
+            syncTimer(for: view)
+        }
+
+        private func hostDidLayout(_ view: FluidBackdropView) {
+            guard view.bounds.width > 1, view.bounds.height > 1 else { return }
+            enforceOnDemand(on: view)
+            layoutStaticAurora(in: view)
+            if foreground, view.window != nil {
+                requestSingleFrame()
+            }
+            syncTimer(for: view)
         }
 
         func enforceOnDemand(on view: FluidBackdropView) {
@@ -369,13 +454,9 @@ struct LyricFluidBackdropView: UIViewRepresentable {
             }
             // 1) 立即放一张纯 CoreGraphics 渲染的静态极光（不依赖 Metal 命令缓冲），
             //    歌曲/配色一变就同步换新；它在切换器抓图前早已在视图树里。
-            staticAuroraPaletteKey = palette.key
             if let staticImage = Self.makeStaticAuroraImage(palette: palette) {
                 installStaticAuroraImage(staticImage, in: view)
             }
-            // 2) 首帧后 450ms 在活跃前台把真实 Metal 帧离屏渲染后升级静态图，
-            //    让兜底与实时极光同源；不在 willResignActive 时才做。
-            scheduleLiveAuroraCapture(for: view, paletteKey: palette.key)
         }
 
         /// 常驻静态极光层：始终位于 MTKView 下方、fallbackGradient 上方。
@@ -414,29 +495,6 @@ struct LyricFluidBackdropView: UIViewRepresentable {
         private func layoutStaticAurora(in view: FluidBackdropView) {
             guard let imageView = staticAuroraView, imageView.superview === view else { return }
             if imageView.frame != view.bounds { imageView.frame = view.bounds }
-        }
-
-        private func scheduleLiveAuroraCapture(for view: FluidBackdropView, paletteKey: String) {
-            liveAuroraCaptureTask?.cancel()
-            liveAuroraCaptureTask = Task { @MainActor [weak self, weak view] in
-                try? await Task.sleep(for: .milliseconds(450))
-                guard !Task.isCancelled, let self, let view,
-                      self.staticAuroraPaletteKey == paletteKey,
-                      self.foreground,
-                      UIApplication.shared.applicationState == .active,
-                      view.window != nil else { return }
-                let bounds = view.bounds
-                guard bounds.width > 1, bounds.height > 1 else { return }
-                let width: CGFloat = 240
-                let size = CGSize(width: width, height: max(2, (width * bounds.height / bounds.width).rounded()))
-                guard let cgImage = view.renderSnapshot(size: size) else { return }
-                guard !Task.isCancelled, self.staticAuroraPaletteKey == paletteKey else { return }
-                self.installStaticAuroraImage(UIImage(cgImage: cgImage), in: view)
-                if !self.didLogAuroraCaptureUpgrade {
-                    self.didLogAuroraCaptureUpgrade = true
-                    DiagFlags.mark("播放页极光常驻兜底 已升级真实离屏帧 size=\(Int(size.width))x\(Int(size.height))")
-                }
-            }
         }
 
         /// 纯 CoreGraphics 静态极光：depth 渐变 + 5 个 screen 混合的径向 glow。
@@ -549,6 +607,11 @@ struct LyricFluidBackdropView: UIViewRepresentable {
             RunLoop.main.add(newTimer, forMode: .common)
             timer = newTimer
             lastStopReason = nil
+            if !didLogLiveAuroraTimer {
+                didLogLiveAuroraTimer = true
+                RunLog.info(.performance,
+                    "[歌词帧率调度] 流体背景 实时定时器启动 fps=30 窗口=已挂载 事件驱动=是")
+            }
             noteScheduleIfNeeded()
         }
 
@@ -568,8 +631,8 @@ struct LyricFluidBackdropView: UIViewRepresentable {
 
         func stopTimerForTeardown() {
             stopTimer(reason: "视图销毁")
-            liveAuroraCaptureTask?.cancel()
-            liveAuroraCaptureTask = nil
+            hostObserver?.removeFromSuperview()
+            hostObserver = nil
             fallbackGradient.removeFromSuperlayer()
             staticAuroraView?.removeFromSuperview()
             staticAuroraView = nil
@@ -580,7 +643,7 @@ struct LyricFluidBackdropView: UIViewRepresentable {
         }
 
         private func timerFired() {
-            guard let view = backdropView, let metal = metalView else {
+            guard let view = backdropView, metalView != nil else {
                 stopTimer(reason: "失去视图")
                 return
             }
@@ -606,8 +669,7 @@ struct LyricFluidBackdropView: UIViewRepresentable {
                     return
                 }
             }
-            enforceOnDemand(on: view)
-            metal.setNeedsDisplay()
+            drawFrameNow()
         }
 
         private func noteScheduleIfNeeded() {

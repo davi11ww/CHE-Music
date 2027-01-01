@@ -135,17 +135,39 @@ final class AggregateMode: ObservableObject {
     /// 首页专属精选缓存可用的账号（按平台顺序）：实时登录优先，插件/账号
     /// 尚未恢复时退回已保存账号，用于冷启动先摆上一轮缓存卡片。游客平台
     /// 不借用同平台另一个已保存账号的缓存。
+    ///
+    /// 冷启动根因（22:20:17 日志）：`MusicProvider.allCases` 取自动态
+    /// `PlatformRegistry.providers`，插件未注册时为空；`order` 在 init 时按
+    /// `normalized` 过滤后也是空数组，旧实现 `for provider in order` 于是
+    /// 直接返回 0 个账号，即使缓存已在 +13ms 解出 5 条快照也播种不了。
+    /// 快照键本身就是 `provider:userID`，用户已保存账号在音乐账号管理器
+    /// （钥匙串）里；这里不再等插件注册，直接用保存账号拼出候选，实时
+    /// 账号到位后仍优先 live ID。未保存过账号的平台/游客不会凭缓存冒充。
     func homeCacheAccounts() -> [(provider: MusicProvider, userID: String)] {
+        let savedAccounts = manager.accounts
+        // 平台顺序：先当前实时 order，再用户上次保存的顺序（即使插件尚未
+        // 注册也能保持卡片排序不跳），最后补保存账号里出现的平台。
+        var providers: [MusicProvider] = []
+        func appendProvider(_ provider: MusicProvider) {
+            guard !providers.contains(provider) else { return }
+            providers.append(provider)
+        }
+        order.forEach(appendProvider)
+        (defaults.stringArray(forKey: Self.orderKey) ?? [])
+            .compactMap(MusicProvider.init(rawValue:))
+            .forEach(appendProvider)
+        savedAccounts.forEach { appendProvider($0.provider) }
+
         var result: [(provider: MusicProvider, userID: String)] = []
         var seen = Set<String>()
-        for provider in order where isEnabled(provider) {
+        for provider in providers where isEnabled(provider) {
             let userID: String?
             if let live = self.userID(of: provider), !live.isEmpty {
                 userID = live
             } else if provider == account.provider, account.isLoggedIn {
                 userID = account.displayUserID
             } else if !guestProviders.contains(provider) {
-                userID = manager.accounts.last(where: { $0.provider == provider && !$0.userID.isEmpty })?.userID
+                userID = savedAccounts.last(where: { $0.provider == provider && !$0.userID.isEmpty })?.userID
             } else {
                 userID = nil
             }

@@ -588,9 +588,16 @@ final class AggregateHomeModel: ObservableObject {
             didLogColdCachedSync = true
             DiagFlags.mark("home.cold.syncCached live=\(liveCount) cached=\(cachedCandidateCount) total=\(next.count)")
         }
-        if next.count > 1 {
+        if next.count > 1, !mode.order.isEmpty {
             let rank = Dictionary(uniqueKeysWithValues: mode.order.enumerated().map { ($0.element, $0.offset) })
-            next.sort { (rank[$0.provider] ?? Int.max) < (rank[$1.provider] ?? Int.max) }
+            // 冷启动时 order 先只有基准平台，其余平台随错峰注册逐步补齐；
+            // 用原始下标兜底，避免 rank 相同的项被不稳定排序打乱造成卡片跳位。
+            next = next.enumerated().sorted { lhs, rhs in
+                let leftRank = rank[lhs.element.provider] ?? Int.max
+                let rightRank = rank[rhs.element.provider] ?? Int.max
+                if leftRank != rightRank { return leftRank < rightRank }
+                return lhs.offset < rhs.offset
+            }.map(\.element)
         }
         guard next.map(\.id) != homes.map(\.id) else {
             // 集合没变也要补播种：home 可能在快照读完前就建好（空字段），
