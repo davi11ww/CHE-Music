@@ -374,10 +374,37 @@ extension ScriptPlatform: PlatformAlbumReading, PlatformArtistReading, PlatformA
             return list.compactMap(\.string).filter { !$0.isEmpty }.joined(separator: " / ")
         }()
         let copyright = info["copyright"]?.string ?? ""
+        // 专辑介绍：SDK 字段是 `description`，但各平台插件透传上游字段时
+        // 常用别名（网易云 briefDesc、AM editorialNotes 等）。按原样取
+        // 第一个非空的；都没有就留空，内页再去真实目录接口补，绝不造假。
+        func notesText(_ value: JSONValue?) -> String? {
+            guard let value else { return nil }
+            for key in ["description", "desc", "intro", "introduction",
+                        "albumDescription", "briefDesc"] {
+                if let text = value[key]?.string,
+                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return text
+                }
+            }
+            if let editorial = value["editorialNotes"] {
+                if let text = editorial.string,
+                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return text
+                }
+                for key in ["standard", "short"] {
+                    if let text = editorial[key]?.string,
+                       !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        return text
+                    }
+                }
+            }
+            return nil
+        }
         var object: [String: Any] = [
             "id": id, "name": metadata?.name ?? item.name,
             "picUrl": (metadata?.coverURL ?? item.coverURL)?.absoluteString ?? "",
-            "description": info["description"]?.string ?? "", "company": info["company"]?.string ?? "",
+            "description": notesText(info) ?? notesText(value) ?? "",
+            "company": info["company"]?.string ?? "",
             "publishTime": metadata?.releaseDateMS ?? 0, "subType": metadata?.releaseType ?? "",
             "genre": genre, "copyright": copyright,
         ]

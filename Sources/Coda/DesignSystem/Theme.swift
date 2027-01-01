@@ -16,6 +16,21 @@ enum Theme {
         })
         #endif
     }()
+    /// Foreground that reads on an `accent` fill: black on the dark
+    /// theme's white accent, white on the light theme's black. A label
+    /// hard-coding white on `accent` is invisible in the dark theme
+    /// (the album page's play button was all-white, text included).
+    static let onAccent: Color = {
+        #if os(iOS)
+        return Color(uiColor: UIColor { trait in
+            trait.userInterfaceStyle == .dark ? .black : .white
+        })
+        #else
+        return Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .black : .white
+        })
+        #endif
+    }()
     static let accentDeep: Color = {
         #if os(iOS)
         return Color(uiColor: UIColor { trait in

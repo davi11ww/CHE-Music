@@ -19,6 +19,9 @@ struct AlbumDetailView: View {
     @State private var searchFocused = false
     @State private var isSubscribing = false
     @State private var descriptionExpanded = false
+    /// 专辑介绍补全：插件没返回 description 时，从网易云 / Apple Music
+    /// 真实目录接口严格匹配后取回（见 AlbumNotesService）；无则隐藏。
+    @State private var fetchedNotes: AlbumNotesService.Notes?
     @State private var albumQuality: AlbumQualitySnapshot?
     @State private var qualityReloadToken = 0
     @State private var showQualityDetails = false
@@ -72,6 +75,9 @@ struct AlbumDetailView: View {
         }
         .task(id: qualityTaskKey) {
             await loadAlbumQuality()
+        }
+        .task(id: notesTaskKey) {
+            await loadAlbumNotes()
         }
         #if os(iOS)
         .task(id: motionTaskKey) {
@@ -144,21 +150,74 @@ struct AlbumDetailView: View {
         return albumQuality
     }
 
+    private var notesTaskKey: String {
+        "\(albumID)-\(album?.id ?? 0)-\(tracks.first?.id ?? 0)-\(provider.rawValue)"
+    }
+
+    /// 插件返回的介绍优先；没有才用目录接口补回的；都没有则不展示。
+    private var resolvedDescription: (text: String, source: String?)? {
+        if let text = cleaned(album?.description) { return (text, nil) }
+        if let fetchedNotes { return (fetchedNotes.text, fetchedNotes.source) }
+        return nil
+    }
+
+    @MainActor
+    private func loadAlbumNotes() async {
+        guard let album, album.id == albumID, cleaned(album.description) == nil else {
+            fetchedNotes = nil
+            return
+        }
+        let first = tracks.first
+        let request = AlbumNotesService.Request(
+            albumID: albumID, provider: provider,
+            nativeAlbumID: PlatformCatalogStore.shared.catalog.albums[albumID]?.id,
+            albumName: album.name,
+            artistName: album.artist?.name ?? first?.artists.first?.name ?? "",
+            trackName: first?.name,
+            trackArtists: first?.artists.map(\.name) ?? [],
+            trackDuration: first?.duration ?? 0,
+            trackAliases: (first?.alias ?? []) + (first?.transNames ?? []))
+        let notes = await AlbumNotesService.shared.notes(for: request)
+        guard !Task.isCancelled, self.album?.id == albumID else { return }
+        if let notes, fetchedNotes != notes {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.3)) {
+                fetchedNotes = notes
+            }
+        }
+    }
+
     #if os(iOS)
+    /// 只决定取不取动态封面。页面可见性 / 前后台不进这个条件：
+    /// 否则切后台会把已取到的动态封面清掉、全幅布局跳回方框；
+    /// 暂停播放由 `motionPlaying` 控制。
     private var motionLoadAllowed: Bool {
-        isPageVisible && scenePhase == .active && settings.motionCoverEnabled && !reduceMotion && !lowPowerMode
+        settings.motionCoverEnabled && !reduceMotion && !lowPowerMode
     }
 
     private var motionTaskKey: String {
         "\(albumID)-\(tracks.first?.id ?? 0)-\(settings.motionCoverEnabled)-\(motionLoadAllowed)"
     }
 
-    private var currentMotionURL: URL? {
-        guard motionLoadAllowed, motionCover.isFor(tracks.first) else { return nil }
-        return motionCover.cover?.url
+    /// 有动态封面就全幅展示：布局只看“有没有”，不看页面是否可见 /
+    /// 是否在前台，否则切后台回来封面会在全幅与方框之间跳。播放与否
+    /// 由 `motionPlaying` 单独控制。减动效 / 低电量时不取动态封面，
+    /// 静态封面框起来展示。
+    private var motionArtwork: MotionCover? {
+        guard settings.motionCoverEnabled, !reduceMotion, !lowPowerMode,
+              motionCover.isFor(tracks.first) else { return nil }
+        return motionCover.cover
     }
+
+    private var motionPlaying: Bool {
+        motionArtwork != nil && isPageVisible && scenePhase == .active
+    }
+
+    private var motionArtworkURL: URL? { motionArtwork?.url }
+    private var motionBaseColor: Color? { motionArtwork?.base }
     #else
-    private var currentMotionURL: URL? { nil }
+    private var motionArtworkURL: URL? { nil }
+    private var motionBaseColor: Color? { nil }
+    private var motionPlaying: Bool { false }
     #endif
 
     @ViewBuilder
@@ -187,15 +246,15 @@ struct AlbumDetailView: View {
         GeometryReader { geometry in
             let columnWidth = pageColumnWidth(for: geometry.size.width)
             let side = coverSide(for: columnWidth)
-            let description = cleaned(album.description)
+            let description = resolvedDescription
             ScenePreservingScrollView {
                 VStack(spacing: 0) {
-                    albumHero(album, coverSide: side)
+                    albumHero(album, coverSide: side, columnWidth: columnWidth)
                     if !tracks.isEmpty {
                         albumTrackSection(album)
                     }
                     if let description {
-                        descriptionSection(description)
+                        descriptionSection(description.text, source: description.source)
                     }
                     releaseInfoSection(album)
                     if !otherAlbums.isEmpty {
@@ -221,17 +280,21 @@ struct AlbumDetailView: View {
     }
 
     @ViewBuilder
-    private func albumHero(_ album: AlbumDetail, coverSide: CGFloat) -> some View {
+    private func albumHero(_ album: AlbumDetail, coverSide: CGFloat, columnWidth: CGFloat) -> some View {
         let progress = min(max(coverScrollProgress, 0), 1)
         let still = reduceMotion || lowPowerMode
-        let scale: CGFloat = still ? 1 : 1 - 0.08 * progress
+        let hasMotion = motionArtworkURL != nil
+        // 全幅动态封面不做缩小（会露出两侧空边），只随滚动渐隐；
+        // 框起的静态封面保持原来的缩小 + 渐隐。
+        let scale: CGFloat = (still || hasMotion) ? 1 : 1 - 0.08 * progress
         let opacity: Double = still ? 1 - 0.35 * Double(progress) : 1 - 0.62 * Double(progress)
         VStack(spacing: 0) {
-            AlbumDetailArtwork(artworkURL: album.picUrl, side: coverSide,
-                               motionURL: currentMotionURL, motionPlaying: currentMotionURL != nil)
+            AlbumDetailArtwork(artworkURL: album.picUrl, side: coverSide, columnWidth: columnWidth,
+                               motionURL: motionArtworkURL, motionBase: motionBaseColor,
+                               motionPlaying: motionPlaying)
                 .scaleEffect(scale, anchor: .top)
                 .opacity(opacity)
-                .padding(.top, isCompact ? 10 : 24)
+                .padding(.top, hasMotion ? 0 : (isCompact ? 10 : 24))
 
             Text(album.name)
                 .font(.system(size: isCompact ? 24 : 28, weight: .bold))
@@ -288,6 +351,8 @@ struct AlbumDetailView: View {
                 .padding(.horizontal, contentInset)
         }
         .frame(maxWidth: .infinity)
+        // 动态封面取到后，静态方框平滑展开为全幅 header，不硬跳。
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: motionArtworkURL)
     }
 
     private func topMetadata(_ album: AlbumDetail) -> String {
@@ -412,7 +477,7 @@ struct AlbumDetailView: View {
     // MARK: - Album note
 
     @ViewBuilder
-    private func descriptionSection(_ description: String) -> some View {
+    private func descriptionSection(_ description: String, source: String?) -> some View {
         let needsToggle = descriptionToggleNeeded(description)
         VStack(alignment: .leading, spacing: 8) {
             SectionHeader(title: "专辑介绍")
@@ -437,6 +502,11 @@ struct AlbumDetailView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("albumDescriptionToggle")
+            }
+            if let source {
+                Text("来源：\(source)")
+                    .font(.footnote)
+                    .foregroundStyle(.tertiary)
             }
         }
         .padding(.horizontal, contentInset)
@@ -582,7 +652,7 @@ struct AlbumDetailView: View {
     private var descriptionSheet: some View {
         NavigationStack {
             ScenePreservingScrollView {
-                Text(album?.description ?? "")
+                Text(resolvedDescription?.text ?? "")
                     .padding(Theme.Spacing.phonePage)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -633,6 +703,7 @@ struct AlbumDetailView: View {
                 descriptionExpanded = false
                 coverScrollProgress = 0
                 albumQuality = nil
+                fetchedNotes = nil
             }
             qualityReloadToken &+= 1
             isLoading = false
@@ -735,7 +806,7 @@ struct AlbumDetailView: View {
                     Label("查看歌手：\(name)", systemImage: "person.fill")
                 }
             }
-            if cleaned(album.description) != nil {
+            if resolvedDescription != nil {
                 Button {
                     showFullDescription = true
                 } label: {
@@ -778,32 +849,77 @@ struct AlbumDetailView: View {
 
 // MARK: - Album artwork (still + optional silent motion)
 
+/// 专辑封面两种形态（照 Apple Music）：
+/// - 有动态封面：全幅 header，贴边满宽、高约宽的 1.22 倍（AM 的
+///   3:4 竖切），不框在方形卡片里，底部渐隐进封面底色再溶回页面；
+///   视频首帧就绪前静态封面同尺寸垫底，不闪黑。
+/// - 无动态封面：静态封面框起来——居中方形卡片，圆角、描边、阴影。
 private struct AlbumDetailArtwork: View {
     let artworkURL: String?
     let side: CGFloat
+    let columnWidth: CGFloat
     let motionURL: URL?
+    let motionBase: Color?
     let motionPlaying: Bool
     @State private var motionReady = false
 
+    private var fullBleedHeight: CGFloat { min(columnWidth * 1.22, 540) }
+
     var body: some View {
-        ZStack {
-            CachedAsyncImage(url: artworkURL?.resizedImageURL(1536), animated: false)
-                .frame(width: side, height: side)
-                .clipped()
-            #if os(iOS)
-            if let motionURL, motionPlaying {
-                LoopingVideo(url: motionURL, playing: motionPlaying, onReady: { motionReady = true })
-                    .opacity(motionReady ? 1 : 0)
-                    .animation(.easeInOut(duration: 0.35), value: motionReady)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+        Group {
+            if motionURL != nil {
+                fullBleed
+            } else {
+                framed
             }
-            #endif
         }
-        .frame(width: side, height: side)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .accessibilityHidden(true)
         .onChange(of: motionURL) { _ in motionReady = false }
+    }
+
+    private var framed: some View {
+        CachedAsyncImage(url: artworkURL?.resizedImageURL(1536), animated: false)
+            .frame(width: side, height: side)
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 1)
+            }
+            .shadow(color: .black.opacity(0.28), radius: 18, y: 8)
+    }
+
+    private var fullBleed: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                CachedAsyncImage(url: artworkURL?.resizedImageURL(1536), animated: false)
+                    .frame(width: columnWidth, height: fullBleedHeight)
+                    .clipped()
+                #if os(iOS)
+                if let motionURL {
+                    LoopingVideo(url: motionURL, playing: motionPlaying,
+                                 onReady: { motionReady = true })
+                        .frame(width: columnWidth, height: fullBleedHeight)
+                        .opacity(motionReady ? 1 : 0)
+                        .animation(.easeInOut(duration: 0.35), value: motionReady)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+                #endif
+                // 底部渐隐进封面底色，与下方溶回页面的色带接成一片。
+                LinearGradient(stops: [.init(color: .clear, location: 0.62),
+                                       .init(color: (motionBase ?? .black).opacity(0.72), location: 0.88),
+                                       .init(color: motionBase ?? .black, location: 1)],
+                               startPoint: .top, endPoint: .bottom)
+                    .allowsHitTesting(false)
+            }
+            .frame(width: columnWidth, height: fullBleedHeight)
+            .clipped()
+            LinearGradient(colors: [motionBase ?? .black, (motionBase ?? .black).opacity(0)],
+                           startPoint: .top, endPoint: .bottom)
+                .frame(width: columnWidth, height: 44)
+                .allowsHitTesting(false)
+        }
     }
 }
 
@@ -814,7 +930,7 @@ private struct AlbumPlayButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 16, weight: .semibold))
-            .foregroundStyle(primary ? Color.white : Theme.accent)
+            .foregroundStyle(primary ? Theme.onAccent : Theme.accent)
             .background(primary ? Theme.accent : Theme.accent.opacity(0.14), in: Capsule())
             .opacity(isEnabled ? (configuration.isPressed ? 0.82 : 1) : 0.45)
             .scaleEffect(configuration.isPressed ? 0.985 : 1)
