@@ -10,6 +10,9 @@ enum TrackRowStyle {
     case compact
     /// Spacious rows in the iPad liked music panel.
     case likedMusic
+    /// Apple Music artist "歌曲排行": 48pt artwork, song name over
+    /// album · year, trailing ellipsis menu, 56pt row.
+    case artistTop
 
     var desktopRowHeight: CGFloat { Theme.Layout.trackRowHeight }
 }
@@ -101,6 +104,8 @@ struct TrackRow: View {
     /// 专辑内页的主艺人名：仅用于判断某曲目是否需要展开艺人行
     /// （合唱 / featuring 或与主艺人不同时才显示）。
     var albumArtistName: String?
+    /// Apple Music 歌手页热门歌曲行的副标题（专辑名 · 年份）。
+    var artistTopSubtitle: String?
     var playability: TrackPlayability = .playable
     /// Extra trailing text (e.g. play count for recents).
     var trailingText: String?
@@ -139,6 +144,7 @@ struct TrackRow: View {
     init(track: Track, index: Int, style: TrackRowStyle = .full, playability: TrackPlayability = .playable,
          highlightsTopRanks: Bool = false, showsDuration: Bool = true, showsTrailingActions: Bool = true, showsLikeButton: Bool = true, showsAlbumSubtitle: Bool = false,
          albumArtistName: String? = nil,
+         artistTopSubtitle: String? = nil,
          chartRank: Int? = nil, previousChartRank: Int? = nil, chartGrowthRatio: Double? = nil,
          trailingText: String? = nil, removableFromPlaylistID: Int? = nil, onRemoved: (() -> Void)? = nil,
          onRecommendationReduced: ((Track) -> Void)? = nil, onDeleteFromCloud: ((Track) -> Void)? = nil, onPlay: @escaping () -> Void) {
@@ -155,6 +161,7 @@ struct TrackRow: View {
         self.showsLikeButton = showsLikeButton
         self.showsAlbumSubtitle = showsAlbumSubtitle
         self.albumArtistName = albumArtistName
+        self.artistTopSubtitle = artistTopSubtitle
         self.playability = playability
         self.trailingText = trailingText
         self.removableFromPlaylistID = removableFromPlaylistID
@@ -230,10 +237,15 @@ struct TrackRow: View {
                 }
                 if showsAlbumTrackArtistLine {
                     HStack(spacing: Theme.Spacing.tight + 2) {
-                        if style != .albumTrack, showsPlatformMarks {
+                        if style != .albumTrack, style != .artistTop, showsPlatformMarks {
                             PlatformMarkRow(providers: versions.map(\.provider), size: 14)
                         }
-                        if showsAlbumSubtitle, style != .albumTrack, !track.album.name.isEmpty {
+                        if style == .artistTop {
+                            Text(artistTopSubtitle ?? track.artistNames)
+                                .font(.system(size: 15))
+                                .foregroundStyle(.primary.opacity(0.84))
+                                .lineLimit(1)
+                        } else if showsAlbumSubtitle, style != .albumTrack, !track.album.name.isEmpty {
                             Text("\(track.artistNames)\(!isCompact && style == .likedMusic ? " · " : " - ")\(track.album.name)")
                                 .font(Theme.Typography.secondary)
                                 .foregroundStyle(.secondary)
@@ -439,6 +451,7 @@ struct TrackRow: View {
 
     private var rowHeight: CGFloat {
         if denseRows { return denseRowHeight }
+        if style == .artistTop { return compactAlbumRowHeight }
         if style == .albumTrack { return compactAlbumRowHeight }
         if isCompact { return compactRowHeight }
         if style == .likedMusic { return 64 }
@@ -468,10 +481,17 @@ struct TrackRow: View {
     }
 
     private var songTitle: Text {
+        let titleFont: Font
+        switch style {
+        case .albumTrack: titleFont = Theme.Typography.body
+        case .artistTop: titleFont = .system(size: 17, weight: .semibold)
+        default: titleFont = Theme.Typography.trackTitle
+        }
         let title = Text(track.name)
-            .font(style == .albumTrack ? Theme.Typography.body : Theme.Typography.trackTitle)
+            .font(titleFont)
             .foregroundColor(isCurrent ? (!isCompact && style == .likedMusic ? Theme.LikedMusic.accent(colorScheme) : Theme.accent) : .primary)
-        guard let subtitle = track.subtitle, !subtitle.isEmpty, !isCompact else { return title }
+        guard style != .artistTop,
+              let subtitle = track.subtitle, !subtitle.isEmpty, !isCompact else { return title }
         // One text run truncates once, after giving the main title its full width.
         return title + Text("  (\(subtitle))")
             .font(.system(size: 12))
@@ -480,14 +500,14 @@ struct TrackRow: View {
 
     private var likeAndDuration: some View {
         HStack(spacing: 8) {
-            if style == .albumTrack {
-                // AM 专辑曲目行不显示时长，行尾是三点菜单（复用长按菜单）。
+            if style == .albumTrack || style == .artistTop {
+                // AM 专辑曲目行/歌手歌曲排行不显示时长，行尾是三点菜单（复用长按菜单）。
                 Menu {
                     contextMenuItems
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(style == .artistTop ? Color.primary.opacity(0.9) : Color.secondary)
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
@@ -589,7 +609,7 @@ struct TrackRow: View {
     private var contextMenuItems: some View {
         let account = AccountStore.shared
         Button("播放") { onPlay() }
-        if style == .albumTrack, account.provider(for: track).supportsFavoriteChanges {
+        if style == .albumTrack || style == .artistTop, account.provider(for: track).supportsFavoriteChanges {
             let liked = account.isLiked(track.id)
             Button(liked ? String(localized: "取消喜欢") : String(localized: "加入资料库")) {
                 Task { await account.toggleLike(trackID: track.id) }
@@ -993,6 +1013,8 @@ struct TrackListView: View {
     var showsLikeButton = true
     var showsAlbumSubtitle = false
     var albumArtistName: String?
+    /// Optional per-track subtitle used by the AM artist top-song rows.
+    var rowSubtitle: ((Track) -> String?)?
     var columns = 1
     /// Defaults to the shared iPad library style, including horizontal song shelves.
     var showsRowSeparators: Bool? = nil
@@ -1089,6 +1111,7 @@ struct TrackListView: View {
             showsLikeButton: showsLikeButton,
             showsAlbumSubtitle: showsAlbumSubtitle,
             albumArtistName: style == .albumTrack ? albumArtistName : nil,
+            artistTopSubtitle: style == .artistTop ? rowSubtitle?(track) : nil,
             trailingText: trailingText?(track),
             removableFromPlaylistID: removableFromPlaylistID,
             onRemoved: { onRemoved?(track) },
@@ -1130,12 +1153,17 @@ struct TrackListView: View {
                hasFollowingRow(at: index) {
                 MusicLibrarySeparator(
                     leadingInset: separatorLeadingInset + (selection == nil ? 0 : 32),
-                    trailingInset: Theme.Layout.trackRowHorizontalInset)
+                    trailingInset: Theme.Layout.trackRowHorizontalInset,
+                    color: style == .artistTop ? Color.primary.opacity(0.20) : nil)
             }
         }
     }
 
     private var separatorLeadingInset: CGFloat {
+        if style == .artistTop {
+            // 歌手页热门歌曲：分隔线与歌名起点对齐（封面 48 + 行内间距）。
+            return Theme.Layout.trackRowHorizontalInset + Theme.Layout.trackArtworkSize + Theme.Spacing.control
+        }
         if style == .albumTrack {
             // 专辑内页分隔线与歌名起点对齐（曲序号列 + 行内间距）。
             return Theme.Layout.trackRowHorizontalInset + 28 + Theme.Spacing.control

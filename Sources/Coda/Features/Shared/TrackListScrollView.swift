@@ -35,10 +35,12 @@ struct MusicLibraryTrackLayout: DynamicProperty {
 struct MusicLibrarySeparator: View {
     var leadingInset: CGFloat = 0
     var trailingInset: CGFloat = 0
+    /// Optional explicit tone (the dark artist page uses a slightly stronger rule).
+    var color: Color? = nil
 
     var body: some View {
         Rectangle()
-            .fill(Color.primary.opacity(0.06))
+            .fill(color ?? Color.primary.opacity(0.06))
             .frame(height: 0.5)
             .padding(.leading, leadingInset)
             .padding(.trailing, trailingInset)
@@ -49,18 +51,19 @@ struct MusicLibrarySeparator: View {
 
 private struct MusicLibraryTrackPanel: ViewModifier {
     let enabled: Bool
+    var verticalPadding = true
 
     func body(content: Content) -> some View {
         content
-            .padding(.vertical, enabled ? Theme.Spacing.component : 0)
+            .padding(.vertical, enabled && verticalPadding ? Theme.Spacing.component : 0)
             .padding(.horizontal, Theme.Layout.trackListInset)
     }
 }
 
 extension View {
 
-    func musicLibraryTrackPanel(_ enabled: Bool) -> some View {
-        modifier(MusicLibraryTrackPanel(enabled: enabled))
+    func musicLibraryTrackPanel(_ enabled: Bool, verticalPadding: Bool = true) -> some View {
+        modifier(MusicLibraryTrackPanel(enabled: enabled, verticalPadding: verticalPadding))
     }
 }
 
@@ -178,8 +181,13 @@ struct MusicTrackPanel: View {
     /// 专辑内页用 `.albumTrack` 行样式；其他页面保持 `.likedMusic`。
     var style: TrackRowStyle = .likedMusic
     var albumArtistName: String?
+    /// Optional per-track subtitle for `.artistTop` rows (album · year).
+    var rowSubtitle: ((Track) -> String?)?
     /// 专辑内页等 AM 式单列列表：即使 iPad / Mac 宽屏也保持单列曲目与缩进。
     var forceSingleColumn = false
+    /// Non-horizontal panels default to 16pt top/bottom inset; the AM artist
+    /// page positions its top-song list with its own exact top spacing.
+    var showsVerticalPanelPadding = true
     var removableFromPlaylistID: Int?
     var onRemoved: ((Track) -> Void)?
     var onDeleteFromCloud: ((Track) -> Void)?
@@ -202,7 +210,7 @@ struct MusicTrackPanel: View {
             horizontalShelf
         } else {
             songList()
-                .musicLibraryTrackPanel(true)
+                .musicLibraryTrackPanel(true, verticalPadding: showsVerticalPanelPadding)
         }
     }
 
@@ -210,6 +218,7 @@ struct MusicTrackPanel: View {
         TrackListView(tracks: tracks, displayLimit: displayLimit, rowIDs: rowIDs, style: style,
                       showsLikeButton: showsLikeButton, showsAlbumSubtitle: style != .albumTrack,
                       albumArtistName: albumArtistName,
+                      rowSubtitle: rowSubtitle,
                       // Same column rule as the loading skeleton, so rows keep their width when loaded.
                       columns: forceSingleColumn ? 1 : MusicLibraryTrackLayout.columns(contentWidth: contentWidth, isPhone: isCompact),
                       showsRowSeparators: showsRowSeparators,
