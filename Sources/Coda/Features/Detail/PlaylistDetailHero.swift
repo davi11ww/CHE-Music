@@ -23,6 +23,9 @@ struct PlaylistHeader<Actions: View>: View {
     /// then show it below the action row instead of above the hero.
     var searchBelowActions = false
     var searchRevealed = true
+    /// Optional navigation destination used to report this header's true
+    /// artwork frame to the shared-element cover transition.
+    var sharedDestination: Destination? = nil
     @ViewBuilder var actions: () -> Actions
 
     var body: some View {
@@ -63,7 +66,8 @@ struct PlaylistHeader<Actions: View>: View {
                         PlaylistDetailHero(artworkURL: artworkURL, title: title,
                                                subtitle: subtitle, avatarURL: avatarURL,
                                                metadataText: metadataText, isLoading: isLoading,
-                                               bottomPadding: 0) {
+                                               bottomPadding: 0,
+                                               sharedDestination: sharedDestination) {
                             VStack(spacing: Theme.Spacing.component) {
                                 actions()
                                 if searchBelowActions {
@@ -307,6 +311,7 @@ struct PlaylistDetailHero<Actions: View>: View {
     var showsAvatar = true
     var isLoading = false
     var bottomPadding: CGFloat = Theme.Spacing.small
+    var sharedDestination: Destination? = nil
     @ViewBuilder var actions: () -> Actions
 
     @State private var availableWidth: CGFloat = 320
@@ -422,6 +427,7 @@ struct PlaylistDetailHero<Actions: View>: View {
             .frame(width: size, height: size)
             .clipShape(RoundedRectangle(cornerRadius: circularArtwork ? size / 2 : 12,
                                         style: .continuous))
+            .sharedCardDestinationAnchor(sharedDestination)
     }
 }
 

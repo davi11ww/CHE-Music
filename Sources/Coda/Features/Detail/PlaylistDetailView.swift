@@ -368,6 +368,7 @@ struct PlaylistDetailView: View {
                 }
                 .id(cover.url)
                 .transition(.opacity)
+                .sharedCardDestinationAnchor(.playlist(playlistID))
             } else {
                 playlistHeader(detail)
             }
@@ -417,7 +418,8 @@ struct PlaylistDetailView: View {
             metadataText: metadataText(detail),
             filter: $model.filter, searchFocused: $searchFocused,
             searchBelowActions: usesPhoneHeader,
-            searchRevealed: searchRevealed
+            searchRevealed: searchRevealed,
+            sharedDestination: .playlist(playlistID)
         ) {
             detailActions(detail)
         }

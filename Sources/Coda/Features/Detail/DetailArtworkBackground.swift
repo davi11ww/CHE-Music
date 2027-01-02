@@ -402,6 +402,10 @@ struct DetailArtworkBackground: ViewModifier {
     /// last track and release section. No blurred-image seam or black base;
     /// the cover's own bottom fade ends on exactly the same page colour.
     var albumToneBackdrop = false
+    /// Tone sampled from the shared-card snapshot at push time, shown until
+    /// the full artwork assets resolve so the hand-off never flashes the
+    /// warm fallback colour before the cover-derived tone appears.
+    var albumToneSeed: Color? = nil
     @Environment(\.colorScheme) private var systemScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var assets: DetailArtworkAssets?
@@ -428,11 +432,15 @@ struct DetailArtworkBackground: ViewModifier {
     }
 
     private var albumHeaderBase: Color {
-        assets?.albumToneBase(targetLuminance: 0.038) ?? DetailArtworkAssets.albumHeaderFallback
+        if let assets { return assets.albumToneBase(targetLuminance: 0.038) }
+        if let albumToneSeed { return albumToneSeed }
+        return DetailArtworkAssets.albumHeaderFallback
     }
 
     private var albumPageBase: Color {
-        assets?.albumToneBase(targetLuminance: 0.019) ?? DetailArtworkAssets.albumPageFallback
+        if let assets { return assets.albumToneBase(targetLuminance: 0.019) }
+        if let albumToneSeed { return albumToneSeed }
+        return DetailArtworkAssets.albumPageFallback
     }
 
     private var forcedDarkBackdrop: Bool {

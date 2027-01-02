@@ -1,10 +1,9 @@
 import SwiftUI
 
-/// Shared-element zoom transition between phone album cards and the album page.
-/// Mirrors the existing Now Playing zoom plumbing: the window owns one
-/// `Namespace.ID`, cards become `matchedTransitionSource`s and the album
-/// destination opts into `.navigationTransition(.zoom(...))` only on iPhone.
-/// iPad / Mac and non-card entry points keep the ordinary NavigationStack push.
+/// Legacy identifiers kept for source compatibility. The phone transition is
+/// now the non-blocking 2D shared-element implementation in
+/// `SharedCardTransition.swift`; album cards only opt in through
+/// `albumCardZoomSource(albumID:cornerRadius:)` below.
 struct AlbumTransitionID: Hashable {
     let albumID: Int
 }
@@ -20,9 +19,7 @@ extension EnvironmentValues {
     }
 }
 
-/// Counts visible album-card sources so a destination opened from a real card
-/// requests the zoom transition, while a route opened from a track row or
-/// context menu without a card on screen stays a plain push.
+/// Retained so existing call sites that read `hasSource` keep compiling.
 final class AlbumCardZoomRegistry {
     static let shared = AlbumCardZoomRegistry()
     private var counts: [Int: Int] = [:]
@@ -43,65 +40,22 @@ final class AlbumCardZoomRegistry {
     }
 }
 
-/// Marks a phone album card (the whole cover + title + subtitle card) as the
-/// zoom source for its album id. No-op off iPhone or without a namespace.
-private struct AlbumCardZoomSourceModifier: ViewModifier {
-    let albumID: Int?
-    let cornerRadius: CGFloat
-
-    @Environment(\.albumCardTransitionNamespace) private var namespace
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        #if os(iOS)
-        if #available(iOS 18.0, *),
-           UIDevice.current.userInterfaceIdiom == .phone,
-           let albumID, let namespace {
-            content
-                .matchedTransitionSource(id: AlbumTransitionID(albumID: albumID), in: namespace) { source in
-                    source.clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                }
-                .onAppear { AlbumCardZoomRegistry.shared.register(albumID) }
-                .onDisappear { AlbumCardZoomRegistry.shared.unregister(albumID) }
-        } else {
-            content
-        }
-        #else
-        content
-        #endif
-    }
-}
-
-/// Applied to the album page destination. `requested` is captured when the
-/// destination view is first created, so the source card unregistering during
-/// the push cannot flip the transition off mid-flight.
+/// Kept as a no-op modifier: navigation transitions no longer use SwiftUI's
+/// system zoom (which locks touches for the whole push/pop animation).
 struct AlbumZoomDestinationModifier: ViewModifier {
     let albumID: Int
     let requested: Bool
 
-    @Environment(\.albumCardTransitionNamespace) private var namespace
-
-    @ViewBuilder
     func body(content: Content) -> some View {
-        #if os(iOS)
-        if #available(iOS 18.0, *),
-           UIDevice.current.userInterfaceIdiom == .phone,
-           requested, let namespace {
-            content.navigationTransition(
-                .zoom(sourceID: AlbumTransitionID(albumID: albumID), in: namespace)
-            )
-        } else {
-            content
-        }
-        #else
         content
-        #endif
     }
 }
 
 extension View {
-    /// Attach to a card that navigates to `Destination.album(id)`.
-    func albumCardZoomSource(albumID: Int?, cornerRadius: CGFloat = Theme.Radius.cover) -> some View {
-        modifier(AlbumCardZoomSourceModifier(albumID: albumID, cornerRadius: cornerRadius))
+    /// Attach to an album card's cover artwork that pushes `Destination.album(id)`.
+    func albumCardZoomSource(albumID: Int?, cornerRadius: CGFloat = Theme.Radius.cover,
+                             artworkURL: URL? = nil) -> some View {
+        sharedCardSource(destination: albumID.map { Destination.album($0) }, cornerRadius: cornerRadius,
+                         artworkURL: artworkURL)
     }
 }

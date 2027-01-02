@@ -355,6 +355,14 @@ struct CoverCardBody: View {
                     }
                 }
                 .animation(AppAnimation.spring, value: isHovering)
+                // The shared element is the cover artwork itself so its window
+                // snapshot never includes the transparent title area or a
+                // rounded-corner page-background wedge. Album cards use the
+                // album route; playlist cards use the playlist route.
+                .albumCardZoomSource(albumID: albumZoomID, cornerRadius: cornerRadius,
+                                     artworkURL: coverURL)
+                .sharedCardSource(destination: albumZoomID == nil ? playlistID.map { Destination.playlist($0) } : nil,
+                                  cornerRadius: cornerRadius, artworkURL: coverURL)
 
             Text(title)
                 .font(Theme.Typography.body.weight(.medium))
@@ -373,7 +381,6 @@ struct CoverCardBody: View {
         }
         .modifier(CoverCardWidth(size: flexibleWidth ? nil : size))
         .contentShape(Rectangle())
-        .albumCardZoomSource(albumID: albumZoomID, cornerRadius: cornerRadius)
         #if os(macOS)
         .modifier(ConditionalHover(enabled: onPlay != nil) { isHovering = $0 })
         #endif

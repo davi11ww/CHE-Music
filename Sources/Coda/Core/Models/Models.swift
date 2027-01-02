@@ -285,6 +285,22 @@ struct AlbumDetail: Decodable, Hashable {
         case id, name, picUrl, artist, publishTime, description, company, size, subType, genre, copyright
     }
 
+    init(id: Int, name: String, picUrl: String?, artist: ArtistSummary?, publishTime: Int = 0,
+         description: String? = nil, company: String? = nil, size: Int = 0,
+         subType: String? = nil, genre: String? = nil, copyright: String? = nil) {
+        self.id = id
+        self.name = name
+        self.picUrl = picUrl
+        self.artist = artist
+        self.publishTime = publishTime
+        self.description = description
+        self.company = company
+        self.size = size
+        self.subType = subType
+        self.genre = genre
+        self.copyright = copyright
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int.self, forKey: .id)

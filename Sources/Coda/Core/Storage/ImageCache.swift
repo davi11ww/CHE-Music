@@ -491,26 +491,33 @@ struct CachedImageState {
 struct CachedAsyncImage<Placeholder: View>: View {
     let url: URL?
     var animated: Bool = true
+    /// Optional already-available bitmap (e.g. the shared-card snapshot
+    /// handed over at push time). It is shown until the requested URL loads,
+    /// but unlike a memory-cache hit it does not skip the real fetch.
+    var seedImage: PlatformImage? = nil
     @ViewBuilder var placeholder: () -> Placeholder
 
     @State private var imageState: CachedImageState
 
-    init(url: URL?, animated: Bool = true,
+    init(url: URL?, animated: Bool = true, seedImage: PlatformImage? = nil,
          @ViewBuilder placeholder: @escaping () -> Placeholder) {
         self.url = url
         self.animated = animated
+        self.seedImage = seedImage
         self.placeholder = placeholder
         // Seed from the in-memory cache so a re-created view (e.g. the iOS 26
         // tab-bar accessory rebuilt on a tab switch, #46) shows already-decoded
         // artwork immediately instead of flashing the placeholder.
-        let seeded = url.flatMap { ImageCache.shared.cachedImage(for: $0) }
+        let seeded = url.flatMap { ImageCache.shared.cachedImage(for: $0) } ?? seedImage
         _imageState = State(initialValue: CachedImageState(url: url, image: seeded))
     }
 
     var body: some View {
         // A reused row keeps its State. Resolve an already decoded cover
         // synchronously when the URL changes, before the new task runs.
-        let image = imageState.image(for: url) ?? url.flatMap({ ImageCache.shared.cachedImage(for: $0) })
+        let image = imageState.image(for: url)
+            ?? url.flatMap({ ImageCache.shared.cachedImage(for: $0) })
+            ?? seedImage
         ZStack {
             // Without a crossfade the placeholder is fully covered once the
             // cover is present; skip drawing it under every scrolling row.
@@ -526,13 +533,13 @@ struct CachedAsyncImage<Placeholder: View>: View {
         }
         .task(id: url) {
             guard let url else {
-                imageState = CachedImageState()
+                imageState = CachedImageState(url: nil, image: seedImage)
                 return
             }
             // Synchronous memory hit first — no actor hop, no placeholder frame.
             let memoryHit = ImageCache.shared.cachedImage(for: url)
             if imageState.url != url || memoryHit != nil {
-                imageState = CachedImageState(url: url, image: memoryHit)
+                imageState = CachedImageState(url: url, image: memoryHit ?? seedImage)
             }
             guard memoryHit == nil else { return }
             let cached = await ImageCache.shared.image(for: url) { preview in
