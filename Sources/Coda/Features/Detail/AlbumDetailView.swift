@@ -1776,7 +1776,7 @@ private struct AlbumPhoneHeroCover: View {
     let motionPageActive: Bool
     let toneColor: Color
     @ObservedObject var fx: AlbumScrollFX
-    let seedImage: PlatformImage? = nil
+    var seedImage: PlatformImage? = nil
 
     @State private var motionReady = false
     @State private var motionFailed = false
