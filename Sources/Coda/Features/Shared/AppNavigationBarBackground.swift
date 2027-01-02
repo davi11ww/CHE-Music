@@ -211,6 +211,7 @@ private struct AppNavigationBarBackground: ViewModifier {
     @State private var mainTitleHidden: Bool?
     @State private var pageBackground: Color?
     @State private var pageBleeds = false
+    @State private var pageTopScrollEdgeHidden = false
     var phoneLayout = PhonePageLayout()
     @Environment(\.phoneLandscapeChrome) private var phoneLandscapeChrome
     #if os(macOS)
@@ -222,7 +223,7 @@ private struct AppNavigationBarBackground: ViewModifier {
             // Every page, not just album/artist: content dissolves under
             // the navigation bar with the soft scroll edge, Apple Music
             // style — never the hard separator line under the bar.
-            .modifier(SoftTopScrollEdge())
+            .modifier(SoftTopScrollEdge(hidden: pageTopScrollEdgeHidden))
             .toolbarRole(.navigationStack)
             .toolbar(phoneLayout.isEnabled && !phoneLandscapeChrome ? .visible : .hidden, for: .navigationBar)
             .modifier(PhoneNavigationGlass(backgroundColor: pageBackground, bleedsToTop: pageBleeds))
@@ -242,6 +243,7 @@ private struct AppNavigationBarBackground: ViewModifier {
             #endif
             .onPreferenceChange(AppPageBackgroundKey.self) { pageBackground = $0 }
             .onPreferenceChange(AppPageBleedKey.self) { pageBleeds = $0 ?? false }
+            .onPreferenceChange(AppPageTopScrollEdgeHiddenKey.self) { pageTopScrollEdgeHidden = $0 }
     }
 
     private func titleTracking(_ content: Content) -> some View {
@@ -280,10 +282,15 @@ private struct AppNavigationBarBackground: ViewModifier {
 /// separator line. The soft style dissolves content into the bar instead.
 /// Applied at the navigation root so every page inherits it.
 private struct SoftTopScrollEdge: ViewModifier {
+    var hidden = false
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
-            content.scrollEdgeEffectStyle(.soft, for: .top)
+            if hidden {
+                content.scrollEdgeEffectHidden(true, for: .top)
+            } else {
+                content.scrollEdgeEffectStyle(.soft, for: .top)
+            }
         } else {
             content
         }

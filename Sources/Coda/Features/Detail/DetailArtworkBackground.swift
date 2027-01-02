@@ -12,13 +12,23 @@ final class DetailArtworkAssets: @unchecked Sendable {
     let red: Double
     let green: Double
     let blue: Double
+    /// Un-blended artwork mean RGB. Existing pages keep using the neutralised
+    /// `red/green/blue` palette; the AM artist page derives its tinted dark
+    /// base from these source values so its mauve hue is not flattened to gray.
+    let sourceRed: Double
+    let sourceGreen: Double
+    let sourceBlue: Double
     let isDark: Bool
     let blurredImage: CGImage?
 
-    init(red: Double, green: Double, blue: Double, isDark: Bool, blurredImage: CGImage?) {
+    init(red: Double, green: Double, blue: Double, isDark: Bool, blurredImage: CGImage?,
+         sourceRed: Double? = nil, sourceGreen: Double? = nil, sourceBlue: Double? = nil) {
         self.red = red
         self.green = green
         self.blue = blue
+        self.sourceRed = sourceRed ?? red
+        self.sourceGreen = sourceGreen ?? green
+        self.sourceBlue = sourceBlue ?? blue
         self.isDark = isDark
         self.blurredImage = blurredImage
     }
@@ -43,6 +53,25 @@ final class DetailArtworkAssets: @unchecked Sendable {
             ? pow(targetLuminance / luminance, 1 / 2.2) : 1
         return Color(.sRGB, red: rgb[0] * scale, green: rgb[1] * scale,
                      blue: rgb[2] * scale, opacity: 1)
+    }
+
+    /// Artist-page base: preserve the artwork's own hue from the raw mean and
+    /// only nudge it toward the slight cool mauve sampled on AM
+    /// (page ≈ rgb(98,95,102), header ≈ rgb(117,114,121) for The Weeknd).
+    /// Previously the neutral blend in `computeAssets` made the whole page
+    /// flat gray. Other pages continue to use `readableBase`/`background`.
+    func artistReadableBase(targetLuminance: Double = 0.18) -> Color {
+        let rgb = [max(0, sourceRed), max(0, sourceGreen), max(0, sourceBlue)]
+        let linear = rgb.map { pow($0, 2.2) }
+        let luminance = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+        let scale = luminance > targetLuminance
+            ? pow(targetLuminance / luminance, 1 / 2.2) : 1
+        let tinted = [
+            min(1, max(0, rgb[0] * scale * 0.97)),
+            min(1, max(0, rgb[1] * scale * 0.985)),
+            min(1, max(0, rgb[2] * scale * 1.04))
+        ]
+        return Color(.sRGB, red: tinted[0], green: tinted[1], blue: tinted[2], opacity: 1)
     }
 }
 
@@ -125,7 +154,8 @@ actor DetailArtworkProvider {
         let assets = DetailArtworkAssets(red: red * sourceWeight + neutral,
                                          green: green * sourceWeight + neutral,
                                          blue: blue * sourceWeight + neutral,
-                                         isDark: isDark, blurredImage: blurred)
+                                         isDark: isDark, blurredImage: blurred,
+                                         sourceRed: red, sourceGreen: green, sourceBlue: blue)
         cache.setObject(Box(assets), forKey: url as NSURL,
                         cost: blurred.map { $0.width * $0.height * 4 } ?? 0)
         return assets
@@ -157,16 +187,19 @@ struct DetailArtworkBackground: ViewModifier {
     private static let artistPageFallback = Color(.sRGB, red: 0.384, green: 0.373, blue: 0.4, opacity: 1)
 
     private var artistHeaderBase: Color {
-        assets?.readableBase(targetLuminance: 0.18) ?? Self.artistHeaderFallback
+        assets?.artistReadableBase(targetLuminance: 0.18) ?? Self.artistHeaderFallback
     }
 
     private var artistPageBase: Color {
-        assets?.readableBase(targetLuminance: 0.122) ?? Self.artistPageFallback
+        assets?.artistReadableBase(targetLuminance: 0.122) ?? Self.artistPageFallback
     }
 
     var phoneLayout = PhonePageLayout()
     private var usesArtworkBackground: Bool {
         enabled && phoneLayout.isEnabled
+    }
+    private var foregroundSchemeValue: ColorScheme {
+        usesArtworkBackground ? (darkArtistBackdrop ? .dark : (foregroundScheme ?? systemScheme)) : systemScheme
     }
 
     func body(content: Content) -> some View {
@@ -207,9 +240,9 @@ struct DetailArtworkBackground: ViewModifier {
                          ? (darkArtistBackdrop ? .dark : (foregroundScheme ?? systemScheme))
                          : systemScheme)
             #if os(iOS)
-            .modifier(LegacyBarColorScheme(scheme: usesArtworkBackground
-                                           ? (darkArtistBackdrop ? .dark : (foregroundScheme ?? systemScheme))
-                                           : systemScheme))
+            .modifier(LegacyBarColorScheme(
+                navigationScheme: darkArtistBackdrop ? .light : foregroundSchemeValue,
+                tabBarScheme: foregroundSchemeValue))
             #endif
             .task(id: "\(artworkURL ?? ""):\(usesArtworkBackground):\(darkArtistBackdrop)") {
                 guard usesArtworkBackground,
@@ -238,33 +271,92 @@ struct DetailArtworkBackground: ViewModifier {
             }
     }
 
-    /// Opaque page base with the hero base fading down into it over the first
-    /// 96pt after the square artist artwork, plus a faint blurred artwork
-    /// texture — matching the AM artist page where the photo dissolves into
-    /// a uniform dark mauve page rather than switching to a light gray band.
+    /// AM artist page backdrop: the sharp hero photo fades into a blurred copy
+    /// of the same artwork, which continues below the square seam using the
+    /// artwork's bottom edge colours and dissolves into the tinted mauve page
+    /// base over 120pt. This removes the flat gray band between the header and
+    /// the featured card while keeping the area behind the title/buttons dark
+    /// enough for white controls. Only pages with `darkArtistBackdrop` use it.
     private func artistBackdropLayer(size: CGSize) -> some View {
+        let width = max(1, size.width)
         let height = max(1, size.height)
-        let headerEnd = min(1, max(0, size.width / height))
-        let fadeEnd = min(1, max(headerEnd, (size.width + 96) / height))
+        let artworkHeight = min(height, width)
+        let headerEnd = min(1, artworkHeight / height)
+        let fadeDistance: CGFloat = 120
+        let fadeEnd = min(1, (artworkHeight + fadeDistance) / height)
         return ZStack(alignment: .top) {
             artistPageBase
-            LinearGradient(stops: [
-                .init(color: artistHeaderBase, location: 0),
-                .init(color: artistHeaderBase, location: headerEnd),
-                .init(color: artistPageBase, location: fadeEnd),
-                .init(color: artistPageBase, location: 1)
-            ], startPoint: .top, endPoint: .bottom)
             if let image = palette.blurredImage {
-                Image(decorative: image, scale: 1)
-                    .resizable().scaledToFill()
-                    .frame(width: size.width, height: size.height)
-                    .opacity(0.14)
-                    .clipped()
+                artistBlurredBackdrop(image, size: size, artworkHeight: artworkHeight,
+                                      headerEnd: headerEnd, fadeEnd: fadeEnd)
+            } else {
+                LinearGradient(stops: [
+                    .init(color: artistHeaderBase, location: 0),
+                    .init(color: artistHeaderBase, location: headerEnd),
+                    .init(color: artistPageBase, location: fadeEnd),
+                    .init(color: artistPageBase, location: 1)
+                ], startPoint: .top, endPoint: .bottom)
             }
-            LinearGradient(colors: [.black.opacity(0.02), .black.opacity(0.12)],
-                           startPoint: .top, endPoint: .bottom)
         }
         .frame(width: size.width, height: size.height)
+        .clipped()
+    }
+
+    private func artistBlurredBackdrop(_ image: CGImage, size: CGSize,
+                                       artworkHeight: CGFloat, headerEnd: CGFloat,
+                                       fadeEnd: CGFloat) -> some View {
+        let width = max(1, size.width)
+        let height = max(1, size.height)
+        let sliceHeight = max(1, image.height / 20)
+        let sliceRect = CGRect(x: 0, y: max(0, image.height - sliceHeight),
+                               width: image.width, height: min(sliceHeight, image.height))
+        let slice = image.cropping(to: sliceRect) ?? image
+        let extensionHeight = max(0, height - artworkHeight)
+
+        func loc(_ extra: CGFloat) -> CGFloat {
+            min(fadeEnd, min(1, (artworkHeight + extra) / height))
+        }
+        let fadeMaskStops: [Gradient.Stop] = [
+            .init(color: .black, location: 0),
+            .init(color: .black, location: headerEnd),
+            .init(color: .black.opacity(0.94), location: loc(12)),
+            .init(color: .black.opacity(0.72), location: loc(48)),
+            .init(color: .black.opacity(0.40), location: loc(82)),
+            .init(color: .black.opacity(0.14), location: loc(104)),
+            .init(color: .clear, location: fadeEnd)
+        ]
+        // Darkening scrim shared across the photo seam and the blurred
+        // continuation (AM button band is a warm, dimmed artwork blur, not a
+        // flat grey panel); it fades out together with the blur mask.
+        let scrimStops: [Gradient.Stop] = [
+            .init(color: .black.opacity(0), location: 0),
+            .init(color: .black.opacity(0), location: headerEnd * 0.45),
+            .init(color: .black.opacity(0.05), location: headerEnd * 0.58),
+            .init(color: .black.opacity(0.13), location: headerEnd * 0.72),
+            .init(color: .black.opacity(0.22), location: headerEnd * 0.86),
+            .init(color: .black.opacity(0.27), location: headerEnd),
+            .init(color: .black.opacity(0.24), location: loc(40)),
+            .init(color: .black.opacity(0.12), location: loc(80)),
+            .init(color: .black.opacity(0), location: fadeEnd)
+        ]
+        return ZStack(alignment: .top) {
+            VStack(spacing: 0) {
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .interpolation(.medium)
+                    .frame(width: width, height: artworkHeight)
+                if extensionHeight > 0 {
+                    Image(decorative: slice, scale: 1)
+                        .resizable()
+                        .interpolation(.medium)
+                        .frame(width: width, height: extensionHeight)
+                }
+            }
+            .frame(width: width, height: height, alignment: .top)
+            LinearGradient(stops: scrimStops, startPoint: .top, endPoint: .bottom)
+        }
+        .mask(LinearGradient(stops: fadeMaskStops, startPoint: .top, endPoint: .bottom))
+        .frame(width: size.width, height: size.height, alignment: .top)
         .clipped()
     }
 
@@ -293,14 +385,17 @@ struct DetailArtworkBackground: ViewModifier {
 /// beneath it; a fixed scheme stops that, and leaves the tab bar at odds with
 /// the mini player above it.
 private struct LegacyBarColorScheme: ViewModifier {
-    let scheme: ColorScheme
+    let navigationScheme: ColorScheme
+    let tabBarScheme: ColorScheme
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content
         } else {
-            content.toolbarColorScheme(scheme, for: .navigationBar, .tabBar)
+            content
+                .toolbarColorScheme(navigationScheme, for: .navigationBar)
+                .toolbarColorScheme(tabBarScheme, for: .tabBar)
         }
     }
 }

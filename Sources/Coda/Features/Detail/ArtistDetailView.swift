@@ -1,4 +1,5 @@
 import SwiftUI
+import Foundation
 
 struct ArtistDetailView: View {
     let artistID: Int
@@ -19,6 +20,13 @@ struct ArtistDetailView: View {
     @State private var showBio = false
     @State private var featuredSavedOverrides: [Int: Bool] = [:]
     @State private var featuredSubscribingAlbumID: Int?
+    /// Apple Music catalog metadata for this artist (storefront top songs and
+    /// latest release). Used only by the phone Apple Music layout; absent until
+    /// the lookup succeeds, in which case the provider metadata below remains
+    /// the fallback.
+    @State private var amTopSongs: [AMArtistTopSong] = []
+    @State private var amLatestRelease: AMArtistLatestRelease?
+    @State private var featuredHydratedAlbum: AlbumSummary?
 
     private let player = PlayerService.shared
     @Environment(\.openDestination) private var openDestination
@@ -48,7 +56,7 @@ struct ArtistDetailView: View {
     var body: some View {
         Group {
             if let artist {
-                SongCollectionSplitPage(bleedsToTop: usesAMLayout) {
+                SongCollectionSplitPage(bleedsToTop: usesAMLayout, hidesTopScrollEdge: usesAMLayout) {
                     profileHeader(artist)
                 } content: {
                     if usesAMLayout {
@@ -84,7 +92,9 @@ struct ArtistDetailView: View {
         }
         .modifier(DetailArtworkBackground(artworkURL: artist?.picUrl,
                                           darkArtistBackdrop: usesAMLayout))
+        .modifier(ArtistAMChrome(active: usesAMLayout))
         .preference(key: AppPageBleedKey.self, value: usesAMLayout && artist != nil)
+        .preference(key: AppPageTopScrollEdgeHiddenKey.self, value: usesAMLayout && artist != nil)
         .loadingCrossfade(artist == nil && isLoading)
         .musicLibraryNavigationTitle(artist?.name ?? String(localized: "歌手"), enabled: true)
         #if os(iOS)
@@ -175,7 +185,7 @@ struct ArtistDetailView: View {
     @ViewBuilder
     private func amContent(_ artist: ArtistSummary) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            let featured = featuredRelease
+            let featured = amFeaturedContent
             if let featured {
                 amFeaturedCard(featured)
                     .padding(.horizontal, layout.contentInset)
@@ -190,7 +200,7 @@ struct ArtistDetailView: View {
                 .padding(.horizontal, layout.contentInset)
                 .padding(.top, featured == nil ? 8 : 22)
                 amTopSongsPanel(artist)
-                    .padding(.top, 6)
+                    .padding(.top, 10)
             }
             amShelves
         }
@@ -198,18 +208,21 @@ struct ArtistDetailView: View {
     }
 
     private func amTopSongsPanel(_ artist: ArtistSummary) -> some View {
-        MusicTrackPanel(tracks: Array(hotSongs.prefix(5)),
-                        scrollsHorizontally: false,
-                        showsHorizontalPanel: false,
-                        source: .artist(artistID),
-                        context: .artist(id: artistID, name: artist.name),
-                        playbackQueue: hotSongs,
-                        showsLikeButton: false,
-                        showsRowSeparators: true,
-                        style: .artistTop,
-                        rowSubtitle: { artistTopSubtitle($0) },
-                        forceSingleColumn: true,
-                        showsVerticalPanelPadding: false)
+        let visible = Array(orderedHotSongs.prefix(5))
+        return MusicTrackPanel(tracks: visible,
+                               scrollsHorizontally: false,
+                               showsHorizontalPanel: false,
+                               source: .artist(artistID),
+                               context: .artist(id: artistID, name: artist.name),
+                               playbackQueue: orderedHotSongs,
+                               showsLikeButton: false,
+                               showsRowSeparators: true,
+                               style: .artistTop,
+                               rowTitle: { artistTopTitle($0) },
+                               rowSubtitle: { artistTopSubtitle($0) },
+                               rowIsExplicit: { artistTopIsExplicit($0) },
+                               forceSingleColumn: true,
+                               showsVerticalPanelPadding: false)
     }
 
     @ViewBuilder
@@ -272,52 +285,104 @@ struct ArtistDetailView: View {
     }
 
     /// The artist's newest release, mirroring Apple Music's featured card.
+    /// Provider order is kept when timestamps are missing instead of sorting a
+    /// page of zero timestamps by local album id (which used to surface an
+    /// older album such as Wicked Games as "latest").
     private var featuredRelease: AlbumSummary? {
         let items = albumPages.items
         guard !items.isEmpty else { return nil }
-        return items.max { lhs, rhs in
+        if let dated = items.filter({ $0.publishTime > 0 }).max(by: { lhs, rhs in
             if lhs.publishTime != rhs.publishTime { return lhs.publishTime < rhs.publishTime }
             return lhs.id < rhs.id
+        }) {
+            return dated
         }
+        return items.first
     }
 
-    private func amFeaturedCard(_ album: AlbumSummary) -> some View {
-        let dateText = releaseDateText(album)
-        let saved = isFeaturedSaved(album)
-        let subscribing = featuredSubscribingAlbumID == album.id
-        let canCollect = provider.supports(.collectionAlbums)
-        return HStack(spacing: 12) {
-            NavigationLink(value: Destination.album(album.id)) {
-                HStack(spacing: 12) {
-                    CachedAsyncImage(url: album.picUrl?.resizedImageURL(640), animated: false)
-                        .frame(width: 96, height: 96)
-                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
-                        .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 0) {
-                        if let dateText {
-                            Text(dateText)
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                        }
-                        Text(album.name)
-                            .font(.system(size: 20, weight: .bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Text(releaseCountText(album))
-                            .font(.system(size: 14))
-                            .foregroundStyle(.white.opacity(0.88))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+    private struct ArtistFeaturedRelease {
+        let title: String
+        let dateText: String?
+        let countText: String
+        let artworkURL: URL?
+        let albumID: Int?
+    }
 
-            Button { toggleFeaturedAlbum(album) } label: {
+    private var amFeaturedContent: ArtistFeaturedRelease? {
+        if let latest = amLatestRelease {
+            let local = localAlbum(matching: latest)
+            return ArtistFeaturedRelease(
+                title: latest.name,
+                dateText: AMArtistTopOrdering.chineseDate(fromAppleDate: latest.releaseDate)
+                    ?? local.flatMap { releaseDateText($0) },
+                countText: latest.countText,
+                artworkURL: local?.picUrl?.resizedImageURL(640)
+                    ?? latest.artworkURL.flatMap(URL.init(string:)),
+                albumID: local?.id
+            )
+        }
+        if let album = featuredHydratedAlbum ?? featuredRelease {
+            return ArtistFeaturedRelease(
+                title: album.name,
+                dateText: releaseDateText(album),
+                countText: releaseCountText(album),
+                artworkURL: album.picUrl?.resizedImageURL(640),
+                albumID: album.id
+            )
+        }
+        return nil
+    }
+
+    private func localAlbum(matching latest: AMArtistLatestRelease) -> AlbumSummary? {
+        let key = AMArtistTopOrdering.normalizedAlbum(latest.name)
+        guard !key.isEmpty else { return nil }
+        return albumPages.items.first { AMArtistTopOrdering.normalizedAlbum($0.name) == key }
+    }
+
+    private func amFeaturedCard(_ featured: ArtistFeaturedRelease) -> some View {
+        let saved = featured.albumID.map { isFeaturedSaved($0) } ?? false
+        let subscribing = featured.albumID == featuredSubscribingAlbumID
+        let canCollect = provider.supports(.collectionAlbums)
+        let mainContent = HStack(spacing: 12) {
+            CachedAsyncImage(url: featured.artworkURL, animated: false)
+                .frame(width: 96, height: 96)
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.standard, style: .continuous))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                if let dateText = featured.dateText {
+                    Text(dateText)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                }
+                Text(featured.title)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(featured.countText)
+                    .font(.system(size: 14))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+
+        return HStack(spacing: 12) {
+            Group {
+                if let albumID = featured.albumID {
+                    NavigationLink(value: Destination.album(albumID)) { mainContent }
+                        .buttonStyle(.plain)
+                } else {
+                    mainContent
+                }
+            }
+
+            Button { toggleFeaturedAlbum(id: featured.albumID) } label: {
                 Image(systemName: saved ? "checkmark" : "plus")
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(.white)
@@ -331,7 +396,7 @@ struct ArtistDetailView: View {
             .opacity(canCollect ? 1 : 0.55)
             .accessibilityLabel(saved ? String(localized: "已加入资料库，点按取消") : String(localized: "加入资料库"))
             .accessibilityValue(saved ? String(localized: "已加入") : String(localized: "未加入"))
-            .accessibilityIdentifier("artistFeaturedSubscribe-\(album.id)")
+            .accessibilityIdentifier("artistFeaturedSubscribe-\(featured.albumID.map(String.init) ?? "catalog")")
         }
         .padding(12)
         .frame(maxWidth: .infinity, minHeight: 120, alignment: .leading)
@@ -358,16 +423,20 @@ struct ArtistDetailView: View {
         return album.isEPOrSingle ? String(localized: "单曲") : String(localized: "专辑")
     }
 
-    private func isFeaturedSaved(_ album: AlbumSummary) -> Bool {
-        if let override = featuredSavedOverrides[album.id] { return override }
+    private func isFeaturedSaved(_ albumID: Int) -> Bool {
+        if let override = featuredSavedOverrides[albumID] { return override }
         if provider == account.provider {
-            return account.likedAlbums.contains { $0.id == album.id }
+            return account.likedAlbums.contains { $0.id == albumID }
         }
-        return AggregateCollections.shared.isCollected(album: album.id)
+        return AggregateCollections.shared.isCollected(album: albumID)
     }
 
-    private func toggleFeaturedAlbum(_ album: AlbumSummary) {
-        let owner = account.provider(for: album.id)
+    private func toggleFeaturedAlbum(id albumID: Int?) {
+        guard let albumID else {
+            ToastCenter.shared.show(String(localized: "当前平台暂未收录该专辑"))
+            return
+        }
+        let owner = account.provider(for: albumID)
         guard owner.supports(.collectionAlbums) else {
             ToastCenter.shared.show(String(localized: "当前平台不支持收藏专辑"))
             return
@@ -376,16 +445,16 @@ struct ArtistDetailView: View {
             ToastCenter.shared.show(String(localized: "请先登录后再加入资料库"))
             return
         }
-        guard featuredSubscribingAlbumID != album.id else { return }
-        let target = !isFeaturedSaved(album)
-        featuredSubscribingAlbumID = album.id
+        guard featuredSubscribingAlbumID != albumID else { return }
+        let target = !isFeaturedSaved(albumID)
+        featuredSubscribingAlbumID = albumID
         let binding = MusicProviderContext.shared.authenticationKey
         Task {
-            defer { if featuredSubscribingAlbumID == album.id { featuredSubscribingAlbumID = nil } }
+            defer { if featuredSubscribingAlbumID == albumID { featuredSubscribingAlbumID = nil } }
             do {
-                try await MusicLibrary.subscribeAlbum(id: album.id, subscribe: target)
+                try await MusicLibrary.subscribeAlbum(id: albumID, subscribe: target)
                 guard binding == MusicProviderContext.shared.authenticationKey else { return }
-                featuredSavedOverrides[album.id] = target
+                featuredSavedOverrides[albumID] = target
                 ToastCenter.shared.show(target ? String(localized: "已收藏专辑") : String(localized: "已取消收藏"))
                 await account.refreshSublists()
             } catch {
@@ -395,14 +464,53 @@ struct ArtistDetailView: View {
         }
     }
 
+    // MARK: - Artist top-song ordering / subtitles (AM catalog + provider fallback)
+
+    private var orderedHotSongs: [Track] {
+        guard !amTopSongs.isEmpty else { return hotSongs }
+        return AMArtistTopOrdering.order(hotSongs, following: amTopSongs)
+    }
+
+    private func matchedAMTopSong(for track: Track) -> AMArtistTopSong? {
+        guard !amTopSongs.isEmpty else { return nil }
+        return amTopSongs.first { AMArtistTopOrdering.matches(song: $0, track: track) }
+    }
+
+    private func artistTopTitle(_ track: Track) -> String {
+        let raw = matchedAMTopSong(for: track)?.name ?? track.name
+        let cleaned = AMArtistTopOrdering.strippingExplicitSuffix(raw)
+        return cleaned.isEmpty ? track.name : cleaned
+    }
+
+    private func artistTopIsExplicit(_ track: Track) -> Bool {
+        if track.isExplicit { return true }
+        guard let rating = matchedAMTopSong(for: track)?.contentRating?.lowercased() else { return false }
+        return rating == "explicit"
+    }
+
     /// Apple Music 歌手页歌曲排行副标题：专辑名 · 年份。
     private func artistTopSubtitle(_ track: Track) -> String {
-        let albumName = track.album.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let year = albumPages.items.first { $0.id == track.album.id }?.publishYear ?? ""
+        if let song = matchedAMTopSong(for: track) {
+            let albumName = AMArtistTopOrdering.strippingExplicitSuffix(song.albumName)
+            let year = song.yearText ?? localReleaseYear(track)
+            if albumName.isEmpty {
+                return year.isEmpty ? track.artistNames : year
+            }
+            return year.isEmpty ? albumName : "\(albumName) · \(year)"
+        }
+        let albumName = AMArtistTopOrdering.strippingExplicitSuffix(track.album.name)
+        let year = localReleaseYear(track)
         if albumName.isEmpty {
             return year.isEmpty ? track.artistNames : year
         }
         return year.isEmpty ? albumName : "\(albumName) · \(year)"
+    }
+
+    private func localReleaseYear(_ track: Track) -> String {
+        let album = albumPages.items.first { $0.id == track.album.id }
+            ?? (featuredHydratedAlbum?.id == track.album.id ? featuredHydratedAlbum : nil)
+        guard let year = album?.publishYear, !year.isEmpty else { return "" }
+        return year.hasSuffix("年") ? year : "\(year)年"
     }
 
     // MARK: - Top-right share / more capsule (AM proportions)
@@ -510,18 +618,19 @@ struct ArtistDetailView: View {
         return HStack(spacing: 24) {
             Button { showBio = true } label: {
                 Image(systemName: "info")
-                    .font(.system(size: 22, weight: .semibold))
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.16), radius: 1.2, y: 0.5)
                     .frame(width: 48, height: 48)
-                    .compatGlass(interactive: true, in: Circle())
+                    .compatClearGlass(interactive: true, in: Circle())
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(.white)
             .accessibilityLabel("歌手简介")
             .accessibilityIdentifier("artistInfo")
 
             Button {
-                player.play(tracks: hotSongs, source: .artist(artistID),
+                player.play(tracks: orderedHotSongs, source: .artist(artistID),
                             context: .artist(id: artistID, name: artist.name))
             } label: {
                 AMArtistPlayGlyph()
@@ -534,13 +643,14 @@ struct ArtistDetailView: View {
 
             Button(action: toggleFollow) {
                 Image(systemName: isFollowed ? "star.fill" : "star")
-                    .font(.system(size: 23, weight: .medium))
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.16), radius: 1.2, y: 0.5)
                     .frame(width: 48, height: 48)
-                    .compatGlass(interactive: true, in: Circle())
+                    .compatClearGlass(interactive: true, in: Circle())
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(.white)
             .disabled(!canSave || isUpdatingFollow)
             .opacity(canSave ? 1 : 0.55)
             .accessibilityLabel(isFollowed ? String(localized: "取消关注歌手") : String(localized: "关注歌手"))
@@ -572,6 +682,9 @@ struct ArtistDetailView: View {
         if authentication != binding {
             authentication = binding; isFollowed = false; similar = []
             featuredSavedOverrides = [:]
+            amTopSongs = []
+            amLatestRelease = nil
+            featuredHydratedAlbum = nil
             albumPages.replace([], hasMore: false)
         }
         let key = "\(artistID):\(binding ?? "guest"):\(account.libraryRevision)"
@@ -592,6 +705,12 @@ struct ArtistDetailView: View {
             hotSongs = response.hotSongs
             isFollowed = response.artist.followed || account.likedArtists.contains { $0.id == artistID }
             isLoading = false
+            let artistName = response.artist.name
+            // Only the phone AM artist page consumes Apple catalog metadata; iPad,
+            // Mac and legacy layouts make no additional catalog request.
+            let catalogTask: Task<AMArtistOverview?, Never>? = usesAMLayout
+                ? Task { await AMArtistCatalogLookup.overview(artistName: artistName) }
+                : nil
 
             if let following = provider.platform as? any PlatformArtistFollowState, account.isLoggedIn(on: provider) {
                 let followed = try? await MusicProviderContext.scope(provider) { try await following.isArtistFollowed(id: artistID) }
@@ -618,6 +737,40 @@ struct ArtistDetailView: View {
                     similar = result
                 }
             } else { similar = [] }
+
+            let overview = await catalogTask?.value
+            guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
+            if usesAMLayout {
+                amTopSongs = overview?.topSongs ?? []
+                amLatestRelease = overview?.latestRelease
+                featuredHydratedAlbum = nil
+                if overview?.latestRelease == nil, let base = featuredRelease,
+                   base.publishTime == 0 || base.size == 0 {
+                    if let detailResponse = try? await MusicLibrary.album(id: base.id) {
+                        guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
+                        let detail = detailResponse.album
+                        let count = detail.size > 0 ? detail.size
+                            : (detailResponse.songs.isEmpty ? base.size : detailResponse.songs.count)
+                        let date = detail.publishTime > 0 ? detail.publishTime : base.publishTime
+                        if date > 0 || count > 0 {
+                            featuredHydratedAlbum = AlbumSummary(
+                                id: base.id,
+                                name: base.name,
+                                picUrl: base.picUrl ?? detail.picUrl,
+                                artistName: base.artistName,
+                                publishTime: date,
+                                size: count,
+                                subType: base.subType ?? detail.subType,
+                                alias: base.alias
+                            )
+                        }
+                    }
+                }
+            } else {
+                amTopSongs = []
+                amLatestRelease = nil
+                featuredHydratedAlbum = nil
+            }
             success = refreshGate.accepts(ticket) && binding == MusicProviderContext.shared.authenticationKey
         } catch {
             guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
@@ -632,7 +785,7 @@ struct ArtistDetailView: View {
             // Apple Music 歌手页实机：1:1 方形头图从屏幕顶部铺满，底部溶入暗紫灰底色；
             // 34pt 居中大标题压在头图底缘，无歌曲/专辑数量行；下方 48/72/48 三圆按钮，
             // 再下依次为最新发行玻璃卡与「歌曲排行」竖排列表。
-            AMArtistHeader(artworkURL: artist.picUrl, title: artist.name) {
+            AMArtistHeader(title: artist.name) {
                 CachedAsyncImage(url: artist.picUrl?.resizedImageURL(1536), animated: false)
                     .accessibilityHidden(true)
             } actions: {
@@ -858,28 +1011,35 @@ struct ArtistSectionView: View {
 
 // MARK: - Apple Music artist header / play glyph
 
-/// Apple Music 歌手页头图：430pt 宽设备上 1:1 方形头图贴屏幕顶，底部溶入
-/// 深色取色底；34pt 粗体居中标题压到头图底缘（底 padding 16pt），下方直接
-/// 接 48/72/48 三圆按钮（无元信息行、无顶部暗角、无 72pt 色带尾巴）。
+/// Apple Music 歌手页头图：430pt 宽设备上 1:1 方形头图贴屏幕顶，照片在底部
+/// 渐隐到整页共用的模糊底图（头图下方的模糊延续与底色过渡由
+/// DetailArtworkBackground 统一绘制，接缝无灰色块）；34pt 粗体居中标题压在
+/// 头图底缘（底 padding 16pt），下方直接接 48/72/48 三圆按钮。
 private struct AMArtistHeader<Artwork: View, Actions: View>: View {
-    var artworkURL: String? = nil
     let title: String
     @ViewBuilder var artwork: () -> Artwork
     @ViewBuilder var actions: () -> Actions
 
     @State private var availableWidth: CGFloat = 430
-    @State private var derivedBase: Color?
     @State private var overscroll: CGFloat = 0
 
-    /// Matches DetailArtworkBackground.artistHeaderFallback (sampled AM header base).
-    private static var fallbackBase: Color {
-        Color(.sRGB, red: 0.46, green: 0.447, blue: 0.475, opacity: 1)
-    }
-    private var base: Color { derivedBase ?? Self.fallbackBase }
     private var artworkHeight: CGFloat { availableWidth }
     private var artworkZoom: CGFloat {
         (artworkHeight + overscroll) / max(1, artworkHeight)
     }
+
+    /// AM 实拍：上部 0–50% 原图完全清晰（头发边缘不被雾化）；约 55% 起照片
+    /// 渐隐入同一构图的模糊延续层，到底边接缝完全交给底色层继续向下溶入。
+    private static let photoMaskStops: [Gradient.Stop] = [
+        .init(color: .black, location: 0.00),
+        .init(color: .black, location: 0.50),
+        .init(color: .black.opacity(0.98), location: 0.58),
+        .init(color: .black.opacity(0.86), location: 0.68),
+        .init(color: .black.opacity(0.62), location: 0.78),
+        .init(color: .black.opacity(0.34), location: 0.87),
+        .init(color: .black.opacity(0.12), location: 0.94),
+        .init(color: .clear, location: 1.00)
+    ]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -887,20 +1047,9 @@ private struct AMArtistHeader<Artwork: View, Actions: View>: View {
                 artwork()
                     .frame(width: availableWidth, height: artworkHeight)
                     .clipped()
+                    .mask(LinearGradient(stops: Self.photoMaskStops,
+                                         startPoint: .top, endPoint: .bottom))
                     .scaleEffect(artworkZoom, anchor: .bottom)
-
-                // Photo dissolves into the dark derived base; sampled edges stay
-                // visible behind the title (~15% photo at 0.9 height) and reach
-                // the solid base exactly at the artwork bottom seam.
-                LinearGradient(stops: [
-                    .init(color: .clear, location: 0.0),
-                    .init(color: .clear, location: 0.30),
-                    .init(color: base.opacity(0.32), location: 0.56),
-                    .init(color: base.opacity(0.70), location: 0.78),
-                    .init(color: base.opacity(0.92), location: 0.92),
-                    .init(color: base, location: 1.0)
-                ], startPoint: .top, endPoint: .bottom)
-                .allowsHitTesting(false)
 
                 Text(title)
                     .font(.system(size: 34, weight: .bold))
@@ -937,14 +1086,6 @@ private struct AMArtistHeader<Artwork: View, Actions: View>: View {
             let pull = max(0, minY)
             if abs(pull - overscroll) > 0.5 { overscroll = pull }
         }
-        .task(id: artworkURL) {
-            guard let artworkURL, let url = URL(string: artworkURL),
-                  let assets = await DetailArtworkProvider.shared.assets(for: url),
-                  !Task.isCancelled else { return }
-            withAnimation(.easeInOut(duration: 0.45)) {
-                derivedBase = assets.readableBase(targetLuminance: 0.18)
-            }
-        }
     }
 }
 
@@ -972,5 +1113,276 @@ private struct AMArtistPlayButtonStyle: ButtonStyle {
             .scaleEffect(configuration.isPressed ? 0.96 : 1)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
             .contentShape(Circle())
+    }
+}
+
+// MARK: - Phone artist chrome / Apple Music catalog lookup
+
+/// Phone-only Apple Music artist navigation chrome: AM keeps the status bar
+/// clock/signal dark over the pale top of the hero photo while the floating
+/// glass back/share/more glyphs stay white. `toolbarColorScheme(.light)` (the
+/// scheme of the bar *background*, i.e. dark status-bar content) needs a
+/// visible toolbar background to take effect on iOS 16+, so the background is
+/// made visible with a fully transparent colour; it stays only on this pushed
+/// artist page and never changes the tab bar.
+private struct ArtistAMChrome: ViewModifier {
+    let active: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if active {
+            content
+                .tint(.white)
+                .toolbarBackground(Color.clear, for: .navigationBar)
+                .toolbarBackground(.visible, for: .navigationBar)
+                .toolbarColorScheme(.light, for: .navigationBar)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+private struct AMArtistTopSong: Sendable {
+    let name: String
+    let albumName: String
+    let releaseDate: String?
+    let contentRating: String?
+    let artworkURL: String?
+
+    var yearText: String? {
+        AMArtistTopOrdering.yearText(fromAppleDate: releaseDate)
+    }
+}
+
+private struct AMArtistLatestRelease: Sendable {
+    let name: String
+    let releaseDate: String?
+    let trackCount: Int
+    let artworkURL: String?
+    let isSingle: Bool
+
+    var countText: String {
+        if trackCount > 0 { return String(localized: "\(trackCount) 首歌曲") }
+        let lower = name.lowercased()
+        if isSingle || lower.hasSuffix("- single") || lower.hasSuffix(" - ep") {
+            return String(localized: "单曲")
+        }
+        return String(localized: "专辑")
+    }
+}
+
+private struct AMArtistOverview: Sendable {
+    let artistID: String
+    let topSongs: [AMArtistTopSong]
+    let latestRelease: AMArtistLatestRelease?
+}
+
+/// Storefront catalog lookup through the existing rate-limited
+/// `AppleCatalogClient` (shared WebPlayKid token, serial ≥800ms, cached).
+/// One artist search resolves the exact Apple artist id, then one
+/// `views=top-songs,latest-release` request returns both the AM ordered top
+/// songs (with album name, release date and content rating) and the latest
+/// release card metadata. No example data is hardcoded: if the lookup fails or
+/// no exact artist match exists, callers keep the provider metadata fallback.
+private enum AMArtistCatalogLookup {
+    static func overview(artistName: String) async -> AMArtistOverview? {
+        let name = artistName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+        let storefront = preferredStorefront()
+        guard let search = await AppleCatalogClient.shared.get(
+            path: "/v1/catalog/\(storefront)/search",
+            query: [
+                URLQueryItem(name: "term", value: name),
+                URLQueryItem(name: "types", value: "artists"),
+                URLQueryItem(name: "limit", value: "5")
+            ]
+        ), let artistID = artistID(inSearch: search, artistName: name) else { return nil }
+
+        guard let detail = await AppleCatalogClient.shared.get(
+            path: "/v1/catalog/\(storefront)/artists/\(artistID)",
+            query: [URLQueryItem(name: "views", value: "top-songs,latest-release")]
+        ) else { return nil }
+        return parse(detail: detail, artistID: artistID)
+    }
+
+    private static func preferredStorefront() -> String {
+        let region = Locale.current.region?.identifier.uppercased() ?? ""
+        if region.count == 2, region.allSatisfy(\.isLetter) { return region.lowercased() }
+        if Locale.preferredLanguages.first?.hasPrefix("zh") == true { return "cn" }
+        return "us"
+    }
+
+    private static func artistID(inSearch json: [String: Any], artistName: String) -> String? {
+        guard let results = json["results"] as? [String: Any],
+              let artists = results["artists"] as? [String: Any],
+              let data = artists["data"] as? [[String: Any]] else { return nil }
+        let candidates: [(id: String, name: String)] = data.compactMap { item in
+            guard let attributes = item["attributes"] as? [String: Any],
+                  let name = attributes["name"] as? String,
+                  let id = stringValue(item["id"]), !id.isEmpty,
+                  id.allSatisfy(\.isNumber) else { return nil }
+            return (id, name)
+        }
+        if let exact = candidates.first(where: { $0.name == artistName }) { return exact.id }
+        let target = AMArtistTopOrdering.foldedKey(artistName)
+        return candidates.first { AMArtistTopOrdering.foldedKey($0.name) == target }?.id
+    }
+
+    private static func parse(detail json: [String: Any], artistID: String) -> AMArtistOverview? {
+        guard let data = json["data"] as? [[String: Any]],
+              let first = data.first,
+              let views = first["views"] as? [String: Any] else { return nil }
+
+        let topSongs: [AMArtistTopSong] = {
+            guard let view = views["top-songs"] as? [String: Any],
+                  let list = view["data"] as? [[String: Any]] else { return [] }
+            return list.compactMap { item in
+                guard let attributes = item["attributes"] as? [String: Any],
+                      let name = stringValue(attributes["name"])?
+                        .trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
+                return AMArtistTopSong(
+                    name: name,
+                    albumName: stringValue(attributes["albumName"]) ?? "",
+                    releaseDate: stringValue(attributes["releaseDate"]),
+                    contentRating: stringValue(attributes["contentRating"]),
+                    artworkURL: artworkURLString(attributes["artwork"])
+                )
+            }
+        }()
+
+        let latestRelease: AMArtistLatestRelease? = {
+            guard let view = views["latest-release"] as? [String: Any],
+                  let list = view["data"] as? [[String: Any]],
+                  let item = list.first,
+                  let attributes = item["attributes"] as? [String: Any],
+                  let name = stringValue(attributes["name"])?
+                    .trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
+            let nameLower = name.lowercased()
+            return AMArtistLatestRelease(
+                name: name,
+                releaseDate: stringValue(attributes["releaseDate"]),
+                trackCount: intValue(attributes["trackCount"]) ?? 0,
+                artworkURL: artworkURLString(attributes["artwork"]),
+                isSingle: (attributes["isSingle"] as? Bool) == true || nameLower.hasSuffix("- single")
+            )
+        }()
+
+        guard !topSongs.isEmpty || latestRelease != nil else { return nil }
+        return AMArtistOverview(artistID: artistID, topSongs: topSongs, latestRelease: latestRelease)
+    }
+
+    private static func artworkURLString(_ any: Any?) -> String? {
+        guard let artwork = any as? [String: Any],
+              var url = artwork["url"] as? String, !url.isEmpty else { return nil }
+        url = url.replacingOccurrences(of: "{w}", with: "300")
+            .replacingOccurrences(of: "{h}", with: "300")
+        return url
+    }
+
+    private static func stringValue(_ any: Any?) -> String? {
+        if let string = any as? String { return string }
+        if let number = any as? NSNumber { return number.stringValue }
+        return nil
+    }
+
+    private static func intValue(_ any: Any?) -> Int? {
+        if let number = any as? NSNumber { return number.intValue }
+        if let int = any as? Int { return int }
+        if let string = any as? String { return Int(string) }
+        return nil
+    }
+}
+
+/// Text/identity helpers for matching provider tracks and albums to the
+/// Apple Music artist catalog. Matching is only used to order/annotate real
+/// provider rows; unmatched rows fall back to provider data without invented
+/// years, ratings or links.
+private enum AMArtistTopOrdering {
+    static func order(_ tracks: [Track], following songs: [AMArtistTopSong]) -> [Track] {
+        var remaining = tracks
+        var ordered: [Track] = []
+        ordered.reserveCapacity(tracks.count)
+        for song in songs {
+            guard let index = bestMatchIndex(of: song, in: remaining) else { continue }
+            ordered.append(remaining.remove(at: index))
+        }
+        ordered.append(contentsOf: remaining)
+        return ordered
+    }
+
+    static func bestMatchIndex(of song: AMArtistTopSong, in tracks: [Track]) -> Int? {
+        let key = normalizedTitle(song.name)
+        guard !key.isEmpty else { return nil }
+        let albumKey = normalizedAlbum(song.albumName)
+        var fallback: Int?
+        for (index, track) in tracks.enumerated() where normalizedTitle(track.name) == key {
+            if !albumKey.isEmpty, normalizedAlbum(track.album.name) == albumKey { return index }
+            if fallback == nil { fallback = index }
+        }
+        return fallback
+    }
+
+    static func matches(song: AMArtistTopSong, track: Track) -> Bool {
+        let key = normalizedTitle(song.name)
+        guard !key.isEmpty else { return false }
+        return normalizedTitle(track.name) == key
+    }
+
+    static func strippingExplicitSuffix(_ raw: String) -> String {
+        var value = raw
+        let patterns = [
+            #"\s*[\(\[]\s*explicit\s*[\)\]]\s*$"#,
+            #"\s*-\s*explicit\s*$"#,
+            #"\s+explicit\s*$"#
+        ]
+        for pattern in patterns {
+            value = value.replacingOccurrences(of: pattern, with: "",
+                                               options: [.regularExpression, .caseInsensitive])
+        }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func normalizedTitle(_ raw: String) -> String {
+        var value = strippingExplicitSuffix(raw)
+        let featPattern = #"\s*[\(\[]\s*(?:feat\.?|ft\.?|featuring|with)\b[^\)\]]*[\)\]]"#
+        value = value.replacingOccurrences(of: featPattern, with: "",
+                                           options: [.regularExpression, .caseInsensitive])
+        return foldedKey(value)
+    }
+
+    static func normalizedAlbum(_ raw: String) -> String {
+        var value = strippingExplicitSuffix(raw)
+        let suffixPattern = #"\s*-\s*(?:single|ep|album)\s*$"#
+        value = value.replacingOccurrences(of: suffixPattern, with: "",
+                                           options: [.regularExpression, .caseInsensitive])
+        return foldedKey(value)
+    }
+
+    static func foldedKey(_ raw: String) -> String {
+        let latin = raw.applyingTransform(.toLatin, reverse: false) ?? raw
+        let folded = latin.folding(options: [.diacriticInsensitive, .caseInsensitive, .widthInsensitive],
+                                   locale: Locale(identifier: "zh_CN"))
+        return String(folded.filter { $0.isLetter || $0.isNumber })
+    }
+
+    static func chineseDate(fromAppleDate raw: String?) -> String? {
+        guard let raw else { return nil }
+        let prefix = String(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(10))
+        let parts = prefix.split(separator: "-")
+        guard parts.count == 3,
+              let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]),
+              year > 0, (1...12).contains(month), (1...31).contains(day) else { return nil }
+        return "\(year)年\(month)月\(day)日"
+    }
+
+    static func yearText(fromAppleDate raw: String?) -> String? {
+        guard let raw else { return nil }
+        let prefix = String(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4))
+        guard prefix.count == 4, prefix.allSatisfy(\.isNumber), let year = Int(prefix), year > 0 else { return nil }
+        return "\(year)年"
     }
 }

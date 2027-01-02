@@ -181,8 +181,10 @@ struct MusicTrackPanel: View {
     /// 专辑内页用 `.albumTrack` 行样式；其他页面保持 `.likedMusic`。
     var style: TrackRowStyle = .likedMusic
     var albumArtistName: String?
-    /// Optional per-track subtitle for `.artistTop` rows (album · year).
+    /// Optional per-track title/subtitle/E for `.artistTop` rows.
+    var rowTitle: ((Track) -> String?)?
     var rowSubtitle: ((Track) -> String?)?
+    var rowIsExplicit: ((Track) -> Bool)?
     /// 专辑内页等 AM 式单列列表：即使 iPad / Mac 宽屏也保持单列曲目与缩进。
     var forceSingleColumn = false
     /// Non-horizontal panels default to 16pt top/bottom inset; the AM artist
@@ -218,7 +220,9 @@ struct MusicTrackPanel: View {
         TrackListView(tracks: tracks, displayLimit: displayLimit, rowIDs: rowIDs, style: style,
                       showsLikeButton: showsLikeButton, showsAlbumSubtitle: style != .albumTrack,
                       albumArtistName: albumArtistName,
+                      rowTitle: rowTitle,
                       rowSubtitle: rowSubtitle,
+                      rowIsExplicit: rowIsExplicit,
                       // Same column rule as the loading skeleton, so rows keep their width when loaded.
                       columns: forceSingleColumn ? 1 : MusicLibraryTrackLayout.columns(contentWidth: contentWidth, isPhone: isCompact),
                       showsRowSeparators: showsRowSeparators,

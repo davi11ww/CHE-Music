@@ -104,8 +104,10 @@ struct TrackRow: View {
     /// 专辑内页的主艺人名：仅用于判断某曲目是否需要展开艺人行
     /// （合唱 / featuring 或与主艺人不同时才显示）。
     var albumArtistName: String?
-    /// Apple Music 歌手页热门歌曲行的副标题（专辑名 · 年份）。
+    /// Apple Music 歌手页热门歌曲行的标题/副标题与 E 来源（AM catalog 匹配结果）。
+    var artistTopTitle: String?
     var artistTopSubtitle: String?
+    var artistTopExplicit: Bool?
     var playability: TrackPlayability = .playable
     /// Extra trailing text (e.g. play count for recents).
     var trailingText: String?
@@ -144,7 +146,9 @@ struct TrackRow: View {
     init(track: Track, index: Int, style: TrackRowStyle = .full, playability: TrackPlayability = .playable,
          highlightsTopRanks: Bool = false, showsDuration: Bool = true, showsTrailingActions: Bool = true, showsLikeButton: Bool = true, showsAlbumSubtitle: Bool = false,
          albumArtistName: String? = nil,
+         artistTopTitle: String? = nil,
          artistTopSubtitle: String? = nil,
+         artistTopExplicit: Bool? = nil,
          chartRank: Int? = nil, previousChartRank: Int? = nil, chartGrowthRatio: Double? = nil,
          trailingText: String? = nil, removableFromPlaylistID: Int? = nil, onRemoved: (() -> Void)? = nil,
          onRecommendationReduced: ((Track) -> Void)? = nil, onDeleteFromCloud: ((Track) -> Void)? = nil, onPlay: @escaping () -> Void) {
@@ -161,7 +165,9 @@ struct TrackRow: View {
         self.showsLikeButton = showsLikeButton
         self.showsAlbumSubtitle = showsAlbumSubtitle
         self.albumArtistName = albumArtistName
+        self.artistTopTitle = artistTopTitle
         self.artistTopSubtitle = artistTopSubtitle
+        self.artistTopExplicit = artistTopExplicit
         self.playability = playability
         self.trailingText = trailingText
         self.removableFromPlaylistID = removableFromPlaylistID
@@ -226,12 +232,18 @@ struct TrackRow: View {
                 artwork
             }
 
-            VStack(alignment: .leading, spacing: denseRows ? Theme.Spacing.micro : Theme.Spacing.tight) {
-                HStack(spacing: 5) {
+            VStack(alignment: .leading,
+                   spacing: style == .artistTop ? 1 : (denseRows ? Theme.Spacing.micro : Theme.Spacing.tight)) {
+                HStack(spacing: style == .artistTop ? 6 : 5) {
                     songTitle
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    if style == .albumTrack, track.isExplicit {
+                    if style == .artistTop {
+                        if showsArtistTopExplicit {
+                            ArtistTopExplicitBadge()
+                                .offset(y: -1.5)
+                        }
+                    } else if style == .albumTrack, track.isExplicit {
                         ExplicitTrackBadge()
                     }
                 }
@@ -242,8 +254,8 @@ struct TrackRow: View {
                         }
                         if style == .artistTop {
                             Text(artistTopSubtitle ?? track.artistNames)
-                                .font(.system(size: 15))
-                                .foregroundStyle(.primary.opacity(0.84))
+                                .font(.system(size: 13))
+                                .foregroundStyle(.primary.opacity(0.92))
                                 .lineLimit(1)
                         } else if showsAlbumSubtitle, style != .albumTrack, !track.album.name.isEmpty {
                             Text("\(track.artistNames)\(!isCompact && style == .likedMusic ? " · " : " - ")\(track.album.name)")
@@ -480,14 +492,33 @@ struct TrackRow: View {
         .frame(width: 28)
     }
 
+    private var showsArtistTopExplicit: Bool {
+        artistTopExplicit ?? track.isExplicit
+    }
+
+    private var artistTopDisplayTitle: String {
+        if let artistTopTitle, !artistTopTitle.isEmpty { return artistTopTitle }
+        let patterns = [
+            #"\s*[\(\[]\s*explicit\s*[\)\]]\s*$"#,
+            #"\s*-\s*explicit\s*$"#,
+            #"\s+explicit\s*$"#
+        ]
+        var value = track.name
+        for pattern in patterns {
+            value = value.replacingOccurrences(of: pattern, with: "",
+                                               options: [.regularExpression, .caseInsensitive])
+        }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var songTitle: Text {
         let titleFont: Font
         switch style {
         case .albumTrack: titleFont = Theme.Typography.body
-        case .artistTop: titleFont = .system(size: 17, weight: .semibold)
+        case .artistTop: titleFont = .system(size: 16, weight: .medium)
         default: titleFont = Theme.Typography.trackTitle
         }
-        let title = Text(track.name)
+        let title = Text(style == .artistTop ? artistTopDisplayTitle : track.name)
             .font(titleFont)
             .foregroundColor(isCurrent ? (!isCompact && style == .likedMusic ? Theme.LikedMusic.accent(colorScheme) : Theme.accent) : .primary)
         guard style != .artistTop,
@@ -697,6 +728,24 @@ private struct ExplicitTrackBadge: View {
             .frame(width: 10, height: 11)
             .background(Color.secondary.opacity(0.18), in: RoundedRectangle(cornerRadius: 2, style: .continuous))
             .accessibilityLabel("显式内容")
+    }
+}
+
+/// AM 实拍歌手页排行 E 标：约 12×12pt，白 0.92 圆角底，字母以镂空透出页面底色
+/// （与播放三角相同的 destinationOut 处理），只用于 `.artistTop`，不改专辑页。
+private struct ArtistTopExplicitBadge: View {
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 3.5, style: .continuous)
+                .fill(Color.white.opacity(0.92))
+            Text("E")
+                .font(.system(size: 9, weight: .heavy))
+                .foregroundStyle(.black)
+                .blendMode(.destinationOut)
+        }
+        .frame(width: 12, height: 12)
+        .compositingGroup()
+        .accessibilityLabel("显式内容")
     }
 }
 
@@ -1003,7 +1052,7 @@ struct TrackListView: View {
         #endif
     }
 
-    private let rowSpacing: CGFloat = 1
+    private var rowSpacing: CGFloat { style == .artistTop ? 0 : 1 }
 
     let tracks: [Track]
     var displayLimit: Int?
@@ -1013,8 +1062,10 @@ struct TrackListView: View {
     var showsLikeButton = true
     var showsAlbumSubtitle = false
     var albumArtistName: String?
-    /// Optional per-track subtitle used by the AM artist top-song rows.
+    /// Optional per-track title/subtitle/E used by the AM artist top-song rows.
+    var rowTitle: ((Track) -> String?)?
     var rowSubtitle: ((Track) -> String?)?
+    var rowIsExplicit: ((Track) -> Bool)?
     var columns = 1
     /// Defaults to the shared iPad library style, including horizontal song shelves.
     var showsRowSeparators: Bool? = nil
@@ -1111,7 +1162,9 @@ struct TrackListView: View {
             showsLikeButton: showsLikeButton,
             showsAlbumSubtitle: showsAlbumSubtitle,
             albumArtistName: style == .albumTrack ? albumArtistName : nil,
+            artistTopTitle: style == .artistTop ? rowTitle?(track) : nil,
             artistTopSubtitle: style == .artistTop ? rowSubtitle?(track) : nil,
+            artistTopExplicit: style == .artistTop ? rowIsExplicit?(track) : nil,
             trailingText: trailingText?(track),
             removableFromPlaylistID: removableFromPlaylistID,
             onRemoved: { onRemoved?(track) },
@@ -1154,7 +1207,7 @@ struct TrackListView: View {
                 MusicLibrarySeparator(
                     leadingInset: separatorLeadingInset + (selection == nil ? 0 : 32),
                     trailingInset: Theme.Layout.trackRowHorizontalInset,
-                    color: style == .artistTop ? Color.primary.opacity(0.20) : nil)
+                    color: style == .artistTop ? Color.primary.opacity(0.32) : nil)
             }
         }
     }

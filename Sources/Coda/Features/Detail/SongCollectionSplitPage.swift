@@ -32,15 +32,22 @@ struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
     /// floating back button, Apple Music style, instead of starting below
     /// the navigation bar with an empty band above it.
     var bleedsToTop = false
+    /// Phone artist page only: hide iOS 26's top scroll-edge blur/dimming so
+    /// the hero photo's hair edge and top stay as crisp as Apple Music instead
+    /// of getting the soft frosted cap. Default false keeps album/playlist
+    /// bleeding headers unchanged.
+    var hidesTopScrollEdge = false
     private let callerFile: StaticString
     private let callerLine: UInt
     @ViewBuilder var sidebar: () -> Sidebar
     @ViewBuilder var content: () -> Content
 
-    init(bleedsToTop: Bool = false, file: StaticString = #fileID, line: UInt = #line,
+    init(bleedsToTop: Bool = false, hidesTopScrollEdge: Bool = false,
+         file: StaticString = #fileID, line: UInt = #line,
          @ViewBuilder sidebar: @escaping () -> Sidebar,
          @ViewBuilder content: @escaping () -> Content) {
         self.bleedsToTop = bleedsToTop
+        self.hidesTopScrollEdge = hidesTopScrollEdge
         self.callerFile = file
         self.callerLine = line
         self.sidebar = sidebar
@@ -72,7 +79,7 @@ struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
             // Apple Music's soft scroll edge: content dissolves under
             // the bar instead of meeting a hard horizontal band when
             // the header name scrolls away.
-            .modifier(SoftTopScrollEdge(enabled: bleedsToTop))
+            .modifier(SoftTopScrollEdge(enabled: bleedsToTop, hidden: hidesTopScrollEdge))
             #endif
             .modifier(BleedToTop(enabled: bleedsToTop))
         } else {
@@ -120,12 +127,17 @@ struct SongCollectionSplitPage<Sidebar: View, Content: View>: View {
 /// dissolves into it, Apple Music style, with no abrupt band.
 private struct SoftTopScrollEdge: ViewModifier {
     let enabled: Bool
+    var hidden = false
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if enabled {
             if #available(iOS 26.0, *) {
-                content.scrollEdgeEffectStyle(.soft, for: .top)
+                if hidden {
+                    content.scrollEdgeEffectHidden(true, for: .top)
+                } else {
+                    content.scrollEdgeEffectStyle(.soft, for: .top)
+                }
             } else {
                 content
             }
@@ -135,6 +147,16 @@ private struct SoftTopScrollEdge: ViewModifier {
     }
 }
 #endif
+
+/// Page opt-in consumed by `AppNavigationBarBackground` so the navigation
+/// root's inherited soft top edge is also replaced by `hidden` while the phone
+/// artist page is on top; other pages keep the default soft edge.
+struct AppPageTopScrollEdgeHiddenKey: PreferenceKey {
+    static var defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
 
 /// Lets a phone page's header artwork bleed under the status bar and the
 /// floating back button. The header itself adds the bar's height back into
