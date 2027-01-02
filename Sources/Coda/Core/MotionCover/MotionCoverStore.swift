@@ -852,3 +852,38 @@ extension MotionCoverFetcher {
         return json["results"] as? [[String: Any]] ?? []
     }
 }
+
+// MARK: - Artist page motion backdrop
+
+/// One artist's Apple Music motion background, resolved from the public
+/// artist page (`ArtistDetailHeader.videoArtwork` / `wideVideoArtwork`).
+/// The page is fetched through the same storefront-aware path as motion
+/// covers; the square cut is preferred on phones, with the wide cut as a
+/// fallback. A variant URL is chosen locally so playback stays within the
+/// same phone-sized bitrate ceiling as album motion covers.
+extension MotionCoverFetcher {
+    func artistMotionLookup(appleArtistID: String) async -> ArtistMotionLookupResult {
+        guard !appleArtistID.isEmpty, appleArtistID.allSatisfy(\.isNumber) else { return .none }
+        let html: String
+        do {
+            html = try await page("artist/\(appleArtistID)")
+        } catch {
+            return .unavailable
+        }
+        guard !html.isEmpty, let motion = AppleMusicPage.artistMotion(html) else { return .none }
+        guard let master = motion.squareVideo ?? motion.wideVideo else { return .none }
+        var stream = master
+        if let masterText = try? await text(master),
+           let variant = MotionCoverPlaylist.variant(in: masterText, at: master,
+                                                     widthLimit: 1100,
+                                                     bandwidthLimit: 3_000_000) {
+            stream = variant
+        }
+        return .motion(ArtistMotionBackdrop(
+            appleArtistID: appleArtistID,
+            videoURL: stream,
+            previewImageURL: motion.squarePreview ?? motion.widePreview,
+            backgroundColorHex: motion.backgroundColor
+        ))
+    }
+}

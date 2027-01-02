@@ -107,6 +107,97 @@ enum AppleMusicPage {
               let url = URL(string: address), url.scheme == "https" else { return nil }
         return url
     }
+
+    /// Motion artist artwork embedded in the artist page header. Apple Music's
+    /// web player exposes two cuts: a square (used by the phone artist header)
+    /// and a wide/fullscreen cut. Both are optional and artist-dependent; a
+    /// page whose header carries `videoArtwork: null` simply has no motion
+    /// background and keeps the still artwork.
+    struct ArtistMotion: Equatable, Sendable {
+        let squareVideo: URL?
+        let wideVideo: URL?
+        let squarePreview: URL?
+        let widePreview: URL?
+        let backgroundColor: String?
+    }
+
+    /// Parses the `ArtistDetailHeader` item of an Apple Music artist page.
+    /// Returns nil when the page has no header or no artist motion artwork;
+    /// callers treat that as a normal static-artist page.
+    static func artistMotion(_ html: String) -> ArtistMotion? {
+        guard let sections = sections(in: html) else { return nil }
+        let header = sections
+            .filter { section in
+                let id = (section["id"] as? String ?? "").lowercased()
+                return id.contains("artistdetailheader") || id.contains("artist-detail-header")
+            }
+            .flatMap(items)
+            .first
+        guard let header else { return nil }
+        let square = motionCut(header["videoArtwork"], keys: ["motionArtistSquare1x1"], fallbackContains: "square")
+        let wide = motionCut(header["wideVideoArtwork"],
+                             keys: ["motionArtistFullscreen16x9", "motionArtistWide16x9"],
+                             fallbackContains: "wide")
+            ?? motionCut(header["wideVideoArtwork"], keys: [], fallbackContains: "fullscreen")
+        guard square?.video != nil || wide?.video != nil else { return nil }
+        let color = square?.color ?? wide?.color
+        return ArtistMotion(squareVideo: square?.video,
+                            wideVideo: wide?.video,
+                            squarePreview: square?.preview,
+                            widePreview: wide?.preview,
+                            backgroundColor: color)
+    }
+
+    private struct MotionCut {
+        let video: URL?
+        let preview: URL?
+        let color: String?
+    }
+
+    private static func motionCut(_ artwork: Any?, keys: [String],
+                                  fallbackContains: String) -> MotionCut? {
+        guard let dictionary = (artwork as? Object)?["dictionary"] as? Object else { return nil }
+        var entry: Object?
+        for key in keys {
+            if let value = dictionary[key] as? Object { entry = value; break }
+        }
+        if entry == nil {
+            entry = dictionary.first(where: { pair in
+                pair.key.lowercased().contains(fallbackContains) && pair.value is Object
+            })?.value as? Object
+        }
+        guard let entry else { return nil }
+        let video = httpsURL(entry["video"])
+        guard video != nil else { return nil }
+        let frame = entry["previewFrame"] as? Object
+        let preview = normalizedPreviewURL(frame?["url"])
+        let color = validHexColor(frame?["bgColor"])
+        return MotionCut(video: video, preview: preview, color: color)
+    }
+
+    private static func httpsURL(_ any: Any?) -> URL? {
+        guard let value = any as? String, let url = URL(string: value), url.scheme == "https" else { return nil }
+        return url
+    }
+
+    /// Apple's preview-frame URL is a template (`{w}x{h}{c}.{f}`). Request a
+    /// moderately sized square bitmap; the backdrop pipeline downsamples it to
+    /// 160px before analyzing colours and building its 48px blur.
+    private static func normalizedPreviewURL(_ any: Any?) -> URL? {
+        guard var value = any as? String, !value.isEmpty else { return nil }
+        value = value.replacingOccurrences(of: "{w}", with: "600")
+            .replacingOccurrences(of: "{h}", with: "600")
+            .replacingOccurrences(of: "{c}", with: "bb")
+            .replacingOccurrences(of: "{f}", with: "png")
+        return httpsURL(value)
+    }
+
+    private static func validHexColor(_ any: Any?) -> String? {
+        guard let raw = any as? String else { return nil }
+        let value = raw.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        guard value.count == 6, value.allSatisfy(\.isHexDigit) else { return nil }
+        return value.lowercased()
+    }
 }
 
 /// The two HLS playlists behind a motion cover. Each variant is one fragmented
@@ -117,7 +208,11 @@ enum MotionCoverPlaylist {
     static let maximumBandwidth = 5_000_000
 
     /// The sharpest SDR HEVC rendition up to a phone's width; H.264 otherwise.
-    static func variant(in master: String, at base: URL) -> URL? {
+    /// Optional limits let callers pick a lighter rendition (artist motion
+    /// backgrounds stream while scrolling, so they cap at ~3 Mbps).
+    static func variant(in master: String, at base: URL,
+                        widthLimit: Int = maximumWidth,
+                        bandwidthLimit: Int = maximumBandwidth) -> URL? {
         struct Variant { let url: URL; let width: Int; let bandwidth: Int; let hevc: Bool }
         let lines = master.split(whereSeparator: \.isNewline).map(String.init)
         let variants = zip(lines, lines.dropFirst()).compactMap { line, address -> Variant? in
@@ -126,7 +221,7 @@ enum MotionCoverPlaylist {
                   let codecs = attribute("CODECS", in: line), codecs.hasPrefix("hvc1") || codecs.hasPrefix("avc1"),
                   let width = attribute("RESOLUTION", in: line)?.split(separator: "x").first.flatMap({ Int($0) }),
                   let bandwidth = (attribute("AVERAGE-BANDWIDTH", in: line) ?? attribute("BANDWIDTH", in: line)).flatMap(Int.init),
-                  width <= maximumWidth, bandwidth <= maximumBandwidth,
+                  width <= widthLimit, bandwidth <= bandwidthLimit,
                   let url = URL(string: address, relativeTo: base)?.absoluteURL else { return nil }
             return Variant(url: url, width: width, bandwidth: bandwidth, hevc: codecs.hasPrefix("hvc1"))
         }

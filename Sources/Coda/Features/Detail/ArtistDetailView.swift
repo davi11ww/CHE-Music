@@ -40,9 +40,19 @@ struct ArtistDetailView: View {
     @State private var artistToolbarScheme: ColorScheme = .dark
     @State private var artistChromeProfile: ArtistBackdropChromeProfile = .empty
 
+    /// Apple Music artist id resolved by `AMArtistCatalogLookup`; only the
+    /// phone AM layout asks for the public artist page's motion background.
+    @State private var appleArtistID: String?
+    @StateObject private var artistMotion = ArtistMotionBackdropModel()
+    @State private var isPageVisible = false
+    @State private var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @ObservedObject private var settings = SettingsManager.shared
+
     private let player = PlayerService.shared
     @Environment(\.openDestination) private var openDestination
     @Environment(\.replaceDestination) private var replaceDestination
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var account: AccountStore
     private var layout = ProfileDetailLayout()
 
@@ -102,11 +112,32 @@ struct ArtistDetailView: View {
                 }
             }
         }
-        .modifier(DetailArtworkBackground(artworkURL: artist?.picUrl,
+        .modifier(DetailArtworkBackground(artworkURL: artistBackdropArtworkURL,
+                                          fallbackArtworkURL: artist?.picUrl,
                                           darkArtistBackdrop: usesAMLayout))
         .onPreferenceChange(ArtistBackdropChromeProfileKey.self) { profile in
             if profile != artistChromeProfile { artistChromeProfile = profile }
         }
+        .task(id: artistMotionTaskKey) {
+            guard artistMotionAllowed, let id = appleArtistID else {
+                artistMotion.clear()
+                return
+            }
+            await artistMotion.load(appleArtistID: id)
+        }
+        .onAppear { isPageVisible = true }
+        .onDisappear {
+            isPageVisible = false
+            artistMotion.markVideoHidden()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase != .active { artistMotion.markVideoHidden() }
+        }
+        #if os(iOS)
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
+        #endif
         .modifier(ArtistAMChrome(active: usesAMLayout,
                                  scheme: artistToolbarScheme,
                                  ink: artistToolbarInk))
@@ -1046,6 +1077,7 @@ struct ArtistDetailView: View {
             let overview = await catalogTask?.value
             guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
             if usesAMLayout {
+                appleArtistID = overview?.artistID
                 amTopSongs = overview?.topSongs ?? []
                 amLatestRelease = overview?.latestRelease
                 featuredHydratedAlbum = nil
@@ -1072,6 +1104,7 @@ struct ArtistDetailView: View {
                     }
                 }
             } else {
+                appleArtistID = nil
                 amTopSongs = []
                 amLatestRelease = nil
                 featuredHydratedAlbum = nil
@@ -1089,6 +1122,44 @@ struct ArtistDetailView: View {
         }
     }
 
+    /// Motion background is phone-only and shares the existing dynamic-cover
+    /// preference, Reduce Motion and Low Power Mode guards. When disallowed
+    /// the page never requests video metadata and stays on the static artwork.
+    private var artistMotionAllowed: Bool {
+        #if os(iOS)
+        usesAMLayout && settings.motionCoverEnabled && !reduceMotion && !lowPowerMode
+        #else
+        false
+        #endif
+    }
+
+    private var artistMotionTaskKey: String {
+        "\(artistID)|\(appleArtistID ?? "-")|\(artistMotionAllowed)"
+    }
+
+    /// Resolved video while the first frame is still loading: the header mounts
+    /// its looping player from this, then reports ready/failure back.
+    private var candidateArtistMotion: ArtistMotionBackdrop? {
+        #if os(iOS)
+        guard artistMotionAllowed, !artistMotion.didFail, let backdrop = artistMotion.backdrop else { return nil }
+        return backdrop
+        #else
+        return nil
+        #endif
+    }
+
+    /// Only once the video has actually produced its first frame do the page
+    /// backdrop, toolbar appearance and readability switch over together, so
+    /// the hero video and the seamless blurred backdrop share one palette.
+    private var activeArtistMotion: ArtistMotionBackdrop? {
+        guard let candidate = candidateArtistMotion, artistMotion.videoReady else { return nil }
+        return candidate
+    }
+
+    private var artistBackdropArtworkURL: String? {
+        activeArtistMotion?.previewImageURL?.absoluteString ?? artist?.picUrl
+    }
+
     @ViewBuilder
     private func profileHeader(_ artist: ArtistSummary) -> some View {
         if usesAMLayout {
@@ -1096,12 +1167,17 @@ struct ArtistDetailView: View {
             // 34pt 居中大标题压在头图底缘，无歌曲/专辑数量行；下方 48/72/48 三圆按钮，
             // 再下依次为最新发行玻璃卡与「歌曲排行」竖排列表。
             AMArtistHeader(title: artist.name,
-                           chromeProfile: artistChromeProfile,
+                           chromeProfile: activeArtistMotion == nil ? artistChromeProfile : .empty,
                            onChromeSchemeChange: { scheme in
                                if scheme != artistToolbarScheme {
                                    artistToolbarScheme = scheme
                                }
-                           }) {
+                           },
+                           motionURL: candidateArtistMotion?.videoURL,
+                           motionPlaying: artistMotionAllowed && isPageVisible && scenePhase == .active,
+                           motionMounted: artistMotionAllowed && isPageVisible && scenePhase == .active,
+                           onMotionReady: { artistMotion.markVideoReady() },
+                           onMotionFailure: { artistMotion.markFailed() }) {
                 CachedAsyncImage(url: artist.picUrl?.resizedImageURL(1536), animated: false)
                     .accessibilityHidden(true)
             } actions: {
@@ -1335,12 +1411,19 @@ private struct AMArtistHeader<Artwork: View, Actions: View>: View {
     let title: String
     let chromeProfile: ArtistBackdropChromeProfile
     let onChromeSchemeChange: (ColorScheme) -> Void
+    var motionURL: URL? = nil
+    var motionPlaying: Bool = false
+    var motionMounted: Bool = false
+    var onMotionReady: () -> Void = {}
+    var onMotionFailure: () -> Void = {}
     @ViewBuilder var artwork: () -> Artwork
     @ViewBuilder var actions: () -> Actions
 
     @State private var availableWidth: CGFloat = 430
     @State private var overscroll: CGFloat = 0
     @State private var chromeState = HeaderChromeState()
+    @State private var motionVideoReady = false
+    @State private var isHeroVisible = true
 
     private final class HeaderChromeState {
         var lastMinY: CGFloat = 0
@@ -1378,6 +1461,41 @@ private struct AMArtistHeader<Artwork: View, Actions: View>: View {
                     .mask(LinearGradient(stops: photoMaskStops,
                                          startPoint: .top, endPoint: .bottom))
                     .scaleEffect(artworkZoom, anchor: .bottom)
+
+                #if os(iOS)
+                if let motionURL, motionMounted {
+                    LoopingVideo(url: motionURL,
+                                 playing: motionPlaying && isHeroVisible,
+                                 onReady: {
+                                     if !motionVideoReady { motionVideoReady = true }
+                                     onMotionReady()
+                                 },
+                                 onFailure: {
+                                     motionVideoReady = false
+                                     onMotionFailure()
+                                 })
+                        .frame(width: availableWidth, height: artworkHeight)
+                        .clipped()
+                        .mask(LinearGradient(stops: Self.photoMaskStops,
+                                             startPoint: .top, endPoint: .bottom))
+                        .scaleEffect(artworkZoom, anchor: .bottom)
+                        .opacity(motionVideoReady ? 1 : 0)
+                        .animation(.easeInOut(duration: 0.35), value: motionVideoReady)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                    // The toolbar keeps white ink over the motion page (as on
+                    // AM); a soft top-only scrim keeps status/back/share/more
+                    // readable across bright and dark video frames.
+                    if motionVideoReady {
+                        LinearGradient(colors: [.black.opacity(0.28), .black.opacity(0.08), .clear],
+                                       startPoint: .top, endPoint: .bottom)
+                            .frame(height: min(150, artworkHeight * 0.4))
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
+                #endif
 
                 Text(title)
                     .font(.system(size: 34, weight: .bold))
@@ -1419,11 +1537,19 @@ private struct AMArtistHeader<Artwork: View, Actions: View>: View {
         } action: { minY in
             let pull = max(0, minY)
             if abs(pull - overscroll) > 0.5 { overscroll = pull }
+            let heroVisible = minY > -artworkHeight * 0.99
+            if heroVisible != isHeroVisible { isHeroVisible = heroVisible }
             chromeState.lastMinY = minY
             resolveChrome(minY: minY)
         }
         .onChange(of: chromeProfile) { _ in
             resolveChrome(minY: chromeState.lastMinY)
+        }
+        .onChange(of: motionURL) { _ in
+            motionVideoReady = false
+        }
+        .onChange(of: motionMounted) { mounted in
+            if !mounted { motionVideoReady = false }
         }
     }
 

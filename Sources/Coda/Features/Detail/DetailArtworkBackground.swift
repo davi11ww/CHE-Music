@@ -195,14 +195,22 @@ actor DetailArtworkProvider {
         strongBlur.inputImage = image.clampedToExtent()
         strongBlur.radius = 26
         guard let blurred = strongBlur.outputImage else { return nil }
+        // `clampedToExtent()` leaves an infinite extent; crop back to the
+        // source bounds before downscaling so the Lanczos output has finite,
+        // predictable bounds and no runtime edge-extension border.
+        let sourceRect = image.extent.integral
         let scale = CIFilter.lanczosScaleTransform()
-        scale.inputImage = blurred
+        scale.inputImage = blurred.cropped(to: sourceRect)
         scale.scale = Float(48 / dimension)
         scale.aspectRatio = 1
         guard let scaled = scale.outputImage else { return nil }
         let outputExtent = scaled.extent.integral
-        guard outputExtent.width >= 1, outputExtent.height >= 1 else { return nil }
-        return context.createCGImage(scaled.cropped(to: outputExtent), from: outputExtent,
+        guard outputExtent.width.isFinite, outputExtent.height.isFinite,
+              outputExtent.width >= 1, outputExtent.height >= 1 else { return nil }
+        let normalized = scaled.transformed(by: CGAffineTransform(
+            translationX: -outputExtent.minX, y: -outputExtent.minY))
+        let normalizedRect = CGRect(origin: .zero, size: outputExtent.size)
+        return context.createCGImage(normalized.cropped(to: normalizedRect), from: normalizedRect,
                                      format: .RGBA8, colorSpace: colorSpace)
     }
 
@@ -350,6 +358,11 @@ struct ArtistBackdropChromeProfileKey: PreferenceKey {
 
 struct DetailArtworkBackground: ViewModifier {
     let artworkURL: String?
+    /// Optional second choice when `artworkURL` cannot be decoded. The artist
+    /// page uses this for the motion-artwork preview frame: if that preview
+    /// fails it falls back to the provider's still artist portrait, never to a
+    /// blank or stale background.
+    var fallbackArtworkURL: String? = nil
     var enabled = true
     /// Stay transparent instead of painting the page background (shared aurora behind).
     var transparentWhenDisabled = false
@@ -438,39 +451,67 @@ struct DetailArtworkBackground: ViewModifier {
                 navigationScheme: darkArtistBackdrop ? nil : foregroundSchemeValue,
                 tabBarScheme: foregroundSchemeValue))
             #endif
-            .task(id: "\(artworkURL ?? ""):\(usesArtworkBackground):\(darkArtistBackdrop)") {
-                guard usesArtworkBackground,
-                      let url = artworkURL.flatMap(URL.init(string:)) else { return }
-                let provider = DetailArtworkProvider.shared
-                let cached = await provider.cachedAssets(for: url)
-                let loaded: DetailArtworkAssets?
-                if let cached { loaded = cached }
-                else { loaded = await provider.assets(for: url) }
-                guard !Task.isCancelled, let loaded else { return }
+            .task(id: "\(artworkURL ?? "")|\(fallbackArtworkURL ?? "")|\(usesArtworkBackground)|\(darkArtistBackdrop)") {
+                guard usesArtworkBackground else { return }
+                guard let loaded = await loadArtworkAssets(primary: artworkURL,
+                                                          fallback: fallbackArtworkURL),
+                      !Task.isCancelled else { return }
+                if let current = assets, current === loaded.assets { return }
                 // A cache hit on first presentation needs no delayed reveal.
                 let duration = assets == nil ? 0.4 : 0.55
-                let animation: Animation? = reduceMotion || (assets == nil && cached != nil)
+                let animation: Animation? = reduceMotion || (assets == nil && loaded.cached)
                     // Gentle onset followed by a longer settling phase, without
                     // the pronounced middle acceleration of the standard easeInOut.
                     ? nil : .timingCurve(0.25, 0, 0.2, 1, duration: duration)
                 withAnimation(animation) {
-                    assets = loaded
+                    assets = loaded.assets
                     backgroundID += 1
                 }
                 var transaction = Transaction(animation: nil)
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
-                    foregroundScheme = darkArtistBackdrop ? .dark : (loaded.isDark ? .dark : .light)
+                    foregroundScheme = darkArtistBackdrop ? .dark : (loaded.assets.isDark ? .dark : .light)
                 }
             }
     }
 
-    /// AM artist page backdrop: the sharp square hero photo fades into a
-    /// continuously blurred copy of the same artwork. Below the square seam
-    /// the blurred artwork is continued with a vertically mirrored copy that
-    /// dissolves into the page base over ~200pt, instead of stretching one
-    /// 1/20-height slice into a hard horizontal band. Both layers are baked
-    /// (48px backdrop image), so scrolling adds no live blur cost.
+    /// Tries the preferred artwork first, then the still fallback. Cache hits
+    /// avoid another decode and keep the first-presentation reveal immediate.
+    private func loadArtworkAssets(primary: String?,
+                                   fallback: String?) async -> (assets: DetailArtworkAssets, cached: Bool)? {
+        let provider = DetailArtworkProvider.shared
+        var seen = Set<String>()
+        for candidate in [primary, fallback] {
+            guard let candidate, !candidate.isEmpty, seen.insert(candidate).inserted,
+                  let url = URL(string: candidate) else { continue }
+            if let cached = await provider.cachedAssets(for: url) {
+                return (cached, true)
+            }
+            if let loaded = await provider.assets(for: url) {
+                return (loaded, false)
+            }
+        }
+        return nil
+    }
+
+    /// AM artist page backdrop: ONE full-page baked blurred artwork layer,
+    /// masked with a single continuous vertical gradient so there is no
+    /// horizontal boundary between the square hero area and the content
+    /// below. The previous implementation joined two separate images (the top
+    /// square + a 180°-rotated continuation) at exactly `artworkHeight`:
+    ///  - `rotationEffect(.degrees(180))` flipped BOTH axes, so the left and
+    ///    right pixels swapped across the seam, producing an abrupt horizontal
+    ///    brightness step on asymmetric artwork (confirmed on the Zhou /
+    ///    The Weeknd device screenshots at y = 430pt);
+    ///  - two separately clipped / rotated image layers meeting at one exact
+    ///    point can anti-alias to a 1px gap exposing the brighter gradient
+    ///    underneath.
+    /// Stretching the same 48px heavily blurred bitmap over the whole page and
+    /// fading it through one mask removes both failure modes structurally:
+    /// there is no second image layer, no mirror fold and no splice line to
+    /// hide. Its fade terminates on `artistPageBase`, the exact page colour
+    /// emitted through `AppPageBackgroundKey`, so the bottom of the backdrop
+    /// and the content background are the same colour.
     private func artistBackdropLayer(size: CGSize) -> some View {
         let width = max(1, size.width)
         let height = max(1, size.height)
@@ -478,99 +519,116 @@ struct DetailArtworkBackground: ViewModifier {
         let headerEnd = min(1, artworkHeight / height)
         let fadeDistance = min(max(180, artworkHeight * 0.48), max(1, height - artworkHeight))
         let fadeEnd = min(1, (artworkHeight + fadeDistance) / height)
+        let hasFadeTail = fadeEnd > headerEnd + 0.0001
         let backdrop = palette.backdropImage ?? palette.blurredImage
         return ZStack(alignment: .top) {
+            // Single source of truth for the page colour below the artwork.
             artistPageBase
-            LinearGradient(colors: [artistHeaderBase.opacity(0.82), artistPageBase.opacity(0.96), artistPageBase],
-                           startPoint: .top, endPoint: .bottom)
             if let image = backdrop {
-                artistBlurredBackdrop(image, size: size, artworkHeight: artworkHeight,
+                artistBlurredBackdrop(image, size: size,
                                       headerEnd: headerEnd, fadeEnd: fadeEnd,
-                                      fadeDistance: fadeDistance)
+                                      hasFadeTail: hasFadeTail)
             } else {
-                artistFallbackBackdrop(size: size, artworkHeight: artworkHeight,
-                                       headerEnd: headerEnd, fadeEnd: fadeEnd)
+                artistFallbackBackdrop(size: size,
+                                       headerEnd: headerEnd, fadeEnd: fadeEnd,
+                                       hasFadeTail: hasFadeTail)
             }
             // Keep white page copy, cards and song rows readable over the
             // brightest artist photos without flattening the hero photo.
-            LinearGradient(stops: [
-                .init(color: .clear, location: 0),
-                .init(color: .clear, location: max(0, min(0.96, headerEnd - 0.02))),
-                .init(color: .black.opacity(0.08), location: min(1, headerEnd + 0.12)),
-                .init(color: .black.opacity(0.16), location: 1)
-            ], startPoint: .top, endPoint: .bottom)
+            // All stops are strictly ordered and the gradient is black-only
+            // (never a white/light veil that could show as a bright line).
+            artistReadabilityGradient(headerEnd: headerEnd)
         }
         .frame(width: size.width, height: size.height)
-        .clipped()
     }
 
     private func artistBlurredBackdrop(_ image: CGImage, size: CGSize,
-                                       artworkHeight: CGFloat, headerEnd: CGFloat,
-                                       fadeEnd: CGFloat, fadeDistance: CGFloat) -> some View {
+                                       headerEnd: CGFloat, fadeEnd: CGFloat,
+                                       hasFadeTail: Bool) -> some View {
         let width = max(1, size.width)
         let height = max(1, size.height)
-        let extensionHeight = max(0, height - artworkHeight)
-        let fadeFraction = min(1, max(0.05, fadeDistance / max(1, extensionHeight)))
-        // Darkening scrim shared across the photo seam and the blurred
-        // continuation (AM button band is a warm, dimmed artwork blur, not a
-        // flat grey panel); it fades out together with the extension fade.
-        let scrimStops: [Gradient.Stop] = [
+        let tail = max(0, fadeEnd - headerEnd)
+        // One image layer, one continuous alpha ramp. The image stays fully
+        // opaque through the visible hero, is ~80% at the square's lower edge
+        // (matching the old seam brightness over the dark page base), then
+        // dissolves smoothly to exactly 0 by `fadeEnd` without a second image
+        // or any horizontal joint.
+        var maskStops: [Gradient.Stop] = []
+        if hasFadeTail {
+            maskStops = [
+                .init(color: .black, location: 0),
+                .init(color: .black, location: min(1, headerEnd * 0.50)),
+                .init(color: .black.opacity(0.95), location: min(1, headerEnd * 0.72)),
+                .init(color: .black.opacity(0.80), location: headerEnd),
+                .init(color: .black.opacity(0.50), location: headerEnd + tail * 0.36),
+                .init(color: .black.opacity(0.18), location: headerEnd + tail * 0.70),
+                .init(color: .clear, location: fadeEnd)
+            ]
+        } else {
+            maskStops = [
+                .init(color: .black, location: 0),
+                .init(color: .black, location: 1)
+            ]
+        }
+        // Darkening scrim over the photo's lower fade + button band (warm,
+        // dimmed artwork blur, as on AM); fades out to clear with the image
+        // tail, so it never creates an edge of its own.
+        var scrimStops: [Gradient.Stop] = [
             .init(color: .clear, location: 0),
-            .init(color: .clear, location: headerEnd * 0.45),
-            .init(color: .black.opacity(0.05), location: headerEnd * 0.58),
-            .init(color: .black.opacity(0.13), location: headerEnd * 0.72),
-            .init(color: .black.opacity(0.22), location: headerEnd * 0.86),
-            .init(color: .black.opacity(0.28), location: headerEnd),
-            .init(color: .black.opacity(0.22), location: min(fadeEnd, headerEnd + 40 / height)),
-            .init(color: .black.opacity(0.10), location: min(fadeEnd, headerEnd + 95 / height)),
-            .init(color: .black.opacity(0), location: fadeEnd)
+            .init(color: .clear, location: min(1, headerEnd * 0.42)),
+            .init(color: .black.opacity(0.06), location: min(1, headerEnd * 0.60)),
+            .init(color: .black.opacity(0.15), location: min(1, headerEnd * 0.80)),
+            .init(color: .black.opacity(0.24), location: headerEnd)
         ]
+        if hasFadeTail {
+            scrimStops.append(.init(color: .black.opacity(0.18), location: headerEnd + tail * 0.22))
+            scrimStops.append(.init(color: .black.opacity(0.07), location: headerEnd + tail * 0.52))
+            scrimStops.append(.init(color: .clear, location: fadeEnd))
+        }
         return ZStack(alignment: .top) {
-            VStack(spacing: 0) {
-                Image(decorative: image, scale: 1)
-                    .resizable()
-                    .interpolation(.high)
-                    .frame(width: width, height: artworkHeight)
-                    .clipped()
-                if extensionHeight > 0 {
-                    // 180° rotation puts the artwork's bottom row at the top
-                    // of the extension, so the seam colour matches exactly;
-                    // the mask dissolves the mirrored reflection into the base.
-                    Image(decorative: image, scale: 1)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: width, height: extensionHeight)
-                        .rotationEffect(.degrees(180))
-                        .clipped()
-                        .mask(LinearGradient(stops: [
-                            .init(color: .black, location: 0),
-                            .init(color: .black.opacity(0.78), location: fadeFraction * 0.42),
-                            .init(color: .black.opacity(0.30), location: fadeFraction * 0.76),
-                            .init(color: .clear, location: fadeFraction)
-                        ], startPoint: .top, endPoint: .bottom))
-                }
-            }
-            .frame(width: width, height: height, alignment: .top)
+            Image(decorative: image, scale: 1)
+                .resizable()
+                .interpolation(.high)
+                .frame(width: width, height: height)
+                .mask(LinearGradient(stops: maskStops, startPoint: .top, endPoint: .bottom))
             LinearGradient(stops: scrimStops, startPoint: .top, endPoint: .bottom)
         }
         .frame(width: size.width, height: size.height, alignment: .top)
-        .clipped()
     }
 
-    private func artistFallbackBackdrop(size: CGSize, artworkHeight: CGFloat,
-                                        headerEnd: CGFloat, fadeEnd: CGFloat) -> some View {
-        let width = max(1, size.width)
-        let height = max(1, size.height)
-        return ZStack(alignment: .top) {
-            LinearGradient(stops: [
+    private func artistFallbackBackdrop(size: CGSize,
+                                        headerEnd: CGFloat, fadeEnd: CGFloat,
+                                        hasFadeTail: Bool) -> some View {
+        let stops: [Gradient.Stop]
+        if hasFadeTail {
+            stops = [
                 .init(color: artistHeaderBase, location: 0),
-                .init(color: artistHeaderBase.opacity(0.92), location: max(0, headerEnd * 0.72)),
-                .init(color: artistHeaderBase.opacity(0.55), location: headerEnd),
+                .init(color: artistHeaderBase.opacity(0.94), location: max(0, headerEnd * 0.72)),
+                .init(color: artistHeaderBase.opacity(0.62), location: headerEnd),
                 .init(color: artistPageBase, location: fadeEnd)
-            ], startPoint: .top, endPoint: .bottom)
+            ]
+        } else {
+            stops = [
+                .init(color: artistHeaderBase, location: 0),
+                .init(color: artistPageBase, location: 1)
+            ]
         }
-        .frame(width: width, height: height, alignment: .top)
-        .clipped()
+        return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
+            .frame(width: size.width, height: size.height)
+    }
+
+    private func artistReadabilityGradient(headerEnd: CGFloat) -> some View {
+        let start = max(0, min(0.95, headerEnd - 0.02))
+        var stops: [Gradient.Stop] = [
+            .init(color: .clear, location: 0),
+            .init(color: .clear, location: start)
+        ]
+        let mid = headerEnd + 0.12
+        if mid < 1 {
+            stops.append(.init(color: .black.opacity(0.08), location: mid))
+        }
+        stops.append(.init(color: .black.opacity(0.16), location: 1))
+        return LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
     }
 
     private func artworkLayer(_ palette: DetailArtworkAssets, size: CGSize) -> some View {
