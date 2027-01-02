@@ -27,6 +27,18 @@ struct ArtistDetailView: View {
     @State private var amTopSongs: [AMArtistTopSong] = []
     @State private var amLatestRelease: AMArtistLatestRelease?
     @State private var featuredHydratedAlbum: AlbumSummary?
+    /// Per-section failure text for the phone Apple Music layout. Kept apart
+    /// from `errorMessage` (which replaces the whole page when no artist could
+    /// be loaded) so a failed release/album request shows an inline retry card
+    /// instead of silently dropping the card or leaving an empty gap.
+    @State private var hotSongsError: String?
+    @State private var albumSectionError: String?
+    @State private var isRefreshing = false
+    @State private var isManualRetry = false
+    /// Dynamic toolbar appearance resolved from the hero artwork pixels behind
+    /// the top bar; default dark/white ink matches the dark fallback backdrop.
+    @State private var artistToolbarScheme: ColorScheme = .dark
+    @State private var artistChromeProfile: ArtistBackdropChromeProfile = .empty
 
     private let player = PlayerService.shared
     @Environment(\.openDestination) private var openDestination
@@ -92,7 +104,12 @@ struct ArtistDetailView: View {
         }
         .modifier(DetailArtworkBackground(artworkURL: artist?.picUrl,
                                           darkArtistBackdrop: usesAMLayout))
-        .modifier(ArtistAMChrome(active: usesAMLayout))
+        .onPreferenceChange(ArtistBackdropChromeProfileKey.self) { profile in
+            if profile != artistChromeProfile { artistChromeProfile = profile }
+        }
+        .modifier(ArtistAMChrome(active: usesAMLayout,
+                                 scheme: artistToolbarScheme,
+                                 ink: artistToolbarInk))
         .preference(key: AppPageBleedKey.self, value: usesAMLayout && artist != nil)
         .preference(key: AppPageTopScrollEdgeHiddenKey.self, value: usesAMLayout && artist != nil)
         .loadingCrossfade(artist == nil && isLoading)
@@ -106,17 +123,17 @@ struct ArtistDetailView: View {
                 if #available(iOS 26.0, *) {
                     // 与 AM 专辑页一致：iOS 26 交给系统 ToolbarItemGroup 生成单只共享玻璃胶囊。
                     ToolbarItemGroup(placement: .topBarTrailing) {
-                        artistShareControl(artist)
-                        artistMoreControl(artist)
+                        artistShareControl(artist, ink: artistToolbarInk)
+                        artistMoreControl(artist, ink: artistToolbarInk)
                     }
                 } else {
                     ToolbarItem(placement: .primaryAction) {
-                        artistTopCapsule(artist)
+                        artistTopCapsule(artist, ink: artistToolbarInk, scheme: artistToolbarScheme)
                     }
                 }
                 #else
                 ToolbarItem(placement: .primaryAction) {
-                    artistTopCapsule(artist)
+                    artistTopCapsule(artist, ink: artistToolbarInk, scheme: artistToolbarScheme)
                 }
                 #endif
             }
@@ -185,26 +202,76 @@ struct ArtistDetailView: View {
     @ViewBuilder
     private func amContent(_ artist: ArtistSummary) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            let featured = amFeaturedContent
-            if let featured {
-                amFeaturedCard(featured)
-                    .padding(.horizontal, layout.contentInset)
-                    // Header layout ends at 501pt; the page stack's 20pt gap puts
-                    // this padding at the AM card's measured 525pt top edge.
-                    .padding(.top, 4)
-            }
-            if !hotSongs.isEmpty {
-                amSectionHeader("歌曲排行") {
-                    openDestination(.artistSection(artistID, .songs))
-                }
-                .padding(.horizontal, layout.contentInset)
-                .padding(.top, featured == nil ? 8 : 22)
-                amTopSongsPanel(artist)
-                    .padding(.top, 10)
-            }
+            amFeaturedSection(artist)
+            amTopSongsSection(artist)
             amShelves
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func amFeaturedSection(_ artist: ArtistSummary) -> some View {
+        if let featured = amFeaturedContent {
+            amFeaturedCard(featured, artist: artist)
+                .padding(.horizontal, layout.contentInset)
+                // Header layout ends at 501pt; the page stack's 20pt gap puts
+                // this padding at the AM card's measured 525pt top edge.
+                .padding(.top, 4)
+        } else if isRefreshing || isLoading {
+            amFeaturedLoadingCard
+                .padding(.horizontal, layout.contentInset)
+                .padding(.top, 4)
+        } else if let message = albumSectionError {
+            amSectionStatusCard(icon: "exclamationmark.triangle",
+                                title: String(localized: "最新发行加载失败"),
+                                message: message,
+                                identifier: "artistFeaturedError",
+                                retryIdentifier: "artistFeaturedRetry")
+                .padding(.horizontal, layout.contentInset)
+                .padding(.top, 4)
+        } else {
+            amSectionStatusCard(icon: "sparkles",
+                                title: String(localized: "暂无最新发行"),
+                                message: String(localized: "该歌手暂时没有可显示的专辑或单曲"),
+                                identifier: "artistFeaturedEmpty",
+                                retryIdentifier: "artistFeaturedRetry")
+                .padding(.horizontal, layout.contentInset)
+                .padding(.top, 4)
+        }
+    }
+
+    @ViewBuilder
+    private func amTopSongsSection(_ artist: ArtistSummary) -> some View {
+        amSectionHeader("歌曲排行") {
+            openDestination(.artistSection(artistID, .songs))
+        }
+        .padding(.horizontal, layout.contentInset)
+        .padding(.top, 22)
+
+        if !hotSongs.isEmpty {
+            amTopSongsPanel(artist)
+                .padding(.top, 10)
+        } else if isRefreshing || isLoading {
+            amSongRowsLoading
+                .padding(.horizontal, layout.contentInset)
+                .padding(.top, 10)
+        } else if let message = hotSongsError ?? errorMessage {
+            amSectionStatusCard(icon: "music.note.list",
+                                title: String(localized: "歌曲加载失败"),
+                                message: message,
+                                identifier: "artistSongsError",
+                                retryIdentifier: "artistSongsRetry")
+                .padding(.horizontal, layout.contentInset)
+                .padding(.top, 10)
+        } else {
+            amSectionStatusCard(icon: "music.note",
+                                title: String(localized: "暂无热门歌曲"),
+                                message: String(localized: "该歌手暂时没有可显示的歌曲"),
+                                identifier: "artistSongsEmpty",
+                                retryIdentifier: "artistSongsRetry")
+                .padding(.horizontal, layout.contentInset)
+                .padding(.top, 10)
+        }
     }
 
     private func amTopSongsPanel(_ artist: ArtistSummary) -> some View {
@@ -223,10 +290,16 @@ struct ArtistDetailView: View {
                                rowIsExplicit: { artistTopIsExplicit($0) },
                                forceSingleColumn: true,
                                showsVerticalPanelPadding: false)
+            .accessibilityIdentifier("artistTopSongsPanel")
     }
 
     @ViewBuilder
     private var amShelves: some View {
+        if let message = albumSectionError, amFeaturedContent != nil || !albumPages.items.isEmpty {
+            amAlbumRefreshFailureStrip(message)
+                .padding(.horizontal, layout.contentInset)
+                .padding(.top, 12)
+        }
         if !albums.isEmpty {
             amSectionHeader("专辑") {
                 openDestination(.artistSection(artistID, .albums))
@@ -265,6 +338,139 @@ struct ArtistDetailView: View {
             }
             .padding(.top, 14)
         }
+    }
+
+    private var amFeaturedLoadingCard: some View {
+        HStack(spacing: 12) {
+            SkeletonView(cornerRadius: Theme.Radius.standard)
+                .frame(width: 96, height: 96)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 8) {
+                SkeletonView(cornerRadius: 4).frame(width: 96, height: 14)
+                SkeletonView(cornerRadius: 4).frame(height: 18)
+                SkeletonView(cornerRadius: 4).frame(width: 72, height: 13)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            ProgressView()
+                .controlSize(.regular)
+                .tint(.white)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, minHeight: 120, alignment: .leading)
+        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+        }
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("正在加载最新发行")
+        .accessibilityIdentifier("artistFeaturedLoading")
+    }
+
+    private var amSongRowsLoading: some View {
+        VStack(spacing: 0) {
+            ForEach(0..<3, id: \.self) { _ in
+                HStack(spacing: 12) {
+                    SkeletonView(cornerRadius: Theme.Radius.small)
+                        .frame(width: 48, height: 48)
+                    VStack(alignment: .leading, spacing: 8) {
+                        SkeletonView(cornerRadius: 4).frame(height: 15).frame(maxWidth: 190, alignment: .leading)
+                        SkeletonView(cornerRadius: 4).frame(height: 12).frame(maxWidth: 128, alignment: .leading)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, Theme.Layout.trackRowHorizontalInset)
+                .frame(height: 56)
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("正在加载歌曲")
+        .accessibilityIdentifier("artistSongsLoading")
+    }
+
+    private func amSectionStatusCard(icon: String,
+                                     title: String,
+                                     message: String?,
+                                     identifier: String,
+                                     retryIdentifier: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.92))
+                .frame(width: 36, height: 36)
+                .background(.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                if let message, !message.isEmpty {
+                    Text(message)
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white.opacity(0.74))
+                        .lineLimit(2)
+                }
+            }
+            Spacer(minLength: 8)
+            Button(action: manualRetry) {
+                Text("重试")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 14)
+                    .frame(height: 34)
+                    .background(.white.opacity(0.16), in: Capsule())
+                    .frame(minWidth: 64, minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isManualRetry)
+            .accessibilityLabel("重试加载")
+            .accessibilityIdentifier(retryIdentifier)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 72, alignment: .leading)
+        .background(Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.5)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(identifier)
+    }
+
+    private func amAlbumRefreshFailureStrip(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.85))
+                .accessibilityHidden(true)
+            Text("专辑刷新失败：\(message)")
+                .font(.system(size: 13))
+                .foregroundStyle(.white.opacity(0.82))
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            Button(action: manualRetry) {
+                Text("重试")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .frame(height: 30)
+                    .background(.white.opacity(0.16), in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isManualRetry)
+            .accessibilityIdentifier("artistAlbumsRetry")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("artistAlbumsError")
     }
 
     private func amSectionHeader(_ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
@@ -336,10 +542,32 @@ struct ArtistDetailView: View {
     private func localAlbum(matching latest: AMArtistLatestRelease) -> AlbumSummary? {
         let key = AMArtistTopOrdering.normalizedAlbum(latest.name)
         guard !key.isEmpty else { return nil }
-        return albumPages.items.first { AMArtistTopOrdering.normalizedAlbum($0.name) == key }
+        if let exact = albumPages.items.first(where: {
+            AMArtistTopOrdering.normalizedAlbum($0.name) == key
+        }) {
+            return exact
+        }
+        // Apple's latest release often carries a bracketed soundtrack /
+        // edition subtitle while the provider album title is only the base
+        // name (or vice versa). Matching the normalized base title keeps the
+        // card a real album link instead of silently degrading to a dead view.
+        let base = AMArtistTopOrdering.normalizedAlbumBase(latest.name)
+        guard base.count >= 2 else { return nil }
+        return albumPages.items
+            .filter { AMArtistTopOrdering.normalizedAlbumBase($0.name) == base }
+            .max(by: { lhs, rhs in
+                if lhs.publishTime != rhs.publishTime { return lhs.publishTime < rhs.publishTime }
+                return lhs.id < rhs.id
+            })
     }
 
-    private func amFeaturedCard(_ featured: ArtistFeaturedRelease) -> some View {
+    private func featuredSearchQuery(_ featured: ArtistFeaturedRelease, artist: ArtistSummary) -> String {
+        let title = featured.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = artist.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return [name, title].filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    private func amFeaturedCard(_ featured: ArtistFeaturedRelease, artist: ArtistSummary) -> some View {
         let saved = featured.albumID.map { isFeaturedSaved($0) } ?? false
         let subscribing = featured.albumID == featuredSubscribingAlbumID
         let canCollect = provider.supports(.collectionAlbums)
@@ -369,16 +597,32 @@ struct ArtistDetailView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
 
         return HStack(spacing: 12) {
             Group {
                 if let albumID = featured.albumID {
-                    NavigationLink(value: Destination.album(albumID)) { mainContent }
-                        .buttonStyle(.plain)
+                    NavigationLink(value: Destination.album(albumID)) {
+                        mainContent
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text("打开专辑：\(featured.title)"))
+                    .accessibilityIdentifier("artistFeaturedAlbumLink")
                 } else {
-                    mainContent
+                    // Catalog-only latest release (not present in the local
+                    // provider): never leave the card dead. Tapping opens
+                    // search for this artist + release so the user reaches
+                    // real content instead of getting no response.
+                    Button {
+                        openDestination(.search(featuredSearchQuery(featured, artist: artist)))
+                    } label: {
+                        mainContent
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text("搜索专辑：\(featured.title)"))
+                    .accessibilityIdentifier("artistFeaturedSearchLink")
                 }
             }
 
@@ -515,6 +759,10 @@ struct ArtistDetailView: View {
 
     // MARK: - Top-right share / more capsule (AM proportions)
 
+    private var artistToolbarInk: Color {
+        artistToolbarScheme == .dark ? .white : .black
+    }
+
     private func artistShareText(_ artist: ArtistSummary) -> String {
         var lines = [artist.name]
         if provider == .netease, artistID > 0 {
@@ -523,33 +771,55 @@ struct ArtistDetailView: View {
         return lines.joined(separator: "\n")
     }
 
-    private func artistShareGlyph(legacyHitTarget: Bool) -> some View {
-        Image(systemName: "square.and.arrow.up")
+    /// Mirrors AlbumDetailView's measured toolbar glyph contract: a 22×22
+    /// equal canvas on iOS 26 so ShareLink and Menu labels get the same system
+    /// hit cell inside the shared glass capsule (a nested 44×44 frame would
+    /// double the system padding), and a real 44×44 cell in the legacy
+    /// custom capsule. The share symbol's square box sits visually ~1pt lower
+    /// than the dots, so both go through this helper with the same optical
+    /// alignment rule.
+    private func artistToolbarGlyph(_ systemName: String,
+                                    ink: Color,
+                                    legacyHitTarget: Bool,
+                                    opticalOffsetY: CGFloat = 0) -> some View {
+        Image(systemName: systemName)
             .font(.system(size: 17, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: legacyHitTarget ? 44 : nil, height: legacyHitTarget ? 44 : nil)
+            .foregroundStyle(ink)
+            .frame(width: 22, height: 22)
+            .offset(y: opticalOffsetY)
+            .frame(width: legacyHitTarget ? 44 : 22,
+                   height: legacyHitTarget ? 44 : 22)
             .contentShape(Rectangle())
     }
 
-    private func artistMoreGlyph(legacyHitTarget: Bool) -> some View {
-        Image(systemName: "ellipsis")
-            .font(.system(size: 17, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: legacyHitTarget ? 44 : nil, height: legacyHitTarget ? 44 : nil)
-            .contentShape(Rectangle())
+    private func artistShareGlyph(legacyHitTarget: Bool, ink: Color) -> some View {
+        artistToolbarGlyph("square.and.arrow.up",
+                           ink: ink,
+                           legacyHitTarget: legacyHitTarget,
+                           opticalOffsetY: -1)
+    }
+
+    private func artistMoreGlyph(legacyHitTarget: Bool, ink: Color) -> some View {
+        artistToolbarGlyph("ellipsis",
+                           ink: ink,
+                           legacyHitTarget: legacyHitTarget)
     }
 
     @ViewBuilder
-    private func artistShareControl(_ artist: ArtistSummary, legacyHitTarget: Bool = false) -> some View {
+    private func artistShareControl(_ artist: ArtistSummary,
+                                    legacyHitTarget: Bool = false,
+                                    ink: Color) -> some View {
         ShareLink(item: artistShareText(artist)) {
-            artistShareGlyph(legacyHitTarget: legacyHitTarget)
+            artistShareGlyph(legacyHitTarget: legacyHitTarget, ink: ink)
         }
         .accessibilityLabel("分享歌手")
         .accessibilityIdentifier("artistShare")
     }
 
     @ViewBuilder
-    private func artistMoreControl(_ artist: ArtistSummary, legacyHitTarget: Bool = false) -> some View {
+    private func artistMoreControl(_ artist: ArtistSummary,
+                                   legacyHitTarget: Bool = false,
+                                   ink: Color) -> some View {
         Menu {
             if !bioText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Button { showBio = true } label: {
@@ -563,7 +833,7 @@ struct ArtistDetailView: View {
             DownloadCollectionButton(tracks: hotSongs, owner: "artist:\(artistID)",
                                      name: "\(artist.name) · 热门单曲", menuPresentation: true)
         } label: {
-            artistMoreGlyph(legacyHitTarget: legacyHitTarget)
+            artistMoreGlyph(legacyHitTarget: legacyHitTarget, ink: ink)
         }
         .preparesPlatforms(of: page(artist))
         .accessibilityLabel("更多操作")
@@ -571,14 +841,17 @@ struct ArtistDetailView: View {
     }
 
     @ViewBuilder
-    private func artistTopCapsule(_ artist: ArtistSummary) -> some View {
+    private func artistTopCapsule(_ artist: ArtistSummary,
+                                  ink: Color,
+                                  scheme: ColorScheme) -> some View {
         HStack(spacing: 0) {
-            artistShareControl(artist, legacyHitTarget: true)
-            artistMoreControl(artist, legacyHitTarget: true)
+            artistShareControl(artist, legacyHitTarget: true, ink: ink)
+            artistMoreControl(artist, legacyHitTarget: true, ink: ink)
         }
         .buttonStyle(.plain)
         .menuStyle(.borderlessButton)
-        .foregroundStyle(.white)
+        .foregroundStyle(ink)
+        .modifier(ArtistToolbarColorSchemeModifier(scheme: scheme))
         .padding(.horizontal, 8)
         .frame(height: 44)
         .compatSingleGlass(in: Capsule())
@@ -676,6 +949,15 @@ struct ArtistDetailView: View {
 
     private var provider: MusicProvider { account.provider(for: artistID) }
 
+    private func manualRetry() {
+        guard !isManualRetry, !isRefreshing else { return }
+        isManualRetry = true
+        Task { @MainActor in
+            defer { isManualRetry = false }
+            await load(force: true)
+        }
+    }
+
     private func load(force: Bool = true) async {
         guard !isUpdatingFollow else { return }
         let binding = MusicProviderContext.shared.authenticationKey
@@ -685,24 +967,39 @@ struct ArtistDetailView: View {
             amTopSongs = []
             amLatestRelease = nil
             featuredHydratedAlbum = nil
+            hotSongs = []
+            hotSongsError = nil
+            albumSectionError = nil
             albumPages.replace([], hasMore: false)
         }
         let key = "\(artistID):\(binding ?? "guest"):\(account.libraryRevision)"
         guard let ticket = refreshGate.begin(key: key, lifetime: 300, force: force) else { return }
         var success = false
+        var albumsSucceeded = true
         albumPages.invalidate()
-        isLoading = artist == nil
+        if artist == nil {
+            isLoading = true
+        } else {
+            isRefreshing = true
+        }
         isLoadingFollow = true
+        errorMessage = nil
+        hotSongsError = nil
+        albumSectionError = nil
         defer {
-            if refreshGate.isCurrent(ticket) { isLoading = false; isLoadingFollow = false }
+            if refreshGate.isCurrent(ticket) {
+                isLoading = false
+                isLoadingFollow = false
+                isRefreshing = false
+            }
             refreshGate.finish(ticket, success: success)
         }
-        errorMessage = nil
         do {
             let response = try await MusicLibrary.artist(id: artistID)
             guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
             artist = response.artist
             hotSongs = response.hotSongs
+            if hotSongs.isEmpty { hotSongsError = nil }
             isFollowed = response.artist.followed || account.likedArtists.contains { $0.id == artistID }
             isLoading = false
             let artistName = response.artist.name
@@ -729,8 +1026,16 @@ struct ArtistDetailView: View {
                 let result = try await MusicLibrary.artistAlbums(id: artistID, limit: 60)
                 guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
                 albumPages.replace(result.hotAlbums, hasMore: result.more ?? (result.hotAlbums.count == 60))
+                albumSectionError = nil
+            } catch {
+                guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
+                // Keep any previously loaded shelves visible while surfacing
+                // a dedicated inline retry; the main artist page stays usable.
+                albumsSucceeded = false
+                if !Task.isCancelled {
+                    albumSectionError = error.localizedDescription
+                }
             }
-            catch { errorMessage = error.localizedDescription }
             if account.isLoggedIn(on: provider) && provider.supports(.similarArtists) {
                 if let result = try? await MusicLibrary.similarArtists(id: artistID) {
                     guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
@@ -771,10 +1076,15 @@ struct ArtistDetailView: View {
                 amLatestRelease = nil
                 featuredHydratedAlbum = nil
             }
-            success = refreshGate.accepts(ticket) && binding == MusicProviderContext.shared.authenticationKey
+            success = refreshGate.accepts(ticket)
+                && binding == MusicProviderContext.shared.authenticationKey
+                && albumsSucceeded
         } catch {
             guard refreshGate.accepts(ticket), binding == MusicProviderContext.shared.authenticationKey else { return }
             isLoading = false
+            if artist != nil {
+                hotSongsError = error.localizedDescription
+            }
             errorMessage = error.localizedDescription
         }
     }
@@ -785,7 +1095,13 @@ struct ArtistDetailView: View {
             // Apple Music 歌手页实机：1:1 方形头图从屏幕顶部铺满，底部溶入暗紫灰底色；
             // 34pt 居中大标题压在头图底缘，无歌曲/专辑数量行；下方 48/72/48 三圆按钮，
             // 再下依次为最新发行玻璃卡与「歌曲排行」竖排列表。
-            AMArtistHeader(title: artist.name) {
+            AMArtistHeader(title: artist.name,
+                           chromeProfile: artistChromeProfile,
+                           onChromeSchemeChange: { scheme in
+                               if scheme != artistToolbarScheme {
+                                   artistToolbarScheme = scheme
+                               }
+                           }) {
                 CachedAsyncImage(url: artist.picUrl?.resizedImageURL(1536), animated: false)
                     .accessibilityHidden(true)
             } actions: {
@@ -1017,11 +1333,23 @@ struct ArtistSectionView: View {
 /// 头图底缘（底 padding 16pt），下方直接接 48/72/48 三圆按钮。
 private struct AMArtistHeader<Artwork: View, Actions: View>: View {
     let title: String
+    let chromeProfile: ArtistBackdropChromeProfile
+    let onChromeSchemeChange: (ColorScheme) -> Void
     @ViewBuilder var artwork: () -> Artwork
     @ViewBuilder var actions: () -> Actions
 
     @State private var availableWidth: CGFloat = 430
     @State private var overscroll: CGFloat = 0
+    @State private var chromeState = HeaderChromeState()
+
+    private final class HeaderChromeState {
+        var lastMinY: CGFloat = 0
+        var lastScheme: ColorScheme?
+        /// False until real edge-luminance bands arrive, so the first
+        /// artwork-derived decision uses the neutral 0.50 threshold instead of
+        /// being biased by the placeholder dark scheme's hysteresis.
+        var hasProfile = false
+    }
 
     private var artworkHeight: CGFloat { availableWidth }
     private var artworkZoom: CGFloat {
@@ -1076,8 +1404,14 @@ private struct AMArtistHeader<Artwork: View, Actions: View>: View {
         .background {
             GeometryReader { geometry in
                 Color.clear
-                    .onAppear { availableWidth = geometry.size.width }
-                    .onChange(of: geometry.size.width) { availableWidth = $0 }
+                    .onAppear {
+                        availableWidth = geometry.size.width
+                        resolveChrome(minY: chromeState.lastMinY)
+                    }
+                    .onChange(of: geometry.size.width) { width in
+                        availableWidth = width
+                        resolveChrome(minY: chromeState.lastMinY)
+                    }
             }
         }
         .onGeometryChange(for: CGFloat.self) { geometry in
@@ -1085,7 +1419,32 @@ private struct AMArtistHeader<Artwork: View, Actions: View>: View {
         } action: { minY in
             let pull = max(0, minY)
             if abs(pull - overscroll) > 0.5 { overscroll = pull }
+            chromeState.lastMinY = minY
+            resolveChrome(minY: minY)
         }
+        .onChange(of: chromeProfile) { _ in
+            resolveChrome(minY: chromeState.lastMinY)
+        }
+    }
+
+    /// Resolves ink from the edge luminance band currently sitting behind
+    /// the top bar. The callback only fires when the resolved scheme flips
+    /// (with hysteresis), so scrolling does not re-render the whole artist
+    /// page or its song rows on every frame.
+    private func resolveChrome(minY: CGFloat) {
+        let offset = max(0, -minY)
+        let hasProfile = !chromeProfile.edgeBandLuminances.isEmpty
+        let previous = hasProfile && chromeState.hasProfile ? chromeState.lastScheme : nil
+        let scheme = chromeProfile.toolbarScheme(
+            scrollOffset: offset,
+            artworkSide: max(1, availableWidth),
+            barHeight: 112,
+            previous: previous
+        )
+        if hasProfile { chromeState.hasProfile = true }
+        guard scheme != chromeState.lastScheme else { return }
+        chromeState.lastScheme = scheme
+        onChromeSchemeChange(scheme)
     }
 }
 
@@ -1118,31 +1477,61 @@ private struct AMArtistPlayButtonStyle: ButtonStyle {
 
 // MARK: - Phone artist chrome / Apple Music catalog lookup
 
-/// Phone-only Apple Music artist navigation chrome: AM keeps the status bar
-/// clock/signal dark over the pale top of the hero photo while the floating
-/// glass back/share/more glyphs stay white. `toolbarColorScheme(.light)` (the
-/// scheme of the bar *background*, i.e. dark status-bar content) needs a
-/// visible toolbar background to take effect on iOS 16+, so the background is
-/// made visible with a fully transparent colour; it stays only on this pushed
-/// artist page and never changes the tab bar.
+/// Phone-only Apple Music artist navigation chrome. The page resolves the
+/// colour scheme from the pixels actually behind the bar (see
+/// `ArtistBackdropChromeProfile`): a light hero top gets dark glyphs and
+/// `.light` bar appearance, a dark hero top or scrolled page base gets white
+/// glyphs and `.dark`. No fixed white tint or forced clear toolbar background
+/// is applied on iOS 26 so Liquid Glass keeps its single shared capsule.
 private struct ArtistAMChrome: ViewModifier {
     let active: Bool
+    let scheme: ColorScheme
+    let ink: Color
 
     @ViewBuilder
     func body(content: Content) -> some View {
         #if os(iOS)
         if active {
             content
-                .tint(.white)
-                .toolbarBackground(Color.clear, for: .navigationBar)
-                .toolbarBackground(.visible, for: .navigationBar)
-                .toolbarColorScheme(.light, for: .navigationBar)
+                .tint(ink)
+                .modifier(ArtistAMNavigationBarScheme(scheme: scheme))
         } else {
             content
         }
         #else
         content
         #endif
+    }
+}
+
+#if os(iOS)
+private struct ArtistAMNavigationBarScheme: ViewModifier {
+    let scheme: ColorScheme
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            // iOS 26: scheme drives status bar / back chevron contrast while
+            // the system owns the Liquid Glass capsule and its material.
+            content
+                .toolbarColorScheme(scheme, for: .navigationBar)
+        } else {
+            content
+                .toolbarBackground(Color.clear, for: .navigationBar)
+                .toolbarBackground(.visible, for: .navigationBar)
+                .toolbarColorScheme(scheme, for: .navigationBar)
+        }
+    }
+}
+#endif
+
+/// Applies the resolved scheme only to the legacy custom capsule; the system
+/// toolbar path resolves its own controls from `toolbarColorScheme`.
+private struct ArtistToolbarColorSchemeModifier: ViewModifier {
+    let scheme: ColorScheme
+
+    func body(content: Content) -> some View {
+        content.environment(\.colorScheme, scheme)
     }
 }
 
@@ -1356,6 +1745,20 @@ private enum AMArtistTopOrdering {
 
     static func normalizedAlbum(_ raw: String) -> String {
         var value = strippingExplicitSuffix(raw)
+        let suffixPattern = #"\s*-\s*(?:single|ep|album)\s*$"#
+        value = value.replacingOccurrences(of: suffixPattern, with: "",
+                                           options: [.regularExpression, .caseInsensitive])
+        return foldedKey(value)
+    }
+
+    /// Album title with any bracketed subtitle removed: Apple Music's
+    /// "My Only Vice [From GTAVI: Original Score]" and a provider entry titled
+    /// only "My Only Vice" both normalize to the same base key.
+    static func normalizedAlbumBase(_ raw: String) -> String {
+        var value = strippingExplicitSuffix(raw)
+        if let range = value.range(of: #"\s*[\(\[].*$"#, options: .regularExpression) {
+            value = String(value[..<range.lowerBound])
+        }
         let suffixPattern = #"\s*-\s*(?:single|ep|album)\s*$"#
         value = value.replacingOccurrences(of: suffixPattern, with: "",
                                            options: [.regularExpression, .caseInsensitive])

@@ -20,9 +20,20 @@ final class DetailArtworkAssets: @unchecked Sendable {
     let sourceBlue: Double
     let isDark: Bool
     let blurredImage: CGImage?
+    /// Side-weighted (left 24% + right 24% of width) mean sRGB luminance for
+    /// 8 vertical bands, ordered top -> bottom. Used by the artist page's
+    /// floating toolbar so its ink follows the pixels actually behind the
+    /// bar at the current scroll offset instead of a fixed white/black tint.
+    let edgeBandLuminances: [Double]
+    /// Low-resolution, heavily blurred copy for the full-page artist backdrop.
+    /// Upscaling this tiny image stays soft at any screen height without a
+    /// runtime blur pass or a stretched single-row color seam.
+    let backdropImage: CGImage?
+    let topEdgeIsDark: Bool
 
     init(red: Double, green: Double, blue: Double, isDark: Bool, blurredImage: CGImage?,
-         sourceRed: Double? = nil, sourceGreen: Double? = nil, sourceBlue: Double? = nil) {
+         sourceRed: Double? = nil, sourceGreen: Double? = nil, sourceBlue: Double? = nil,
+         edgeBandLuminances: [Double] = [], backdropImage: CGImage? = nil) {
         self.red = red
         self.green = green
         self.blue = blue
@@ -31,6 +42,14 @@ final class DetailArtworkAssets: @unchecked Sendable {
         self.sourceBlue = sourceBlue ?? blue
         self.isDark = isDark
         self.blurredImage = blurredImage
+        self.edgeBandLuminances = edgeBandLuminances
+        self.backdropImage = backdropImage
+        let topBands = edgeBandLuminances.prefix(2)
+        if topBands.isEmpty {
+            self.topEdgeIsDark = isDark
+        } else {
+            self.topEdgeIsDark = topBands.reduce(0, +) / Double(topBands.count) < 0.5
+        }
     }
 
     static func fallback(dark: Bool) -> DetailArtworkAssets {
@@ -151,14 +170,81 @@ actor DetailArtworkProvider {
             context.createCGImage($0.cropped(to: image.extent.integral), from: image.extent.integral,
                                   format: .RGBA8, colorSpace: colorSpace)
         }
+        let backdrop = makeBackdropImage(from: image)
+        let edgeBands = edgeBandLuminances(of: image)
         let assets = DetailArtworkAssets(red: red * sourceWeight + neutral,
                                          green: green * sourceWeight + neutral,
                                          blue: blue * sourceWeight + neutral,
                                          isDark: isDark, blurredImage: blurred,
-                                         sourceRed: red, sourceGreen: green, sourceBlue: blue)
-        cache.setObject(Box(assets), forKey: url as NSURL,
-                        cost: blurred.map { $0.width * $0.height * 4 } ?? 0)
+                                         sourceRed: red, sourceGreen: green, sourceBlue: blue,
+                                         edgeBandLuminances: edgeBands, backdropImage: backdrop)
+        var cost = blurred.map { $0.width * $0.height * 4 } ?? 0
+        if let backdrop { cost += backdrop.width * backdrop.height * 4 }
+        cache.setObject(Box(assets), forKey: url as NSURL, cost: cost)
         return assets
+    }
+
+    /// Builds a 48px-max heavily blurred copy for the artist page backdrop.
+    /// Kept separate from the 160px seam-aligned `blurredImage`; both are
+    /// cached, so scrolling never runs a live Gaussian blur.
+    private func makeBackdropImage(from image: CIImage) -> CGImage? {
+        let extent = image.extent
+        let dimension = max(extent.width, extent.height)
+        guard dimension > 1 else { return nil }
+        let strongBlur = CIFilter.gaussianBlur()
+        strongBlur.inputImage = image.clampedToExtent()
+        strongBlur.radius = 26
+        guard let blurred = strongBlur.outputImage else { return nil }
+        let scale = CIFilter.lanczosScaleTransform()
+        scale.inputImage = blurred
+        scale.scale = Float(48 / dimension)
+        scale.aspectRatio = 1
+        guard let scaled = scale.outputImage else { return nil }
+        let outputExtent = scaled.extent.integral
+        guard outputExtent.width >= 1, outputExtent.height >= 1 else { return nil }
+        return context.createCGImage(scaled.cropped(to: outputExtent), from: outputExtent,
+                                     format: .RGBA8, colorSpace: colorSpace)
+    }
+
+    /// Samples the left and right edges (where the floating back / share /
+    /// more controls sit) across 8 vertical bands. Core Image coordinates are
+    /// bottom-left origin, so band 0 is cropped from the top of the image.
+    private func edgeBandLuminances(of image: CIImage) -> [Double] {
+        let extent = image.extent
+        let width = extent.width
+        let height = extent.height
+        guard width > 1, height > 1, width.isFinite, height.isFinite else { return [] }
+        let bandCount = 8
+        let bandHeight = height / CGFloat(bandCount)
+        let sideWidth = width * 0.24
+        var bands: [Double] = []
+        bands.reserveCapacity(bandCount)
+        for band in 0..<bandCount {
+            let bandTop = extent.maxY - CGFloat(band) * bandHeight
+            let y = max(extent.minY, bandTop - bandHeight)
+            let left = CGRect(x: extent.minX, y: y, width: sideWidth, height: bandHeight)
+            let right = CGRect(x: extent.maxX - sideWidth, y: y, width: sideWidth, height: bandHeight)
+            let values = [left, right].compactMap { areaLuminance(of: image, in: $0) }
+            let average = values.isEmpty ? 0.5 : values.reduce(0, +) / Double(values.count)
+            bands.append(average)
+        }
+        return bands
+    }
+
+    private func areaLuminance(of image: CIImage, in rect: CGRect) -> Double? {
+        guard rect.width > 0, rect.height > 0 else { return nil }
+        let average = CIFilter.areaAverage()
+        average.inputImage = image
+        average.extent = rect
+        guard let output = average.outputImage else { return nil }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        context.render(output, toBitmap: &pixel, rowBytes: 4,
+                       bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                       format: .RGBA8, colorSpace: colorSpace)
+        let r = Double(pixel[0]) / 255
+        let g = Double(pixel[1]) / 255
+        let b = Double(pixel[2]) / 255
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 }
 
@@ -170,6 +256,95 @@ struct DetailArtworkForegroundSchemeKey: PreferenceKey {
     static var defaultValue: ColorScheme?
     static func reduce(value: inout ColorScheme?, nextValue: () -> ColorScheme?) {
         value = nextValue() ?? value
+    }
+}
+
+/// Luminance profile of the hero artwork's left/right edges, emitted only by
+/// the Apple Music artist page. `ArtistDetailView` hands it to the header,
+/// which resolves the floating toolbar's light/dark scheme from the band
+/// currently behind the bar. Keeping the decision in the header means scroll
+/// geometry updates never re-render the whole artist page on every frame.
+struct ArtistBackdropChromeProfile: Equatable {
+    let edgeBandLuminances: [Double]
+
+    static let empty = ArtistBackdropChromeProfile(edgeBandLuminances: [])
+
+    /// Effective luminance behind a top bar covering `barHeight` points,
+    /// starting at `scrollOffset` points into the square hero artwork.
+    /// Returns nil when there is no sampled artwork or the bar is over the
+    /// dark page base (caller falls back to white-ink dark scheme).
+    func toolbarLuminance(scrollOffset: CGFloat,
+                          artworkSide: CGFloat,
+                          barHeight: CGFloat = 112) -> Double? {
+        guard artworkSide > 1, !edgeBandLuminances.isEmpty else { return nil }
+        let side = Double(artworkSide)
+        let offset = Double(max(0, scrollOffset))
+        let bar = Double(max(1, barHeight))
+        let start = min(1, offset / side)
+        let end = (offset + bar) / side
+        guard end > start else { return nil }
+        if start >= 0.999 { return nil }
+
+        let clampedEnd = min(1, end)
+        let imageSpan = max(0, clampedEnd - start)
+        let pageSpan = max(0, end - 1)
+        let totalSpan = imageSpan + pageSpan
+        guard totalSpan > 0 else { return nil }
+
+        let count = edgeBandLuminances.count
+        var weighted = 0.0
+        if imageSpan > 0 {
+            for index in 0..<count {
+                let lower = Double(index) / Double(count)
+                let upper = Double(index + 1) / Double(count)
+                let overlap = max(0, min(clampedEnd, upper) - max(start, lower))
+                if overlap > 0 {
+                    weighted += edgeBandLuminances[index] * (overlap / totalSpan)
+                }
+            }
+        }
+        // The page base below the hero is dark; blend it in for the portion
+        // of the bar that has scrolled past the square artwork.
+        let pageBaseLuminance = 0.135
+        weighted += pageBaseLuminance * (pageSpan / totalSpan)
+
+        // Approximate the hero photo mask + dark seam scrim near the bottom:
+        // the sharp photo starts fading into the blurred/dark base around the
+        // halfway point and is heavily darkened by the time it reaches the seam.
+        let mid = (start + clampedEnd) / 2
+        let scrim = max(0, min(1, (mid - 0.45) / 0.40)) * 0.28
+        let fadeToPage = max(0, min(1, (mid - 0.66) / 0.34))
+        let fadeMix = fadeToPage * 0.5
+        let effective = (weighted * (1 - scrim)) * (1 - fadeMix) + pageBaseLuminance * fadeMix
+        return max(0, min(1, effective))
+    }
+
+    /// Resolves the bar appearance with hysteresis so a scroll position
+    /// hovering around the luminance threshold cannot flicker black/white.
+    func toolbarScheme(scrollOffset: CGFloat,
+                       artworkSide: CGFloat,
+                       barHeight: CGFloat = 112,
+                       previous: ColorScheme?) -> ColorScheme {
+        guard let luminance = toolbarLuminance(scrollOffset: scrollOffset,
+                                               artworkSide: artworkSide,
+                                               barHeight: barHeight) else {
+            return .dark
+        }
+        if let previous {
+            if previous == .light {
+                return luminance < 0.42 ? .dark : .light
+            }
+            return luminance > 0.58 ? .light : .dark
+        }
+        return luminance >= 0.50 ? .light : .dark
+    }
+}
+
+struct ArtistBackdropChromeProfileKey: PreferenceKey {
+    static var defaultValue: ArtistBackdropChromeProfile = .empty
+    static func reduce(value: inout ArtistBackdropChromeProfile,
+                       nextValue: () -> ArtistBackdropChromeProfile) {
+        value = nextValue()
     }
 }
 
@@ -192,10 +367,12 @@ struct DetailArtworkBackground: ViewModifier {
         assets ?? .fallback(dark: systemScheme == .dark)
     }
 
-    /// Pre-asset fallback matching the sampled AM artist page (430×932 @3x):
-    /// header base ≈ rgb(117,114,121), page base ≈ rgb(98,95,102).
-    private static let artistHeaderFallback = Color(.sRGB, red: 0.46, green: 0.447, blue: 0.475, opacity: 1)
-    private static let artistPageFallback = Color(.sRGB, red: 0.384, green: 0.373, blue: 0.4, opacity: 1)
+    /// Pre-asset / failed-image fallback: a dark neutral mauve pair with
+    /// enough contrast for white titles, controls and toolbar glyphs. The
+    /// previous medium-gray fallback sat too close to white ink on a small
+    /// glass capsule over a light failure state.
+    private static let artistHeaderFallback = Color(.sRGB, red: 0.285, green: 0.272, blue: 0.300, opacity: 1)
+    private static let artistPageFallback = Color(.sRGB, red: 0.150, green: 0.143, blue: 0.165, opacity: 1)
 
     private var artistHeaderBase: Color {
         assets?.artistReadableBase(targetLuminance: 0.18) ?? Self.artistHeaderFallback
@@ -249,12 +426,16 @@ struct DetailArtworkBackground: ViewModifier {
                             ? (darkArtistBackdrop ? artistPageBase : palette.background) : nil)
             .preference(key: DetailArtworkForegroundSchemeKey.self,
                         value: usesArtworkBackground ? foregroundSchemeValue : nil)
+            .preference(key: ArtistBackdropChromeProfileKey.self,
+                        value: darkArtistBackdrop && usesArtworkBackground
+                            ? ArtistBackdropChromeProfile(edgeBandLuminances: assets?.edgeBandLuminances ?? [])
+                            : .empty)
             .environment(\.colorScheme, usesArtworkBackground
                          ? (darkArtistBackdrop ? .dark : (foregroundScheme ?? systemScheme))
                          : systemScheme)
             #if os(iOS)
             .modifier(LegacyBarColorScheme(
-                navigationScheme: darkArtistBackdrop ? .light : foregroundSchemeValue,
+                navigationScheme: darkArtistBackdrop ? nil : foregroundSchemeValue,
                 tabBarScheme: foregroundSchemeValue))
             #endif
             .task(id: "\(artworkURL ?? ""):\(usesArtworkBackground):\(darkArtistBackdrop)") {
@@ -284,32 +465,40 @@ struct DetailArtworkBackground: ViewModifier {
             }
     }
 
-    /// AM artist page backdrop: the sharp hero photo fades into a blurred copy
-    /// of the same artwork, which continues below the square seam using the
-    /// artwork's bottom edge colours and dissolves into the tinted mauve page
-    /// base over 120pt. This removes the flat gray band between the header and
-    /// the featured card while keeping the area behind the title/buttons dark
-    /// enough for white controls. Only pages with `darkArtistBackdrop` use it.
+    /// AM artist page backdrop: the sharp square hero photo fades into a
+    /// continuously blurred copy of the same artwork. Below the square seam
+    /// the blurred artwork is continued with a vertically mirrored copy that
+    /// dissolves into the page base over ~200pt, instead of stretching one
+    /// 1/20-height slice into a hard horizontal band. Both layers are baked
+    /// (48px backdrop image), so scrolling adds no live blur cost.
     private func artistBackdropLayer(size: CGSize) -> some View {
         let width = max(1, size.width)
         let height = max(1, size.height)
         let artworkHeight = min(height, width)
         let headerEnd = min(1, artworkHeight / height)
-        let fadeDistance: CGFloat = 120
+        let fadeDistance = min(max(180, artworkHeight * 0.48), max(1, height - artworkHeight))
         let fadeEnd = min(1, (artworkHeight + fadeDistance) / height)
+        let backdrop = palette.backdropImage ?? palette.blurredImage
         return ZStack(alignment: .top) {
             artistPageBase
-            if let image = palette.blurredImage {
+            LinearGradient(colors: [artistHeaderBase.opacity(0.82), artistPageBase.opacity(0.96), artistPageBase],
+                           startPoint: .top, endPoint: .bottom)
+            if let image = backdrop {
                 artistBlurredBackdrop(image, size: size, artworkHeight: artworkHeight,
-                                      headerEnd: headerEnd, fadeEnd: fadeEnd)
+                                      headerEnd: headerEnd, fadeEnd: fadeEnd,
+                                      fadeDistance: fadeDistance)
             } else {
-                LinearGradient(stops: [
-                    .init(color: artistHeaderBase, location: 0),
-                    .init(color: artistHeaderBase, location: headerEnd),
-                    .init(color: artistPageBase, location: fadeEnd),
-                    .init(color: artistPageBase, location: 1)
-                ], startPoint: .top, endPoint: .bottom)
+                artistFallbackBackdrop(size: size, artworkHeight: artworkHeight,
+                                       headerEnd: headerEnd, fadeEnd: fadeEnd)
             }
+            // Keep white page copy, cards and song rows readable over the
+            // brightest artist photos without flattening the hero photo.
+            LinearGradient(stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .clear, location: max(0, min(0.96, headerEnd - 0.02))),
+                .init(color: .black.opacity(0.08), location: min(1, headerEnd + 0.12)),
+                .init(color: .black.opacity(0.16), location: 1)
+            ], startPoint: .top, endPoint: .bottom)
         }
         .frame(width: size.width, height: size.height)
         .clipped()
@@ -317,59 +506,70 @@ struct DetailArtworkBackground: ViewModifier {
 
     private func artistBlurredBackdrop(_ image: CGImage, size: CGSize,
                                        artworkHeight: CGFloat, headerEnd: CGFloat,
-                                       fadeEnd: CGFloat) -> some View {
+                                       fadeEnd: CGFloat, fadeDistance: CGFloat) -> some View {
         let width = max(1, size.width)
         let height = max(1, size.height)
-        let sliceHeight = max(1, image.height / 20)
-        let sliceRect = CGRect(x: 0, y: max(0, image.height - sliceHeight),
-                               width: image.width, height: min(sliceHeight, image.height))
-        let slice = image.cropping(to: sliceRect) ?? image
         let extensionHeight = max(0, height - artworkHeight)
-
-        func loc(_ extra: CGFloat) -> CGFloat {
-            min(fadeEnd, min(1, (artworkHeight + extra) / height))
-        }
-        let fadeMaskStops: [Gradient.Stop] = [
-            .init(color: .black, location: 0),
-            .init(color: .black, location: headerEnd),
-            .init(color: .black.opacity(0.94), location: loc(12)),
-            .init(color: .black.opacity(0.72), location: loc(48)),
-            .init(color: .black.opacity(0.40), location: loc(82)),
-            .init(color: .black.opacity(0.14), location: loc(104)),
-            .init(color: .clear, location: fadeEnd)
-        ]
+        let fadeFraction = min(1, max(0.05, fadeDistance / max(1, extensionHeight)))
         // Darkening scrim shared across the photo seam and the blurred
         // continuation (AM button band is a warm, dimmed artwork blur, not a
-        // flat grey panel); it fades out together with the blur mask.
+        // flat grey panel); it fades out together with the extension fade.
         let scrimStops: [Gradient.Stop] = [
-            .init(color: .black.opacity(0), location: 0),
-            .init(color: .black.opacity(0), location: headerEnd * 0.45),
+            .init(color: .clear, location: 0),
+            .init(color: .clear, location: headerEnd * 0.45),
             .init(color: .black.opacity(0.05), location: headerEnd * 0.58),
             .init(color: .black.opacity(0.13), location: headerEnd * 0.72),
             .init(color: .black.opacity(0.22), location: headerEnd * 0.86),
-            .init(color: .black.opacity(0.27), location: headerEnd),
-            .init(color: .black.opacity(0.24), location: loc(40)),
-            .init(color: .black.opacity(0.12), location: loc(80)),
+            .init(color: .black.opacity(0.28), location: headerEnd),
+            .init(color: .black.opacity(0.22), location: min(fadeEnd, headerEnd + 40 / height)),
+            .init(color: .black.opacity(0.10), location: min(fadeEnd, headerEnd + 95 / height)),
             .init(color: .black.opacity(0), location: fadeEnd)
         ]
         return ZStack(alignment: .top) {
             VStack(spacing: 0) {
                 Image(decorative: image, scale: 1)
                     .resizable()
-                    .interpolation(.medium)
+                    .interpolation(.high)
                     .frame(width: width, height: artworkHeight)
+                    .clipped()
                 if extensionHeight > 0 {
-                    Image(decorative: slice, scale: 1)
+                    // 180° rotation puts the artwork's bottom row at the top
+                    // of the extension, so the seam colour matches exactly;
+                    // the mask dissolves the mirrored reflection into the base.
+                    Image(decorative: image, scale: 1)
                         .resizable()
-                        .interpolation(.medium)
+                        .interpolation(.high)
                         .frame(width: width, height: extensionHeight)
+                        .rotationEffect(.degrees(180))
+                        .clipped()
+                        .mask(LinearGradient(stops: [
+                            .init(color: .black, location: 0),
+                            .init(color: .black.opacity(0.78), location: fadeFraction * 0.42),
+                            .init(color: .black.opacity(0.30), location: fadeFraction * 0.76),
+                            .init(color: .clear, location: fadeFraction)
+                        ], startPoint: .top, endPoint: .bottom))
                 }
             }
             .frame(width: width, height: height, alignment: .top)
             LinearGradient(stops: scrimStops, startPoint: .top, endPoint: .bottom)
         }
-        .mask(LinearGradient(stops: fadeMaskStops, startPoint: .top, endPoint: .bottom))
         .frame(width: size.width, height: size.height, alignment: .top)
+        .clipped()
+    }
+
+    private func artistFallbackBackdrop(size: CGSize, artworkHeight: CGFloat,
+                                        headerEnd: CGFloat, fadeEnd: CGFloat) -> some View {
+        let width = max(1, size.width)
+        let height = max(1, size.height)
+        return ZStack(alignment: .top) {
+            LinearGradient(stops: [
+                .init(color: artistHeaderBase, location: 0),
+                .init(color: artistHeaderBase.opacity(0.92), location: max(0, headerEnd * 0.72)),
+                .init(color: artistHeaderBase.opacity(0.55), location: headerEnd),
+                .init(color: artistPageBase, location: fadeEnd)
+            ], startPoint: .top, endPoint: .bottom)
+        }
+        .frame(width: width, height: height, alignment: .top)
         .clipped()
     }
 
@@ -398,16 +598,21 @@ struct DetailArtworkBackground: ViewModifier {
 /// beneath it; a fixed scheme stops that, and leaves the tab bar at odds with
 /// the mini player above it.
 private struct LegacyBarColorScheme: ViewModifier {
-    let navigationScheme: ColorScheme
+    /// nil leaves the navigation bar to the page's own dynamic toolbar modifier
+    /// (the artist page resolves its nav bar per scroll position).
+    let navigationScheme: ColorScheme?
     let tabBarScheme: ColorScheme
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content
-        } else {
+        } else if let navigationScheme {
             content
                 .toolbarColorScheme(navigationScheme, for: .navigationBar)
+                .toolbarColorScheme(tabBarScheme, for: .tabBar)
+        } else {
+            content
                 .toolbarColorScheme(tabBarScheme, for: .tabBar)
         }
     }

@@ -209,29 +209,43 @@ struct MelismaLyricsColumn: View {
         if !overlayStyle {
             config.layout.focusPosition = 0.30
         }
-        // AM-matched advance (LyricsGapTiming, build 227 + build 230 retune):
-        // - After the previous line's last syllable ends and a real pause
-        //   begins (gap >= 0.45s, short pause or long interlude), an invisible
+        // AM-matched advance (LyricsGapTiming, build 227 → build 230 →
+        // current pre-entry retune):
+        // - After the previous line's last real syllable ends and a pause
+        //   begins (gap >= 0.25s, short pause or long interlude), an invisible
         //   space lead word starting at
-        //   max(prevFinish + 0.05, min(prevFinish + 0.15, firstCue - 0.45))
-        //   moves focus to the next line so it waits on screen; real syllable
-        //   words keep their exact timestamps and sweep only from firstCue.
-        //   (build 227 was min(prevFinish + 0.25, firstCue - 0.35):
-        //    post-finish delay 0.25→0.15s, pre-cue buffer 0.35→0.45s, +0.05s floor.)
-        // - Contiguous singing (gap < 0.45s) gets no lead word and switches at
-        //   the next line's own first cue. Never switches before prevFinish.
+        //   max(prevFinish + 0.05, min(prevFinish + 0.12, firstCue - 0.50))
+        //   moves focus to the next line so it arrives and waits on screen;
+        //   real syllable words keep their exact timestamps and sweep only
+        //   from firstCue. The 0.05s floor never moves focus before prevFinish.
+        // - Contiguous singing (gap < 0.25s / overlaps) and plain line-timed
+        //   LRC keep the exact-cue switch: starting earlier there would cut
+        //   the previous still-active syllable or whole-line highlight.
         config.behavior.timing.isLeadInEnabled = false
         config.behavior.timing.bridgeShortGap = 0
         config.behavior.timing.advanceStrategy = .conservative
         config.behavior.timing.trackOffset = 0
         // MelismaKit computes effectiveSweepAdvance = highlightAdvance - 0.1;
-        // setting 0.1 cancels its built-in 100ms sweep lead.
+        // setting 0.1 cancels its built-in 100ms sweep lead so real word
+        // timestamps are not pulled early by this change.
         config.behavior.timing.highlightAdvance = 0.1
         config.behavior.timing.highlightAnticipation = 0
         config.behavior.timing.preservesCompletedParallelHighlight = true
         config.motion.focusesInterludeSlot = false
-        config.motion.springDuration = 0.55
-        config.motion.springBounce = 0.35
+        // Slightly quicker, lower-overshoot line-change scroll than the old
+        // 0.55s / 0.35 bounce: with the 0.20–0.50s lead window above the next
+        // line reaches its focus slot and settles before the first syllable
+        // instead of still visibly travelling at the cue. MelismaKit's
+        // dynamic cadence scales this further for dense cue intervals; no
+        // timers or display links are added.
+        if Self.phoneLyricsPreEntryEnabled {
+            // iPhone-only pre-entry retune. iPad/Mac keep 0.55s / 0.35.
+            config.motion.springDuration = 0.40
+            config.motion.springBounce = 0.22
+        } else {
+            config.motion.springDuration = 0.55
+            config.motion.springBounce = 0.35
+        }
         // Translation toggle: MelismaKit's contentToggle reflow animates
         // translated rows in/out (height + slight shift + glyph fade)
         // without resetting word sweep or scrolling. Its dedicated
@@ -636,7 +650,8 @@ struct MelismaLyricsColumn: View {
         installedLyrics = lyrics
         clockState.lastMediaDuration = mediaDuration
         controller.install(
-            document: Self.document(from: lyrics, title: player.currentTrack?.name),
+            document: Self.document(from: lyrics, title: player.currentTrack?.name,
+                                    gapPolicy: Self.phoneLyricsPreEntryEnabled ? .phonePreEntry : .legacy),
             mediaDuration: mediaDuration,
             time: player.livePlaybackTime + player.lyricsTimeOffset,
             playing: player.lyricsClockIsAdvancing
@@ -674,7 +689,18 @@ struct MelismaLyricsColumn: View {
         return result
     }
 
-    static func document(from lyrics: ParsedLyrics, title: String?) -> LyricsDocument {
+    /// New pre-entry timing is an iPhone-only pass; iPad and Mac keep the
+    /// build 230 `.legacy` gap policy so this patch does not change them.
+    private static var phoneLyricsPreEntryEnabled: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        false
+        #endif
+    }
+
+    static func document(from lyrics: ParsedLyrics, title: String?,
+                         gapPolicy: LyricsGapTiming.Policy = .phonePreEntry) -> LyricsDocument {
         let timeline = lyrics.synchronizedLines
         struct Entry {
             let line: TimedLyricLine
@@ -713,7 +739,8 @@ struct MelismaLyricsColumn: View {
                 from: line,
                 display: entry.display,
                 nextLineTime: nextTime,
-                previousFinish: previousFinish
+                previousFinish: previousFinish,
+                gapPolicy: gapPolicy
             )
             let background = line.backgroundVocal.map { vocal in
                 melismaBackgroundLine(from: vocal, agent: line.agent)
@@ -762,7 +789,8 @@ struct MelismaLyricsColumn: View {
         from line: TimedLyricLine,
         display: LyricLine?,
         nextLineTime: TimeInterval?,
-        previousFinish: TimeInterval? = nil
+        previousFinish: TimeInterval? = nil,
+        gapPolicy: LyricsGapTiming.Policy = .phonePreEntry
     ) -> MelismaModel.LyricLine {
         let start = max(0, line.time)
         let syllableEnd = line.syllables.map(\.endTime).max()
@@ -779,19 +807,23 @@ struct MelismaLyricsColumn: View {
                                       range: LyricRange(start, max(end, start)))]
             : words(from: line.syllables, furigana: display?.furigana)
         let firstCue = realWords.first?.range.start ?? start
-        // AM-matched advance rule (LyricsGapTiming, build 227 + build 230 retune):
+        // AM-matched advance rule (LyricsGapTiming, build 227 → build 230 →
+        // current pre-entry retune):
         // - ANY real pause after the previous line's last syllable
-        //   (gap >= 0.45s, short pause or long interlude alike) -> insert the
-        //   invisible space lead word so focus/scroll jumps to this line and
-        //   WAITS there. build 230 leadStart =
-        //   max(prevFinish + 0.05, min(prevFinish + 0.15, firstCue - 0.45))
-        //   (build 227: min(prevFinish + 0.25, firstCue - 0.35)); never before
-        //   prevFinish + 0.05. Real words keep their exact authored timestamps,
-        //   so the visible sweep still starts only at firstCue.
-        //   gap 0.45–0.50 → prev+0.05 floor; 0.50–0.60 → firstCue-0.45;
-        //   gap >= 0.60 → prev+0.15. Long interlude (>= 3.0s) waits through
-        //   the whole pause. Gap < 0.45s → nil: switch exactly at firstCue.
-        let leadStart = LyricsGapTiming.leadStart(firstCue: firstCue, previousFinish: previousFinish)
+        //   (gap >= 0.25s, short pause or long interlude alike) -> insert the
+        //   invisible space lead word so focus/scroll moves to this line and
+        //   WAITS there. leadStart =
+        //   max(prevFinish + 0.05, min(prevFinish + 0.12, firstCue - 0.50)),
+        //   never before prevFinish + 0.05 and only when at least 0.15s of
+        //   wait remains. Real words keep their exact authored timestamps, so
+        //   the visible sweep still starts only at firstCue.
+        //   gap 0.25–0.55 → prev+0.05 floor; 0.55–0.62 → firstCue-0.50;
+        //   gap >= 0.62 → prev+0.12. Long interlude (>= 3.0s) waits through
+        //   the whole pause. Gap < 0.25s / overlaps / plain line-timed LRC
+        //   (inferred duration reaches the next cue, gap 0) → nil: switch
+        //   exactly at firstCue.
+        let leadStart = LyricsGapTiming.leadStart(firstCue: firstCue, previousFinish: previousFinish,
+                                                   policy: gapPolicy)
         let rangeStart = leadStart ?? firstCue
         let range = LyricRange(rangeStart, max(end, firstCue))
 
