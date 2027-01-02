@@ -187,20 +187,15 @@ struct SharedZoomVisibilityObserver<Content: View>: View {
     }
 }
 
-struct SharedZoomOptionalVisibility<Content: View>: ViewModifier {
+struct SharedZoomOptionalVisibility: ViewModifier {
     let visibility: SharedZoomVisibility?
-    @ViewBuilder let content: (Content) -> Content
 
-    init(visibility: SharedZoomVisibility?, @ViewBuilder content: @escaping (Content) -> Content) {
-        self.visibility = visibility
-        self.content = content
-    }
-
-    func body(content base: Content) -> some View {
+    @ViewBuilder
+    func body(content: Content) -> some View {
         if let visibility {
-            SharedZoomVisibilityObserver(visibility: visibility) { content(base) }
+            SharedZoomVisibilityObserver(visibility: visibility) { content }
         } else {
-            content(base)
+            content
         }
     }
 }
@@ -622,7 +617,7 @@ final class SharedZoomOverlayView: UIView, UIGestureRecognizerDelegate {
         SharedZoomCoordinator.shared.handlePan(recognizer, token: token, in: self)
     }
 
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         transitionToken != nil
     }
 }
@@ -1314,20 +1309,15 @@ struct SharedZoomVisibilityObserver<Content: View>: View {
     }
 }
 
-struct SharedZoomOptionalVisibility<Content: View>: ViewModifier {
+struct SharedZoomOptionalVisibility: ViewModifier {
     let visibility: SharedZoomVisibility?
-    @ViewBuilder let content: (Content) -> Content
 
-    init(visibility: SharedZoomVisibility?, @ViewBuilder content: @escaping (Content) -> Content) {
-        self.visibility = visibility
-        self.content = content
-    }
-
-    func body(content base: Content) -> some View {
+    @ViewBuilder
+    func body(content: Content) -> some View {
         if let visibility {
-            SharedZoomVisibilityObserver(visibility: visibility) { content(base) }
+            SharedZoomVisibilityObserver(visibility: visibility) { content }
         } else {
-            content(base)
+            content
         }
     }
 }

@@ -214,7 +214,7 @@ private struct FeaturedCoverArtwork: View {
                         }
                 }
             }
-            .modifier(SharedZoomOptionalVisibility(visibility: visibility) { $0 })
+            .modifier(SharedZoomOptionalVisibility(visibility: visibility))
             LinearGradient(stops: [.init(color: .clear, location: 0.55), .init(color: .black.opacity(0.42), location: 1)],
                            startPoint: .top, endPoint: .bottom)
         }
