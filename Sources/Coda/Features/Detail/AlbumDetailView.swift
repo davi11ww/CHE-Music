@@ -1803,7 +1803,7 @@ private struct AlbumPhoneCircleButtonStyle: ButtonStyle {
 /// highlight and drop shadow so all top-bar controls read as one family on
 /// bright or dark artwork.
 private extension View {
-    func albumChromeGlass<S: Shape>(_ shape: S) -> some View {
+    func albumChromeGlass<S: InsettableShape>(_ shape: S) -> some View {
         self
             .background {
                 ZStack {
@@ -1832,7 +1832,9 @@ private struct AlbumNavigationBackChrome: ViewModifier {
         #if os(iOS)
         if phoneAlbumChrome {
             if #available(iOS 26.0, *) {
-                content.navigationBarBackButtonDisplayMode(.minimal)
+                content
+                    .navigationBarBackButtonHidden(true)
+                    .background(EdgeSwipePopEnabler())
             } else {
                 // Keep UIKit's left-edge swipe-to-pop working even though the
                 // system back button is replaced by our glass circle.
