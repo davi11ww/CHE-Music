@@ -22,6 +22,7 @@ struct FeaturedCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.tabVisibility) private var tabVisibility
+    @Environment(\.tabRootActive) private var tabRootActive
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
@@ -32,13 +33,14 @@ struct FeaturedCard: View {
         }
         .frame(width: Self.width, height: Self.height)
         .modifier(FeaturedCardSurface(animated: animated))
-        .onAppear { startFlowing() }
+        .onAppear { syncFlowing() }
         .onDisappear { stopFlowing() }
-        .onChange(of: scenePhase) { _ in startFlowing() }
+        .onChange(of: scenePhase) { _ in syncFlowing() }
+        .onChange(of: tabRootActive) { _ in syncFlowing() }
         .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { visible in
             guard tabVisible != visible else { return }
             tabVisible = visible
-            if visible { startFlowing() } else { stopFlowing() }
+            syncFlowing()
         }
         // Kept outside the flattened card surface so hover fade never re-rasterizes the card bitmap.
         .overlay(alignment: .topTrailing) {
@@ -60,12 +62,22 @@ struct FeaturedCard: View {
         .accessibilityLabel("\(provider.name)，\(headline)，\(detail)")
     }
 
+    private func syncFlowing() {
+        if animated, !reduceMotion, tabVisible, tabRootActive, scenePhase == .active {
+            startFlowing()
+        } else {
+            stopFlowing()
+        }
+    }
+
     private func startFlowing() {
-        guard animated, !reduceMotion, tabVisible, scenePhase == .active, !flowing else { return }
+        guard animated, !reduceMotion, tabVisible, tabRootActive,
+              scenePhase == .active, !flowing else { return }
         // 延迟 800ms 再播：入场/滚动初期不叠动态封面开销。
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(800))
-            guard animated, !reduceMotion, tabVisible, scenePhase == .active, !flowing else { return }
+            guard animated, !reduceMotion, tabVisible, tabRootActive,
+                  scenePhase == .active, !flowing else { return }
             withAnimation(.easeInOut(duration: 9).repeatForever(autoreverses: true)) {
                 flowing = true
             }

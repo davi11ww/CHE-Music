@@ -161,6 +161,7 @@ struct AuroraBackdropView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.tabVisibility) private var tabVisibility
+    @Environment(\.tabRootActive) private var tabRootActive
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var colors: [PlatformColor] = AuroraBackdropView.platformFallbackColors
     @State private var tabVisible = true
@@ -171,7 +172,7 @@ struct AuroraBackdropView: View {
     /// 只由「当前 tab 可见 + scenePhase 活跃」决定是否流动。页面被播放页盖住、
     /// 切到后台或切走 tab 时只冻结 CA 动画（speed=0），绝不销毁/隐藏极光层；
     /// 返回或关闭播放页时由 SwiftUI 状态更新/窗口挂载回调自动恢复 speed。
-    private var auroraActive: Bool { tabVisible && scenePhase == .active }
+    private var auroraActive: Bool { tabVisible && tabRootActive && scenePhase == .active }
 
     private func diag(_ message: String) {
         RunLog.info(.performance, "[极光诊断][模块:\(module)] \(message)")
@@ -1005,6 +1006,7 @@ struct HomeCoverWall: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.tabVisibility) private var tabVisibility
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.tabRootActive) private var tabRootActive
     @ObservedObject private var hub = CoverWallImageHub.shared
     @ObservedObject private var capture = ScreenCaptureMonitor.shared
     @State private var tabVisible = true
@@ -1029,7 +1031,7 @@ struct HomeCoverWall: View {
                             urls: row < hub.rows.count ? hub.rows[row] : [],
                             images: hub.images,
                             speed: row.isMultiple(of: 2) ? -16 : 13,
-                            active: inHierarchy && tabVisible && scenePhase == .active,
+                            active: inHierarchy && tabVisible && tabRootActive && scenePhase == .active,
                             captureActive: capture.isCaptured
                         )
                         .frame(width: width * 1.45, height: 56)
@@ -1055,7 +1057,7 @@ struct HomeCoverWall: View {
             inHierarchy = true
             tabVisible = tabVisibility?.isVisible.value ?? true
             hub.setCandidates(coverURLs)
-            hub.setVisible(tabVisible && scenePhase == .active)
+            hub.setVisible(inHierarchy && tabVisible && tabRootActive && scenePhase == .active)
         }
         .onDisappear {
             inHierarchy = false
@@ -1064,11 +1066,14 @@ struct HomeCoverWall: View {
         .task(id: coverURLs) { hub.setCandidates(coverURLs) }
         .onChange(of: coverURLs) { _, new in hub.setCandidates(new) }
         .onChange(of: scenePhase) { _, newPhase in
-            hub.setVisible(tabVisible && newPhase == .active)
+            hub.setVisible(inHierarchy && tabVisible && tabRootActive && newPhase == .active)
+        }
+        .onChange(of: tabRootActive) { _, newValue in
+            hub.setVisible(inHierarchy && tabVisible && newValue && scenePhase == .active)
         }
         .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { visible in
             tabVisible = visible
-            hub.setVisible(visible && scenePhase == .active)
+            hub.setVisible(inHierarchy && visible && tabRootActive && scenePhase == .active)
         }
     }
 }

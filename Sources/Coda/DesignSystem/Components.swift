@@ -45,10 +45,11 @@ private struct SkeletonShimmer: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.tabVisibility) private var tabVisibility
+    @Environment(\.tabRootActive) private var tabRootActive
     @State private var sweeping = false
     @State private var tabVisible = true
 
-    private var visibilityActive: Bool { scenePhase == .active && tabVisible }
+    private var visibilityActive: Bool { scenePhase == .active && tabVisible && tabRootActive }
 
     var body: some View {
         if !reduceMotion {

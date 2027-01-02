@@ -124,13 +124,21 @@ private struct ModeCardMotion: View {
     @State private var phase = false
     @State private var visible = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.tabRootActive) private var tabRootActive
 
     private func restart() {
-        guard !reduceMotion, visible || selected else { return }
+        guard !reduceMotion, tabRootActive, visible || selected else { return }
         phase = false
         withAnimation(.easeInOut(duration: 5.5 + seed * 3.5).repeatForever(autoreverses: true)) {
             phase = true
         }
+    }
+
+    private func stop() {
+        guard phase else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { phase = false }
     }
 
     private var seed: Double {
@@ -164,11 +172,12 @@ private struct ModeCardMotion: View {
         .onAppear { visible = true; restart() }
         .onDisappear {
             visible = false
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) { phase = false }
+            stop()
         }
         .onChange(of: selected) { restart() }
+        .onChange(of: tabRootActive) { active in
+            if active && visible { restart() } else if !active { stop() }
+        }
     }
 }
 

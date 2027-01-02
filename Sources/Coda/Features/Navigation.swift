@@ -11,6 +11,13 @@ private struct OpenLoginKey: EnvironmentKey {
     static let defaultValue = EnvironmentAction(router: ActionRouter())
 }
 
+/// True while a tab's NavigationStack is showing its root page. Root-level
+/// decorative loops (aurora, cover wall, featured auto-scroll, cover prefetch)
+/// read this so they stop while a detail page covers the tab.
+private struct TabRootActiveKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
 private struct PopDestinationKey: EnvironmentKey {
     static let defaultValue: EnvironmentAction? = nil
 }
@@ -64,6 +71,11 @@ struct OpenDestinationAction: Equatable {
 }
 
 extension EnvironmentValues {
+    var tabRootActive: Bool {
+        get { self[TabRootActiveKey.self] }
+        set { self[TabRootActiveKey.self] = newValue }
+    }
+
     var popDestination: EnvironmentAction? {
         get { self[PopDestinationKey.self] }
         set { self[PopDestinationKey.self] = newValue }

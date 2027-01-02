@@ -5,51 +5,66 @@ import SwiftUI
 /// observable object so per-frame scroll updates only invalidate the cover,
 /// the ghosting title and the compact navigation title — never the whole
 /// album page or the track list.
+///
+/// All four values live in one `@Published` state: a single scroll sample can
+/// change collapse + overscroll + video visibility at once, and publishing
+/// each separately used to fire 2–4 `objectWillChange` events per frame and
+/// re-evaluate every observer body multiple times. Now it publishes at most
+/// once per frame, and only when something actually changed.
 final class AlbumScrollFX: ObservableObject {
-    /// 0 at rest, 1 once the hero has scrolled away enough for the compact
-    /// navigation title to take over.
-    @Published private(set) var collapse: CGFloat = 0
-    /// Pull-down overscroll distance in points (0 when not pulled past top).
-    @Published private(set) var overscroll: CGFloat = 0
-    /// False once the hero is far enough off-screen to dismantle the video
-    /// player; becomes true again with a wide hysteresis band on scroll back.
-    @Published private(set) var heroVideoMounted = true
-    /// True while the hero is near/on screen (pauses the player before the
-    /// view is dismantled).
-    @Published private(set) var heroNearScreen = true
+    struct State: Equatable {
+        /// 0 at rest, 1 once the hero has scrolled away enough for the compact
+        /// navigation title to take over.
+        var collapse: CGFloat = 0
+        /// Pull-down overscroll distance in points (0 when not pulled past top).
+        var overscroll: CGFloat = 0
+        /// False once the hero is far enough off-screen to dismantle the video
+        /// player; becomes true again with a wide hysteresis band on scroll back.
+        var heroVideoMounted = true
+        /// True while the hero is near/on screen (pauses the player before the
+        /// view is dismantled).
+        var heroNearScreen = true
+    }
+
+    @Published private(set) var state = State()
+
+    var collapse: CGFloat { state.collapse }
+    var overscroll: CGFloat { state.overscroll }
+    var heroVideoMounted: Bool { state.heroVideoMounted }
+    var heroNearScreen: Bool { state.heroNearScreen }
 
     private var heroHeight: CGFloat = 460
 
     func update(offset: CGFloat, heroHeight: CGFloat) {
         self.heroHeight = max(1, heroHeight)
+        var next = state
         let collapseSpan = max(180, self.heroHeight * 0.58)
         let nextCollapse = min(max(offset / collapseSpan, 0), 1)
-        if abs(nextCollapse - collapse) > 0.0015 {
-            collapse = nextCollapse
+        if abs(nextCollapse - next.collapse) > 0.0015 {
+            next.collapse = nextCollapse
         }
 
         let nextOverscroll = (min(max(-offset, 0), 180) / 2).rounded() * 2
-        if abs(nextOverscroll - overscroll) > 0.5 {
-            overscroll = nextOverscroll
+        if abs(nextOverscroll - next.overscroll) > 0.5 {
+            next.overscroll = nextOverscroll
         }
 
         let near = offset < self.heroHeight * 1.05
-        if near != heroNearScreen { heroNearScreen = near }
+        if near != next.heroNearScreen { next.heroNearScreen = near }
         // Wide hysteresis: scrolling down through the album mounts the player
         // once, scrolling back up releases it once; normal scrolling in the
         // track list never churns AVPlayer instances.
-        if heroVideoMounted && offset > self.heroHeight + 300 {
-            heroVideoMounted = false
-        } else if !heroVideoMounted && offset < self.heroHeight + 120 {
-            heroVideoMounted = true
+        if next.heroVideoMounted && offset > self.heroHeight + 300 {
+            next.heroVideoMounted = false
+        } else if !next.heroVideoMounted && offset < self.heroHeight + 120 {
+            next.heroVideoMounted = true
         }
+        if next != state { state = next }
     }
 
     func reset() {
-        collapse = 0
-        overscroll = 0
-        heroVideoMounted = true
-        heroNearScreen = true
+        let idle = State()
+        if state != idle { state = idle }
     }
 }
 

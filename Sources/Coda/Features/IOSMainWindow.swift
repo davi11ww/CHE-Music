@@ -813,6 +813,8 @@ public struct IOSMainWindow: View {
     @State private var destinationRouter = DestinationRouter()
     @State private var loginRouter = ActionRouter()
     @Namespace private var nowPlayingTransition
+    @Namespace private var albumCardTransition
+    @Namespace private var homeFeatureTransition
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
@@ -891,6 +893,11 @@ public struct IOSMainWindow: View {
                 player.showNowPlaying = true
             }
             .environment(\.nowPlayingTransitionNamespace, nowPlayingTransition)
+            .environment(\.albumCardTransitionNamespace, albumCardTransition)
+            .environment(\.homeFeatureZoomNamespace, homeFeatureTransition)
+            .onChange(of: homePath) { path in
+                HomeFeatureZoomCoordinator.shared.homePathChanged(path)
+            }
             .modifier(PlayerChromeGate { showsNowPlaying in
                 OfflinePlaybackAlert(player: player, onDownloads: { openDestination(.downloaded) }, enabled: !showsNowPlaying)
             })
@@ -899,7 +906,6 @@ public struct IOSMainWindow: View {
             .environmentObject(player)
             .environmentObject(account)
         .onChange(of: account.sessionRevision) { _ in
-            SharedCardTransitionCoordinator.shared.cancelActiveTransition()
             homePath = []; discoverPath = []; picksPath = []; searchPath = []; libraryPath = []; iPadPath = []
         }
             .environmentObject(settings)
@@ -1394,8 +1400,6 @@ public struct IOSMainWindow: View {
     }
 
     private func popToRoot(_ tab: IOSTab) {
-        guard !rawPath(for: tab).isEmpty else { return }
-        SharedCardTransitionCoordinator.shared.cancelActiveTransition()
         switch tab {
         case .home: homePath = []
         case .discover: discoverPath = []
@@ -1406,6 +1410,7 @@ public struct IOSMainWindow: View {
     }
 
     private func openDestination(_ destination: Destination) {
+        HomeFeatureZoomCoordinator.shared.cancelPopHandoffIfNeeded()
         player.showNowPlaying = false
         if UIDevice.current.userInterfaceIdiom == .pad {
             iPadPath.appendIfNotCurrent(destination)
@@ -1423,14 +1428,23 @@ public struct IOSMainWindow: View {
         _ tab: IOSTab,
         @ViewBuilder _ content: () -> Content
     ) -> some View {
-        NavigationStack(path: binding(for: tab)) {
-            content()
-                .appDestinations()
+        let path = binding(for: tab)
+        let atRoot = path.wrappedValue.isEmpty
+        NavigationStack(path: path) {
+            if tab == .home {
+                content()
+                    .homeFeatureZoomSourceHost()
+                    .appDestinations()
+            } else {
+                content()
+                    .appDestinations()
+            }
         }
-        // Shared-element cover transition layer: lives inside the tab page,
-        // above its NavigationStack but below the floating tab bar / mini
-        // player, is hit-test transparent, and never blocks scrolling.
-        .sharedCardTransitionOverlay(tab: tab)
+        // Lets root-level animations/loops (aurora, cover wall, featured row,
+        // cover prefetch) sleep while a detail page covers the tab. Reading the
+        // path here makes IOSMainWindow.body re-evaluate on push/pop so the
+        // environment value flips immediately.
+        .environment(\.tabRootActive, atRoot)
         // The title bar goes too; `landscapeBackButton` stands in for its back button.
         .environment(\.phoneLandscapeChrome, isPhoneLandscape)
         // Constant reference per tab: switching updates the subject,
@@ -1512,78 +1526,14 @@ public struct IOSMainWindow: View {
             .zIndex(isShown ? 3 : (tab == leavingTab ? 2 : (isDeparting ? 1 : 0)))
     }
 
-    private func rawPath(for tab: IOSTab) -> [Destination] {
-        switch tab {
-        case .home: return homePath
-        case .discover: return discoverPath
-        case .picks: return picksPath
-        case .search: return searchPath
-        case .library: return libraryPath
-        }
-    }
-
-    private func setRawPath(_ path: [Destination], for tab: IOSTab) {
-        switch tab {
-        case .home: homePath = path
-        case .discover: discoverPath = path
-        case .picks: picksPath = path
-        case .search: searchPath = path
-        case .library: libraryPath = path
-        }
-    }
-
-    private func commitPath(_ path: [Destination], for tab: IOSTab, animated: Bool) {
-        guard animated else {
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            transaction.animation = nil
-            withTransaction(transaction) { setRawPath(path, for: tab) }
-            return
-        }
-        setRawPath(path, for: tab)
-    }
-
     private func binding(for tab: IOSTab) -> Binding<[Destination]> {
-        Binding(get: { rawPath(for: tab) }, set: { newValue in
-            handlePathChange(newValue, for: tab)
-        })
-    }
-
-    /// Every programmatic and NavigationLink path mutation goes through here.
-    /// Phone album/playlist cards are intercepted so the navigation stack
-    /// swaps pages without a blocking system transition; the visual hand-off
-    /// is the non-blocking shared-card overlay. Other routes and all iPad/Mac
-    /// stacks keep the normal system animation.
-    private func handlePathChange(_ newValue: [Destination], for tab: IOSTab) {
-        let old = rawPath(for: tab)
-        guard newValue != old else { return }
-        if UIDevice.current.userInterfaceIdiom == .phone {
-            let coordinator = SharedCardTransitionCoordinator.shared
-            if newValue.count == old.count + 1,
-               Array(newValue.dropLast()) == old,
-               let destination = newValue.last {
-                if coordinator.beginPush(tab: tab, destination: destination, from: old, commit: { [tab] in
-                    commitPath(newValue, for: tab, animated: false)
-                }) {
-                    return
-                }
-            } else if newValue.count == old.count - 1,
-                      Array(old.dropLast()) == newValue,
-                      let destination = old.last {
-                if coordinator.beginPop(tab: tab, destination: destination, commit: { [tab] in
-                    commitPath(newValue, for: tab, animated: false)
-                }) {
-                    return
-                }
-            }
+        switch tab {
+        case .home: return $homePath
+        case .discover: return $discoverPath
+        case .picks: return $picksPath
+        case .search: return $searchPath
+        case .library: return $libraryPath
         }
-        // Any structural change that removes an active shared source cancels
-        // its overlay first (tab re-selection, account reset, multi-pop).
-        if let active = SharedCardTransitionCoordinator.shared.activeDestination,
-           !newValue.contains(active) {
-            SharedCardTransitionCoordinator.shared.cancelActiveTransition()
-        }
-        commitPath(newValue, for: tab, animated: true)
     }
 }
 

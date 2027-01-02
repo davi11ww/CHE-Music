@@ -22,6 +22,7 @@ struct AggregateHomeView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.tabVisibility) private var tabVisibility
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.tabRootActive) private var tabRootActive
     @ObservedObject private var mode = AggregateMode.shared
     @StateObject private var model = AggregateHomeModel.shared
     @ObservedObject private var accounts = MusicAccountManager.shared
@@ -110,7 +111,7 @@ struct AggregateHomeView: View {
         .overlay(alignment: .topTrailing) {
             #if os(iOS)
             if fpsOverlayEnabled {
-                FPSOverlayView(scene: "推荐首页", active: tabVisible && scenePhase == .active)
+                FPSOverlayView(scene: "推荐首页", active: tabVisible && scenePhase == .active && tabRootActive)
                     .padding(.top, 104)
                     .padding(.trailing, 10)
             }
@@ -123,8 +124,8 @@ struct AggregateHomeView: View {
         }
         .onReceive(tabVisibility?.isVisible ?? TabVisibility.alwaysVisible.isVisible) { tabVisible = $0 }
         .appTabRootNavigationTitle(String(localized: "推荐"))
-        .task(id: "\(likedKey)|visible:\(tabVisible)|active:\(scenePhase == .active)") {
-            guard tabVisible, scenePhase == .active else { return }
+        .task(id: "\(likedKey)|visible:\(tabVisible)|root:\(tabRootActive)|active:\(scenePhase == .active)") {
+            guard tabVisible, tabRootActive, scenePhase == .active else { return }
             for home in model.homes {
                 if Task.isCancelled { return }
                 await home.loadSuggestions(force: false)
@@ -190,18 +191,21 @@ private struct LoopingFeaturedScroll: View {
     let inset: CGFloat
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.tabVisibility) private var tabVisibility
+    @Environment(\.tabRootActive) private var tabRootActive
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openDestination) private var openDestination
     @State private var tabVisible = true
     @State private var appeared = false
     @ObservedObject private var capture = ScreenCaptureMonitor.shared
     #if os(iOS)
-    @ObservedObject private var featureZoom = SharedCardTransitionCoordinator.shared
+    @ObservedObject private var featureZoom = HomeFeatureZoomCoordinator.shared
     #endif
 
     private var activeNow: Bool {
         #if os(iOS)
-        appeared && tabVisible && scenePhase == .active && !featureZoom.isPresenting
+        // Keep ticking through the pop hand-off so the lifted proxy can track
+        // a manual scroll; tick() skips auto-advance while a session is alive.
+        appeared && tabVisible && tabRootActive && scenePhase == .active && !featureZoom.isOpening
         #else
         appeared && tabVisible && scenePhase == .active
         #endif
@@ -248,8 +252,8 @@ private struct LoopingFeaturedScroll: View {
         // Structured `.task` (not detached) so hiding the tab, covering the
         // page with Now Playing, or backgrounding cancels the cover prefetch.
         // It restarts on return and skips everything already in ImageCache.
-        .task(id: "\(slots.compactMap { $0.feature?.coverURL?.absoluteString }.joined(separator: "|"))|\(appeared)|\(tabVisible)|\(scenePhase == .active)") {
-            guard appeared, tabVisible, scenePhase == .active else { return }
+        .task(id: "\(slots.compactMap { $0.feature?.coverURL?.absoluteString }.joined(separator: "|"))|\(appeared)|\(tabVisible)|\(tabRootActive)|\(scenePhase == .active)") {
+            guard appeared, tabVisible, tabRootActive, scenePhase == .active else { return }
             await preloadCovers()
         }
     }
@@ -572,6 +576,13 @@ private struct LoopingFeaturedCarousel: UIViewRepresentable {
             let dt = min(max(now - lastTimestamp, 0), 0.05)
             lastTimestamp = now
             guard let container else { return }
+            // A transition session is a post-pop hand-off window: keep the
+            // proxy overlay glued to the live tile during any manual scroll,
+            // but do not auto-advance the carousel until the 0.6s hand-off ends.
+            if HomeFeatureZoomCoordinator.shared.hasActiveSession {
+                HomeFeatureZoomCoordinator.shared.carouselScrolled()
+                return
+            }
             let scrollView = container.scrollView
             // UIKit touch flags are true ONLY for real finger touch / momentum —
             // never for programmatic setContentOffset. Touch yields instantly.
@@ -633,12 +644,10 @@ private struct AggregateFeatureCard: View, Equatable {
     @Environment(\.openDestination) private var openDestination
     @State private var isHovering = false
     @State private var hoverExit: Task<Void, Never>?
+    #if os(iOS)
+    @State private var frameReporter = HomeFeatureCardFrameReporter()
+    #endif
     private let player = PlayerService.shared
-
-    private var cardDestination: Destination? {
-        if case .open(let destination) = feature.action { return destination }
-        return nil
-    }
 
     init(feature: AggregateFeature, animated: Bool = false) {
         self.feature = feature
@@ -658,6 +667,10 @@ private struct AggregateFeatureCard: View, Equatable {
         // FeaturedCard already carries its own shared cached shadow.
         .buttonStyle(InteractiveCardStyle(showShadow: false))
         #if os(iOS)
+        .background {
+            HomeFeatureCardAnchor(reporter: frameReporter)
+                .allowsHitTesting(false)
+        }
         // On iOS a button inside another's label may lose its taps.
         .overlay(alignment: .topTrailing) { playButton }
         #endif
@@ -668,7 +681,6 @@ private struct AggregateFeatureCard: View, Equatable {
         }
         .contextMenu { Button("播放", systemImage: "play.fill", action: play) }
         .accessibilityAction(named: "播放", play)
-        .sharedCardSource(destination: cardDestination, cornerRadius: Theme.Radius.cover)
     }
 
     @ViewBuilder
@@ -700,11 +712,43 @@ private struct AggregateFeatureCard: View, Equatable {
 
     private func open() {
         if case .open(let destination) = feature.action {
+            #if os(iOS)
+            if beginSharedElementOpen(destination) { return }
+            #endif
             openDestination(destination)
         } else {
             play()
         }
     }
+
+    #if os(iOS)
+    /// Lifts a snapshot proxy of this carousel tile into the home navigation
+    /// graph and lets the system zoom transition expand it into the page.
+    /// Returns true when the coordinator owns this tap (including an already
+    /// active transition, which swallows duplicate taps).
+    private func beginSharedElementOpen(_ destination: Destination) -> Bool {
+        guard #available(iOS 18.0, *), UIDevice.current.userInterfaceIdiom == .phone else { return false }
+        let zoom = HomeFeatureZoomCoordinator.shared
+        // Only a tap that is still waiting for its proxy may be coalesced.
+        // A post-pop hand-off session left over from the previous page must
+        // never swallow a new card tap.
+        guard !zoom.isOpening else { return true }
+        guard let anchor = frameReporter.view, anchor.window != nil,
+              let host = frameReporter.hostingCardView(),
+              let frame = frameReporter.windowFrame(),
+              frame.width > 1, frame.height > 1 else { return false }
+        if case .album(let albumID) = destination {
+            AlbumTransitionSeedStore.shared.register(albumID: albumID, artworkURL: feature.coverURL)
+        }
+        let snapshot = host.snapshotView(afterScreenUpdates: false)
+        let open = openDestination
+        let started = zoom.begin(feature: feature, destination: destination, frame: frame,
+                                 animated: animated, hiddenView: host, snapshotView: snapshot) {
+            open(destination)
+        }
+        return started
+    }
+    #endif
 
     private func play() {
         switch feature.action {
@@ -1369,8 +1413,7 @@ private struct AggregateSongsPage: View {
             metadataText: [String(localized: "\(tracks.count) 首歌曲"), isDaily ? page.provider.descriptor.dailySongsRefreshNote : nil]
                 .compactMap { $0 }.joined(separator: " · "),
             filter: $filter, searchFocused: $searchFocused,
-            searchPlaceholder: String(localized: "在推荐中搜索"),
-            sharedDestination: .aggregate(page)
+            searchPlaceholder: String(localized: "在推荐中搜索")
         ) {
             PlaylistPrimaryActions(
                 isSaved: false, canSave: false, canPlay: !displayed.isEmpty, isSaving: false,

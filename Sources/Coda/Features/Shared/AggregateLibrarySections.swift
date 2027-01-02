@@ -214,8 +214,8 @@ struct AggregateLibrarySections: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
-                .sharedCardSource(destination: .playlist(entry.playlist.id), cornerRadius: 8,
-                                  artworkURL: entry.playlist.coverURL?.resizedImageURL(192))
+                .playlistCardZoomSource(playlistID: entry.playlist.id, cornerRadius: 8,
+                                        artworkURL: entry.playlist.coverURL?.resizedImageURL(192))
             VStack(alignment: .leading, spacing: 3) {
                 Text(entry.playlist.name)
                     .font(.system(size: 16, weight: .medium))
@@ -851,8 +851,8 @@ private struct PlatformGroupPlaylists<Menu: View>: View {
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5))
-                    .sharedCardSource(destination: .playlist(entry.playlist.id), cornerRadius: 14,
-                                      artworkURL: entry.playlist.coverURL?.resizedImageURL(384))
+                    .playlistCardZoomSource(playlistID: entry.playlist.id, cornerRadius: 14,
+                                            artworkURL: entry.playlist.coverURL?.resizedImageURL(384))
                 Text(entry.playlist.name)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.primary)
@@ -874,8 +874,8 @@ private struct PlatformGroupPlaylists<Menu: View>: View {
                 CachedAsyncImage(url: entry.playlist.coverURL?.resizedImageURL(192))
                     .frame(width: 52, height: 52)
                     .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .sharedCardSource(destination: .playlist(entry.playlist.id), cornerRadius: 9,
-                                      artworkURL: entry.playlist.coverURL?.resizedImageURL(192))
+                    .playlistCardZoomSource(playlistID: entry.playlist.id, cornerRadius: 9,
+                                            artworkURL: entry.playlist.coverURL?.resizedImageURL(192))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(entry.playlist.name)
                         .font(.system(size: 15, weight: .medium))
@@ -930,7 +930,8 @@ private struct PlatformGroupPlaylists<Menu: View>: View {
             .background(.primary.opacity(0.05),
                         in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .contentShape(Rectangle())
-            .sharedCardSource(destination: .playlist(entry.playlist.id), cornerRadius: 14)
+            .playlistCardZoomSource(playlistID: entry.playlist.id, cornerRadius: 14,
+                                    artworkURL: entry.playlist.coverURL?.resizedImageURL(384))
         }
         .buttonStyle(.pressable)
         .contextMenu { menu(entry) }

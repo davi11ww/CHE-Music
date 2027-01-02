@@ -7,6 +7,34 @@ struct AlbumDetailView: View {
     init(albumID: Int) {
         self.albumID = albumID
         _zoomRequested = State(initialValue: AlbumCardZoomRegistry.shared.hasSource(albumID))
+        #if os(iOS)
+        // Seed the landing hero synchronously for the phone page so the very
+        // first frame built for the zoom destination already has the album
+        // summary and decoded thumbnail/tone — no skeleton frame can flash
+        // before `.onAppear` runs.
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            var landing: AlbumDetail?
+            if let item = PlatformCatalogStore.shared.catalog.albums[albumID] {
+                let trimmedArtist = item.artistName.trimmingCharacters(in: .whitespacesAndNewlines)
+                let artist = trimmedArtist.isEmpty ? nil : ArtistSummary(id: 0, name: trimmedArtist, picUrl: nil)
+                landing = AlbumDetail(id: albumID, name: item.name,
+                                      picUrl: item.coverURL?.absoluteString,
+                                      artist: artist,
+                                      publishTime: item.releaseDateMS ?? 0,
+                                      description: nil, company: nil,
+                                      size: item.trackCount ?? 0,
+                                      subType: item.releaseType,
+                                      genre: nil, copyright: nil)
+            }
+            let seed = AlbumTransitionSeedStore.cachedSeed(albumID: albumID,
+                                                           fallbackCover: landing?.picUrl)
+            _landingAlbum = State(initialValue: landing)
+            _transitionSeedImage = State(initialValue: seed?.image)
+            _transitionSeedTone = State(initialValue: seed?.tone)
+            _albumTone = State(initialValue: seed?.tone)
+            _didPrepareLanding = State(initialValue: landing != nil || seed != nil)
+        }
+        #endif
     }
 
     @State private var album: AlbumDetail?
@@ -101,22 +129,16 @@ struct AlbumDetailView: View {
         return landingAlbum
     }
 
-    /// Prepares the phone landing state on first appearance: the shared-card
-    /// snapshot/tone make the destination cover pixel-identical to the ending
-    /// transition frame, and a local catalog summary renders the same hero
-    /// geometry immediately so there is no skeleton -> content flash.
+    /// Prepares the phone landing state on first appearance: a lightweight
+    /// in-memory thumbnail/tone seed from the tapped album card keeps the hero
+    /// pixel-identical during the zoom hand-off, and a local catalog summary
+    /// renders the same hero geometry immediately so there is no skeleton ->
+    /// content flash. Both are synchronous in-memory lookups only.
     @MainActor
     private func prepareLandingContentIfNeeded() {
         guard !didPrepareLanding else { return }
         didPrepareLanding = true
         guard phoneAlbumChrome, album == nil else { return }
-        #if os(iOS)
-        if let seed = SharedCardTransitionCoordinator.shared.activeSeed(for: .album(albumID)) {
-            if let image = seed.image { transitionSeedImage = image }
-            transitionSeedTone = seed.tone
-            if albumTone == nil { albumTone = seed.tone }
-        }
-        #endif
         if let item = PlatformCatalogStore.shared.catalog.albums[albumID] {
             let trimmedArtist = item.artistName.trimmingCharacters(in: .whitespacesAndNewlines)
             let artist = trimmedArtist.isEmpty ? nil : ArtistSummary(id: 0, name: trimmedArtist, picUrl: nil)
@@ -129,6 +151,14 @@ struct AlbumDetailView: View {
                                        subType: item.releaseType,
                                        genre: nil, copyright: nil)
         }
+        #if os(iOS)
+        if let seed = AlbumTransitionSeedStore.cachedSeed(albumID: albumID,
+                                                           fallbackCover: landingAlbum?.picUrl) {
+            transitionSeedImage = seed.image
+            transitionSeedTone = seed.tone
+            if albumTone == nil { albumTone = seed.tone }
+        }
+        #endif
     }
 
     var body: some View {
@@ -334,7 +364,7 @@ struct AlbumDetailView: View {
     /// album mode; the hero bottom fade targets it so there is no seam where
     /// the cover dissolves into the page (static or scrolling).
     private var heroToneColor: Color {
-        albumTone ?? DetailArtworkAssets.albumPageFallback
+        albumTone ?? transitionSeedTone ?? DetailArtworkAssets.albumPageFallback
     }
 
     @MainActor
@@ -537,7 +567,6 @@ struct AlbumDetailView: View {
                                         toneColor: heroToneColor,
                                         fx: scrollFX,
                                         seedImage: transitionSeedImage)
-                        .sharedCardDestinationAnchor(.album(albumID))
                     Spacer(minLength: 0)
                 }
                 .frame(maxWidth: columnWidth)
@@ -637,7 +666,6 @@ struct AlbumDetailView: View {
                                     toneColor: heroToneColor,
                                     fx: scrollFX,
                                     seedImage: transitionSeedImage)
-                    .sharedCardDestinationAnchor(.album(albumID))
                 AlbumPhoneHeroTitleBlock(title: displayName(album),
                                          artistName: cleaned(album.artist?.name),
                                          artistID: album.artist?.id ?? 0,
@@ -1776,7 +1804,7 @@ private struct AlbumPhoneHeroCover: View {
     let motionPageActive: Bool
     let toneColor: Color
     @ObservedObject var fx: AlbumScrollFX
-    var seedImage: PlatformImage? = nil
+    let seedImage: PlatformImage?
 
     @State private var motionReady = false
     @State private var motionFailed = false
@@ -1784,17 +1812,18 @@ private struct AlbumPhoneHeroCover: View {
     var body: some View {
         let collapse = min(max(fx.collapse, 0), 1)
         let overscroll = max(fx.overscroll, 0)
-        // The artwork stays a full-bleed canvas for the whole scroll:
+        // Whole-block phone hero (restored from the earlier one-piece drag
+        // style, plus the anti-flash seed):
         //  - a constant 2% overscan keeps the cover wider/taller than the
         //    screen on every side, so scrolling never reveals a side strip,
         //    dark border or rounded/framed edge;
-        //  - pull-down only enlarges the cover and never blurs it;
-        //  - scrolling up gently introduces the blur as the cover leaves the
-        //    top, easing in with a smoothstep so the transition has no jump;
-        //  - the bottom dissolve gradient and the hero mask stay fixed to the
-        //    hero frame (not the parallaxing artwork), so the blurred edge
-        //    always melts into the page tone instead of drawing a hard line
-        //    or shifting under the metadata/track list.
+        //  - pulling down only enlarges/moves the whole block (never blurs),
+        //    with top-edge bleed compensation so the enlarged cover cannot
+        //    lift off the screen top;
+        //  - scrolling up gradually introduces the blur with a smoothstep so
+        //    the transition is continuous and has no hard line;
+        //  - `opaque: true` keeps the blurred block fully opaque so the soft
+        //    edge never flashes the page colour through during a drag.
         let heroHeight = max(height, 1)
         let overscan: CGFloat = 1.02
         let topBleed = min(overscroll, 24)
@@ -1804,40 +1833,31 @@ private struct AlbumPhoneHeroCover: View {
         let videoMounted = fx.heroVideoMounted && motionPageActive
         let videoPlaying = motionPlaying && fx.heroNearScreen && videoMounted
 
-        ZStack(alignment: .top) {
+        ZStack {
             toneColor
-            // Blur / scale / parallax apply only to the artwork layers.
-            ZStack {
-                // Clear placeholder: the exact tone colour is already beneath, so
-                // a loading/failed still never flashes grey or leaves a blank box.
-                CachedAsyncImage(url: artworkURL?.resizedImageURL(1536),
-                                 animated: false,
-                                 seedImage: seedImage) {
-                    Color.clear
-                }
-                .frame(width: columnWidth, height: heroHeight)
-                .clipped()
-                #if os(iOS)
-                if let motionURL, !motionFailed, videoMounted {
-                    LoopingVideo(url: motionURL, playing: videoPlaying,
-                                 onReady: { motionReady = true },
-                                 onFailure: { motionFailed = true; motionReady = false })
-                        .frame(width: columnWidth, height: heroHeight)
-                        .opacity(motionReady ? 1 : 0)
-                        .animation(.easeInOut(duration: 0.35), value: motionReady)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
-                }
-                #endif
+            // Clear placeholder: the exact tone colour is already beneath, so
+            // a loading/failed still never flashes grey or leaves a blank box.
+            CachedAsyncImage(url: artworkURL?.resizedImageURL(1536),
+                             animated: false,
+                             seedImage: seedImage) {
+                Color.clear
             }
-            .frame(width: columnWidth, height: heroHeight, alignment: .top)
-            .scaleEffect(scale, anchor: .top)
-            .blur(radius: blur)
-            .offset(y: offsetY)
-
-            // Unblurred, fixed dissolve into the exact page base tone. Begins
-            // below 62% so the cover's baked-in lettering stays intact, and
-            // never moves with the blurred cover underneath it.
+            .frame(width: columnWidth, height: heroHeight)
+            .clipped()
+            #if os(iOS)
+            if let motionURL, !motionFailed, videoMounted {
+                LoopingVideo(url: motionURL, playing: videoPlaying,
+                             onReady: { motionReady = true },
+                             onFailure: { motionFailed = true; motionReady = false })
+                    .frame(width: columnWidth, height: heroHeight)
+                    .opacity(motionReady ? 1 : 0)
+                    .animation(.easeInOut(duration: 0.35), value: motionReady)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            #endif
+            // Dissolve into the exact page base colour; begins below 62% so
+            // the cover's baked-in title lettering (upper half) stays intact.
             LinearGradient(stops: [
                 .init(color: .clear, location: 0),
                 .init(color: .clear, location: 0.62),
@@ -1845,9 +1865,7 @@ private struct AlbumPhoneHeroCover: View {
                 .init(color: toneColor.opacity(0.93), location: 0.93),
                 .init(color: toneColor, location: 1)
             ], startPoint: .top, endPoint: .bottom)
-                .frame(width: columnWidth, height: heroHeight)
                 .allowsHitTesting(false)
-
             // Subtle top scrim so white status bar / toolbar glyphs and glass
             // chrome stay legible over bright covers; kept short and light so
             // it never washes out the motion artwork's own baked-in lettering.
@@ -1860,17 +1878,11 @@ private struct AlbumPhoneHeroCover: View {
                 .frame(maxHeight: .infinity, alignment: .top)
                 .allowsHitTesting(false)
         }
-        .frame(width: columnWidth, height: heroHeight, alignment: .top)
-        // Fixed soft bottom fade: after `.blur` the artwork's own edge would
-        // otherwise feather into a visible horizontal seam at the hero bottom.
-        .mask(
-            LinearGradient(stops: [
-                .init(color: .black, location: 0),
-                .init(color: .black, location: 0.72),
-                .init(color: .black.opacity(0.72), location: 0.86),
-                .init(color: .clear, location: 1)
-            ], startPoint: .top, endPoint: .bottom)
-        )
+        .frame(width: columnWidth, height: heroHeight)
+        .clipped()
+        .scaleEffect(scale, anchor: .top)
+        .blur(radius: blur, opaque: true)
+        .offset(y: offsetY)
         .onChange(of: motionURL) { _ in
             motionReady = false
             motionFailed = false
@@ -2042,9 +2054,7 @@ private struct AlbumNavigationBackChrome: ViewModifier {
         #if os(iOS)
         if phoneAlbumChrome {
             if #available(iOS 26.0, *) {
-                content
-                    .navigationBarBackButtonHidden(true)
-                    .background(EdgeSwipePopEnabler())
+                content.navigationBarBackButtonHidden(true).background(EdgeSwipePopEnabler())
             } else {
                 // Keep UIKit's left-edge swipe-to-pop working even though the
                 // system back button is replaced by our glass circle.
