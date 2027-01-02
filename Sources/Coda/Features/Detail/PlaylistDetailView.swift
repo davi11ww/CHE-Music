@@ -49,7 +49,6 @@ struct PlaylistDetailView: View {
     var onDeleted: (() -> Void)?
 
     @State private var refreshGate = PanelRefreshGate()
-    @State private var zoomRequested: Bool
     @StateObject private var model: PlaylistContent
     @ObservedObject private var downloads = DownloadManager.shared
     // This page only sends playback commands; individual rows observe playback.
@@ -77,7 +76,6 @@ struct PlaylistDetailView: View {
         self.isLikedList = isLikedList
         self.recommendationContext = recommendationContext
         self.onDeleted = onDeleted
-        _zoomRequested = State(initialValue: CardZoomSourceRegistry.shared.hasSource(.playlist(playlistID)))
         _model = StateObject(wrappedValue: PlaylistContent(playlistID: playlistID))
     }
 
@@ -300,7 +298,6 @@ struct PlaylistDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
         #endif
-        .cardZoomDestination(.playlist(playlistID), requested: zoomRequested)
     }
 
     @ViewBuilder
@@ -420,7 +417,8 @@ struct PlaylistDetailView: View {
             metadataText: metadataText(detail),
             filter: $model.filter, searchFocused: $searchFocused,
             searchBelowActions: usesPhoneHeader,
-            searchRevealed: searchRevealed
+            searchRevealed: searchRevealed,
+            zoomDestination: usesPhoneHeader ? .playlist(playlistID) : nil
         ) {
             detailActions(detail)
         }

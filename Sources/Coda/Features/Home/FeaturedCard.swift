@@ -17,6 +17,9 @@ struct FeaturedCard: View {
     /// Some big cards move: slow cover zoom plus flowing palette shapes,
     /// Apple Music editorial-card style. The rest stay still.
     var animated = false
+    /// Shared-element cover visibility: hides only the cover artwork (not the
+    /// card's text/gradient surface) while the lifted cover is on screen.
+    var zoomVisibility: SharedZoomVisibility? = nil
     @State private var flowing = false
     @State private var tabVisible = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -26,7 +29,8 @@ struct FeaturedCard: View {
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            FeaturedCoverArtwork(url: coverURL, fallbackColor: provider.palette[2], animated: animated)
+            FeaturedCoverArtwork(url: coverURL, fallbackColor: provider.palette[2],
+                                 animated: animated, visibility: zoomVisibility)
                 .scaleEffect(animated && flowing ? 1.09 : 1.0)
             if animated { flowShapes }
             labels
@@ -154,12 +158,15 @@ private struct FeaturedCoverArtwork: View {
     let url: URL?
     let fallbackColor: Color
     var animated = false
+    var visibility: SharedZoomVisibility? = nil
     @State private var imageState: CachedImageState
 
-    init(url: URL?, fallbackColor: Color, animated: Bool = false) {
+    init(url: URL?, fallbackColor: Color, animated: Bool = false,
+         visibility: SharedZoomVisibility? = nil) {
         self.url = url
         self.fallbackColor = fallbackColor
         self.animated = animated
+        self.visibility = visibility
         let seeded = url.flatMap { ImageCache.shared.cachedImage(for: $0) }
         _imageState = State(initialValue: CachedImageState(url: url, image: seeded))
     }
@@ -169,42 +176,45 @@ private struct FeaturedCoverArtwork: View {
         let image = imageState.image(for: url) ?? url.flatMap { ImageCache.shared.cachedImage(for: $0) }
         ZStack(alignment: .top) {
             fallbackColor
-            if let image {
-                // Animated cards skip the mirrored blur layer: it
-                // re-blurs under the moving shapes every frame.
-                if !animated {
-                // The mirrored cover continues the artwork's own colors below its edge.
-                Image(platformImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: side / 2, height: side / 2)
-                    .clipped()
-                    .blur(radius: 10, opaque: true)
-                    .drawingGroup()
-                    .scaleEffect(x: 2.3, y: -2.3)
-                    .frame(width: side, height: side)
-                    // Starts under the still opaque part of the cover, so its edge never shows.
-                    .offset(y: side * 0.66)
+            Group {
+                if let image {
+                    // Animated cards skip the mirrored blur layer: it
+                    // re-blurs under the moving shapes every frame.
+                    if !animated {
+                    // The mirrored cover continues the artwork's own colors below its edge.
+                    Image(platformImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: side / 2, height: side / 2)
+                        .clipped()
+                        .blur(radius: 10, opaque: true)
+                        .drawingGroup()
+                        .scaleEffect(x: 2.3, y: -2.3)
+                        .frame(width: side, height: side)
+                        // Starts under the still opaque part of the cover, so its edge never shows.
+                        .offset(y: side * 0.66)
+                    }
+                    Image(platformImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: side, height: side)
+                        .clipped()
+                        .mask {
+                            LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.78),
+                                                   .init(color: .clear, location: 1)],
+                                           startPoint: .top, endPoint: .bottom)
+                        }
+                } else {
+                    DefaultCachedImagePlaceholder()
+                        .frame(width: side, height: side)
+                        .mask {
+                            LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.78),
+                                                   .init(color: .clear, location: 1)],
+                                           startPoint: .top, endPoint: .bottom)
+                        }
                 }
-                Image(platformImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: side, height: side)
-                    .clipped()
-                    .mask {
-                        LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.78),
-                                               .init(color: .clear, location: 1)],
-                                       startPoint: .top, endPoint: .bottom)
-                    }
-            } else {
-                DefaultCachedImagePlaceholder()
-                    .frame(width: side, height: side)
-                    .mask {
-                        LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.78),
-                                               .init(color: .clear, location: 1)],
-                                       startPoint: .top, endPoint: .bottom)
-                    }
             }
+            .modifier(SharedZoomOptionalVisibility(visibility: visibility) { $0 })
             LinearGradient(stops: [.init(color: .clear, location: 0.55), .init(color: .black.opacity(0.42), location: 1)],
                            startPoint: .top, endPoint: .bottom)
         }

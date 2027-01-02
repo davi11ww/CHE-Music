@@ -4,85 +4,6 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Shared-element zoom transition between phone cards and their destination
-/// pages (album / playlist). Mirrors the existing Now Playing zoom plumbing:
-/// the window owns one `Namespace.ID`, cards are `matchedTransitionSource`s and
-/// the destination opts into `.navigationTransition(.zoom(...))` only on
-/// iPhone. iPad / Mac and routes opened without a visible card keep the
-/// ordinary NavigationStack push.
-struct AlbumTransitionID: Hashable {
-    let albumID: Int
-}
-
-struct CardZoomTransitionID: Hashable {
-    let destination: Destination
-}
-
-private struct AlbumCardTransitionNamespaceKey: EnvironmentKey {
-    static let defaultValue: Namespace.ID? = nil
-}
-
-extension EnvironmentValues {
-    var albumCardTransitionNamespace: Namespace.ID? {
-        get { self[AlbumCardTransitionNamespaceKey.self] }
-        set { self[AlbumCardTransitionNamespaceKey.self] = newValue }
-    }
-}
-
-/// Counts visible card sources so a destination opened from a real card
-/// requests the zoom transition, while a route opened from a track row or
-/// context menu without a card on screen stays a plain push.
-final class CardZoomSourceRegistry {
-    static let shared = CardZoomSourceRegistry()
-    private var counts: [Destination: Int] = [:]
-    /// Destinations currently opened through the home featured carousel's
-    /// own proxy zoom. While one is in flight, a coincidentally visible album
-    /// / playlist card for the same destination must not also attach a second
-    /// `.navigationTransition(.zoom)` to the destination page.
-    private var featuredClaims: [Destination: Int] = [:]
-
-    private init() {}
-
-    func register(_ destination: Destination) {
-        counts[destination, default: 0] += 1
-    }
-
-    func unregister(_ destination: Destination) {
-        guard let count = counts[destination] else { return }
-        if count <= 1 { counts[destination] = nil } else { counts[destination] = count - 1 }
-    }
-
-    func hasSource(_ destination: Destination) -> Bool {
-        (featuredClaims[destination] ?? 0) == 0 && (counts[destination] ?? 0) > 0
-    }
-
-    func claimFeatured(_ destination: Destination) {
-        featuredClaims[destination, default: 0] += 1
-    }
-
-    func releaseFeatured(_ destination: Destination) {
-        guard let count = featuredClaims[destination] else { return }
-        if count <= 1 { featuredClaims[destination] = nil } else { featuredClaims[destination] = count - 1 }
-    }
-}
-
-/// Album-id compatibility facade kept for existing call sites.
-final class AlbumCardZoomRegistry {
-    static let shared = AlbumCardZoomRegistry()
-
-    func register(_ albumID: Int) {
-        CardZoomSourceRegistry.shared.register(.album(albumID))
-    }
-
-    func unregister(_ albumID: Int) {
-        CardZoomSourceRegistry.shared.unregister(.album(albumID))
-    }
-
-    func hasSource(_ albumID: Int) -> Bool {
-        CardZoomSourceRegistry.shared.hasSource(.album(albumID))
-    }
-}
-
 /// Remembers the artwork URL of the last album card the user could tap so the
 /// phone album page can render its landing hero from the already-decoded
 /// thumbnail (and a sampled page tone) instead of flashing a skeleton. This is
@@ -91,6 +12,7 @@ final class AlbumTransitionSeedStore {
     static let shared = AlbumTransitionSeedStore()
     private let lock = NSLock()
     private var urls: [Int: URL] = [:]
+    private var seeds: [Int: (image: PlatformImage, tone: Color)] = [:]
 
     private init() {}
 
@@ -108,9 +30,19 @@ final class AlbumTransitionSeedStore {
     }
 
     /// Synchronous in-memory seed lookup. Never touches the network or disk.
+    /// Remembered per album id: repeated page constructions (platform switch,
+    /// pop/push re-creation) do not repeat the 8x8 CoreGraphics pass.
     static func cachedSeed(albumID: Int, fallbackCover: String? = nil) -> (image: PlatformImage, tone: Color)? {
+        shared.lock.lock()
+        if let cached = shared.seeds[albumID] {
+            shared.lock.unlock()
+            return cached
+        }
+        let registered = shared.urls[albumID]
+        shared.lock.unlock()
+
         var candidates: [URL] = []
-        if let registered = shared.artworkURL(for: albumID) {
+        if let registered {
             candidates.append(registered)
             if let resized = registered.absoluteString.resizedImageURL(384), resized != registered {
                 candidates.append(resized)
@@ -127,7 +59,11 @@ final class AlbumTransitionSeedStore {
         for url in candidates where seen.insert(url.absoluteString).inserted {
             guard let image = ImageCache.shared.cachedImage(for: url) else { continue }
             let tone = Self.tone(for: image) ?? Color(.sRGB, red: 0.180, green: 0.140, blue: 0.105, opacity: 1)
-            return (image, tone)
+            let seed = (image, tone)
+            shared.lock.lock()
+            shared.seeds[albumID] = seed
+            shared.lock.unlock()
+            return seed
         }
         return nil
     }
@@ -164,104 +100,5 @@ final class AlbumTransitionSeedStore {
                                          isDark: linearLuma < 0.52, blurredImage: nil,
                                          sourceRed: red, sourceGreen: green, sourceBlue: blue)
         return assets.albumToneBase(targetLuminance: 0.019)
-    }
-}
-
-/// Marks a phone card as the zoom source for a destination. No-op off iPhone
-/// or without a namespace.
-private struct CardZoomSourceModifier: ViewModifier {
-    let destination: Destination?
-    let cornerRadius: CGFloat
-    let artworkURL: URL?
-
-    @Environment(\.albumCardTransitionNamespace) private var namespace
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        #if os(iOS)
-        if #available(iOS 18.0, *),
-           UIDevice.current.userInterfaceIdiom == .phone,
-           let destination, let namespace {
-            content
-                .matchedTransitionSource(id: CardZoomTransitionID(destination: destination),
-                                         in: namespace) { source in
-                    source.clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                }
-                .onAppear {
-                    CardZoomSourceRegistry.shared.register(destination)
-                    if case .album(let albumID) = destination {
-                        AlbumTransitionSeedStore.shared.register(albumID: albumID, artworkURL: artworkURL)
-                    }
-                }
-                .onDisappear { CardZoomSourceRegistry.shared.unregister(destination) }
-        } else {
-            content
-        }
-        #else
-        content
-        #endif
-    }
-}
-
-/// Applied to a destination page. `requested` is captured when the destination
-/// view is first created, so the source card unregistering during the push
-/// cannot flip the transition off mid-flight.
-struct AlbumZoomDestinationModifier: ViewModifier {
-    let albumID: Int
-    let requested: Bool
-
-    func body(content: Content) -> some View {
-        content.modifier(CardZoomDestinationModifier(destination: .album(albumID), requested: requested))
-    }
-}
-
-struct CardZoomDestinationModifier: ViewModifier {
-    let destination: Destination
-    let requested: Bool
-
-    @Environment(\.albumCardTransitionNamespace) private var namespace
-
-    @ViewBuilder
-    func body(content: Content) -> some View {
-        #if os(iOS)
-        if #available(iOS 18.0, *),
-           UIDevice.current.userInterfaceIdiom == .phone,
-           requested, let namespace {
-            content.navigationTransition(
-                .zoom(sourceID: CardZoomTransitionID(destination: destination), in: namespace)
-            )
-        } else {
-            content
-        }
-        #else
-        content
-        #endif
-    }
-}
-
-extension View {
-    /// Attach to a card that navigates to `Destination.album(id)` / `.playlist(id)`.
-    func cardZoomSource(destination: Destination?, cornerRadius: CGFloat = Theme.Radius.cover,
-                        artworkURL: URL? = nil) -> some View {
-        modifier(CardZoomSourceModifier(destination: destination, cornerRadius: cornerRadius,
-                                        artworkURL: artworkURL))
-    }
-
-    /// Attach to a card that navigates to `Destination.album(id)`.
-    func albumCardZoomSource(albumID: Int?, cornerRadius: CGFloat = Theme.Radius.cover,
-                             artworkURL: URL? = nil) -> some View {
-        cardZoomSource(destination: albumID.map { .album($0) }, cornerRadius: cornerRadius,
-                       artworkURL: artworkURL)
-    }
-
-    /// Attach to a card that navigates to `Destination.playlist(id)`.
-    func playlistCardZoomSource(playlistID: Int?, cornerRadius: CGFloat = Theme.Radius.cover,
-                                artworkURL: URL? = nil) -> some View {
-        cardZoomSource(destination: playlistID.map { .playlist($0) }, cornerRadius: cornerRadius,
-                       artworkURL: artworkURL)
-    }
-
-    func cardZoomDestination(_ destination: Destination, requested: Bool) -> some View {
-        modifier(CardZoomDestinationModifier(destination: destination, requested: requested))
     }
 }

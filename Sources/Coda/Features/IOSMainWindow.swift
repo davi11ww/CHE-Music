@@ -813,8 +813,6 @@ public struct IOSMainWindow: View {
     @State private var destinationRouter = DestinationRouter()
     @State private var loginRouter = ActionRouter()
     @Namespace private var nowPlayingTransition
-    @Namespace private var albumCardTransition
-    @Namespace private var homeFeatureTransition
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
@@ -893,11 +891,6 @@ public struct IOSMainWindow: View {
                 player.showNowPlaying = true
             }
             .environment(\.nowPlayingTransitionNamespace, nowPlayingTransition)
-            .environment(\.albumCardTransitionNamespace, albumCardTransition)
-            .environment(\.homeFeatureZoomNamespace, homeFeatureTransition)
-            .onChange(of: homePath) { path in
-                HomeFeatureZoomCoordinator.shared.homePathChanged(path)
-            }
             .modifier(PlayerChromeGate { showsNowPlaying in
                 OfflinePlaybackAlert(player: player, onDownloads: { openDestination(.downloaded) }, enabled: !showsNowPlaying)
             })
@@ -906,6 +899,7 @@ public struct IOSMainWindow: View {
             .environmentObject(player)
             .environmentObject(account)
         .onChange(of: account.sessionRevision) { _ in
+            SharedZoomCoordinator.shared.cancelForSessionReset()
             homePath = []; discoverPath = []; picksPath = []; searchPath = []; libraryPath = []; iPadPath = []
         }
             .environmentObject(settings)
@@ -1410,7 +1404,6 @@ public struct IOSMainWindow: View {
     }
 
     private func openDestination(_ destination: Destination) {
-        HomeFeatureZoomCoordinator.shared.cancelPopHandoffIfNeeded()
         player.showNowPlaying = false
         if UIDevice.current.userInterfaceIdiom == .pad {
             iPadPath.appendIfNotCurrent(destination)
@@ -1429,30 +1422,39 @@ public struct IOSMainWindow: View {
         @ViewBuilder _ content: () -> Content
     ) -> some View {
         let path = binding(for: tab)
-        let atRoot = path.wrappedValue.isEmpty
-        NavigationStack(path: path) {
-            if tab == .home {
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            // Phone: root page stays mounted in its own stack; destinations
+            // live in a second stack above it so the shared-element transition
+            // has a live root underneath and can be interrupted/cancelled
+            // without resetting the page being left.
+            PhoneTabStack(tab: tab, path: path) {
                 content()
-                    .homeFeatureZoomSourceHost()
-                    .appDestinations()
-            } else {
+            }
+            // The title bar goes too; `landscapeBackButton` stands in for its back button.
+            .environment(\.phoneLandscapeChrome, isPhoneLandscape)
+            // Constant reference per tab: switching updates the subject,
+            // not the environment, so pages are not re-diffed on a switch.
+            .environment(\.tabVisibility, tabVisibility[tab])
+            .onAppear { syncTabVisibility(source: "tabStack.onAppear") }
+            .onChange(of: selectedTab) { _ in syncTabVisibility(source: "selectedTab变更") }
+            .onChange(of: departingTabs) { _ in syncTabVisibility(source: "departingTabs变更") }
+        } else {
+            NavigationStack(path: path) {
                 content()
                     .appDestinations()
             }
+            // Lets root-level animations/loops (aurora, cover wall, featured row,
+            // cover prefetch) sleep while a detail page covers the tab.
+            .environment(\.tabRootActive, path.wrappedValue.isEmpty)
+            // The title bar goes too; `landscapeBackButton` stands in for its back button.
+            .environment(\.phoneLandscapeChrome, isPhoneLandscape)
+            // Constant reference per tab: switching updates the subject,
+            // not the environment, so pages are not re-diffed on a switch.
+            .environment(\.tabVisibility, tabVisibility[tab])
+            .onAppear { syncTabVisibility(source: "tabStack.onAppear") }
+            .onChange(of: selectedTab) { _ in syncTabVisibility(source: "selectedTab变更") }
+            .onChange(of: departingTabs) { _ in syncTabVisibility(source: "departingTabs变更") }
         }
-        // Lets root-level animations/loops (aurora, cover wall, featured row,
-        // cover prefetch) sleep while a detail page covers the tab. Reading the
-        // path here makes IOSMainWindow.body re-evaluate on push/pop so the
-        // environment value flips immediately.
-        .environment(\.tabRootActive, atRoot)
-        // The title bar goes too; `landscapeBackButton` stands in for its back button.
-        .environment(\.phoneLandscapeChrome, isPhoneLandscape)
-        // Constant reference per tab: switching updates the subject,
-        // not the environment, so pages are not re-diffed on a switch.
-        .environment(\.tabVisibility, tabVisibility[tab])
-        .onAppear { syncTabVisibility(source: "tabStack.onAppear") }
-        .onChange(of: selectedTab) { _ in syncTabVisibility(source: "selectedTab变更") }
-        .onChange(of: departingTabs) { _ in syncTabVisibility(source: "departingTabs变更") }
     }
 
     /// 单一可见性真相源。`playerPresented` 必须由 `$showNowPlaying` 的闭包参数
@@ -1526,7 +1528,7 @@ public struct IOSMainWindow: View {
             .zIndex(isShown ? 3 : (tab == leavingTab ? 2 : (isDeparting ? 1 : 0)))
     }
 
-    private func binding(for tab: IOSTab) -> Binding<[Destination]> {
+    private func rawBinding(for tab: IOSTab) -> Binding<[Destination]> {
         switch tab {
         case .home: return $homePath
         case .discover: return $discoverPath
@@ -1534,6 +1536,27 @@ public struct IOSMainWindow: View {
         case .search: return $searchPath
         case .library: return $libraryPath
         }
+    }
+
+    /// Path binding shared by tab roots / destinations. Every programmatic or
+    /// NavigationLink path change is offered to the shared-element coordinator:
+    /// card→page pushes and page→tab pops become interactive zoom transitions;
+    /// everything else commits through in the normal transaction.
+    private func binding(for tab: IOSTab) -> Binding<[Destination]> {
+        let raw = rawBinding(for: tab)
+        return Binding(get: { raw.wrappedValue }, set: { newValue in
+            let oldValue = raw.wrappedValue
+            guard newValue != oldValue else { return }
+            SharedZoomCoordinator.shared.requestPathChange(tab: tab, from: oldValue, to: newValue) { path, animated in
+                if animated {
+                    raw.wrappedValue = path
+                } else {
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) { raw.wrappedValue = path }
+                }
+            }
+        })
     }
 }
 

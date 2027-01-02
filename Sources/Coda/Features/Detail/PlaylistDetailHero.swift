@@ -23,6 +23,8 @@ struct PlaylistHeader<Actions: View>: View {
     /// then show it below the action row instead of above the hero.
     var searchBelowActions = false
     var searchRevealed = true
+    var zoomDestination: Destination? = nil
+    var circularArtwork = false
     @ViewBuilder var actions: () -> Actions
 
     var body: some View {
@@ -62,8 +64,11 @@ struct PlaylistHeader<Actions: View>: View {
 
                         PlaylistDetailHero(artworkURL: artworkURL, title: title,
                                                subtitle: subtitle, avatarURL: avatarURL,
-                                               metadataText: metadataText, isLoading: isLoading,
-                                               bottomPadding: 0) {
+                                               metadataText: metadataText,
+                                               circularArtwork: circularArtwork,
+                                               isLoading: isLoading,
+                                               bottomPadding: 0,
+                                               zoomDestination: zoomDestination) {
                             VStack(spacing: Theme.Spacing.component) {
                                 actions()
                                 if searchBelowActions {
@@ -307,6 +312,7 @@ struct PlaylistDetailHero<Actions: View>: View {
     var showsAvatar = true
     var isLoading = false
     var bottomPadding: CGFloat = Theme.Spacing.small
+    var zoomDestination: Destination? = nil
     @ViewBuilder var actions: () -> Actions
 
     @State private var availableWidth: CGFloat = 320
@@ -409,19 +415,25 @@ struct PlaylistDetailHero<Actions: View>: View {
         }
     }
 
+    @ViewBuilder
     private var artwork: some View {
         let size = min(availableWidth * 0.68, 300)
-        return Group {
+        let radius: CGFloat = circularArtwork ? size / 2 : 12
+        let base = Group {
             if isLoading {
                 // Size the skeleton itself, independently of an empty image's proposal.
-                SkeletonView(cornerRadius: circularArtwork ? size / 2 : 12)
+                SkeletonView(cornerRadius: radius)
             } else {
                 CachedAsyncImage(url: artworkURL?.resizedImageURL(1536), animated: false)
             }
         }
             .frame(width: size, height: size)
-            .clipShape(RoundedRectangle(cornerRadius: circularArtwork ? size / 2 : 12,
-                                        style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        if let zoomDestination {
+            base.sharedZoomDestination(destination: zoomDestination, cornerRadius: radius)
+        } else {
+            base
+        }
     }
 }
 

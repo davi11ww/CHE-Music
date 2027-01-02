@@ -6,7 +6,6 @@ struct AlbumDetailView: View {
 
     init(albumID: Int) {
         self.albumID = albumID
-        _zoomRequested = State(initialValue: AlbumCardZoomRegistry.shared.hasSource(albumID))
         #if os(iOS)
         // Seed the landing hero synchronously for the phone page so the very
         // first frame built for the zoom destination already has the album
@@ -38,7 +37,6 @@ struct AlbumDetailView: View {
     }
 
     @State private var album: AlbumDetail?
-    @State private var zoomRequested: Bool
     @State private var tracks: [Track] = []
     @StateObject private var otherAlbumPages = HorizontalPageSource<AlbumSummary>(pageSize: 12)
     @State private var otherAlbumArtistID: Int?
@@ -230,7 +228,6 @@ struct AlbumDetailView: View {
                                      enabled: !phoneAlbumChrome)
         .modifier(AlbumPhoneEmptyNavTitle(enabled: phoneAlbumChrome))
         .modifier(AlbumNavigationBackChrome(phoneAlbumChrome: phoneAlbumChrome))
-        .modifier(AlbumZoomDestinationModifier(albumID: albumID, requested: zoomRequested))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -558,7 +555,8 @@ struct AlbumDetailView: View {
             let heroHeight = AlbumHeroMetrics.fullBleedHeight(for: columnWidth)
             ScenePreservingScrollView {
                 VStack(spacing: 0) {
-                    AlbumPhoneHeroCover(artworkURL: nil,
+                    AlbumPhoneHeroCover(albumID: albumID,
+                                        artworkURL: nil,
                                         columnWidth: columnWidth,
                                         height: heroHeight,
                                         motionURL: nil,
@@ -592,6 +590,7 @@ struct AlbumDetailView: View {
             let side = coverSide(for: columnWidth)
             let heroHeight = AlbumHeroMetrics.fullBleedHeight(for: columnWidth)
             let description = resolvedDescription
+            ZStack(alignment: .top) {
             ScenePreservingScrollView {
                 VStack(spacing: 0) {
                     albumHero(album, coverSide: side, columnWidth: columnWidth)
@@ -649,6 +648,22 @@ struct AlbumDetailView: View {
                     }
                 }
             }
+            #if os(iOS)
+            if phoneAlbumChrome {
+                // Independent frosted region over the top of the page: the
+                // cover artwork underneath is never blurred itself, pulling
+                // down (overscroll) leaves collapse at 0 so nothing frosts,
+                // and scrolling up eases the frost in smoothly. The gradient
+                // mask fades to fully clear before its bottom edge, so no
+                // horizontal seam can appear.
+                AlbumArtworkTopFrost(fx: scrollFX)
+                    .frame(height: 148)
+                    .frame(maxWidth: .infinity, alignment: .top)
+                    .ignoresSafeArea(.container, edges: .top)
+                    .allowsHitTesting(false)
+            }
+            #endif
+            }
         }
     }
 
@@ -657,7 +672,8 @@ struct AlbumDetailView: View {
         if phoneAlbumChrome {
             let heroHeight = AlbumHeroMetrics.fullBleedHeight(for: columnWidth)
             ZStack(alignment: .bottom) {
-                AlbumPhoneHeroCover(artworkURL: album.picUrl,
+                AlbumPhoneHeroCover(albumID: albumID,
+                                    artworkURL: album.picUrl,
                                     columnWidth: columnWidth,
                                     height: heroHeight,
                                     motionURL: motionArtworkURL,
@@ -1796,6 +1812,7 @@ private struct AlbumCircleActionButtonStyle: ButtonStyle {
 /// overscroll enlarge + blur, and the motion player is paused/released with
 /// page visibility, app phase, low-power/reduce-motion and off-screen state.
 private struct AlbumPhoneHeroCover: View {
+    let albumID: Int
     let artworkURL: String?
     let columnWidth: CGFloat
     let height: CGFloat
@@ -1812,60 +1829,76 @@ private struct AlbumPhoneHeroCover: View {
     var body: some View {
         let collapse = min(max(fx.collapse, 0), 1)
         let overscroll = max(fx.overscroll, 0)
-        // Whole-block phone hero (restored from the earlier one-piece drag
-        // style, plus the anti-flash seed):
-        //  - a constant 2% overscan keeps the cover wider/taller than the
-        //    screen on every side, so scrolling never reveals a side strip,
-        //    dark border or rounded/framed edge;
-        //  - pulling down only enlarges/moves the whole block (never blurs),
-        //    with top-edge bleed compensation so the enlarged cover cannot
-        //    lift off the screen top;
-        //  - scrolling up gradually introduces the blur with a smoothstep so
-        //    the transition is continuous and has no hard line;
-        //  - `opaque: true` keeps the blurred block fully opaque so the soft
-        //    edge never flashes the page colour through during a drag.
         let heroHeight = max(height, 1)
-        let overscan: CGFloat = 1.02
+        // The complete 1:1 cover stays full width and uncropped at rest. Only
+        // the artwork layers move/scale (never the fixed gradients or page
+        // tone), so scrolling keeps the layered drag feel instead of moving a
+        // single blurred block. No blur is applied to the artwork itself; the
+        // independent frost layer above the page supplies that.
+        let artSide = min(columnWidth, heroHeight)
         let topBleed = min(overscroll, 24)
-        let scale = overscan + (overscroll + topBleed) / heroHeight
-        let offsetY = collapse * heroHeight * 0.16 - overscroll - topBleed
-        let blur = 22 * albumSmoothstep(0.02, 0.78, collapse)
+        // Pull-down enlarges the artwork; scrolling up lets it drift with a
+        // gentle parallax. Width stays full-bleed because it never scales below 1.
+        let artScale = 1.0 + (overscroll + topBleed) / max(artSide, 1)
+        let artOffsetY = collapse * heroHeight * 0.16 - overscroll - topBleed
         let videoMounted = fx.heroVideoMounted && motionPageActive
         let videoPlaying = motionPlaying && fx.heroNearScreen && videoMounted
 
-        ZStack {
+        ZStack(alignment: .top) {
             toneColor
-            // Clear placeholder: the exact tone colour is already beneath, so
-            // a loading/failed still never flashes grey or leaves a blank box.
-            CachedAsyncImage(url: artworkURL?.resizedImageURL(1536),
-                             animated: false,
-                             seedImage: seedImage) {
-                Color.clear
+
+            // Artwork stack: the only layer that scales/offsets while
+            // scrolling. The square fades smoothly into the page tone before
+            // its bottom edge, so no artwork edge or horizontal seam can show.
+            ZStack {
+                // Clear placeholder: the exact tone colour is already beneath, so
+                // a loading/failed still never flashes grey or leaves a blank box.
+                CachedAsyncImage(url: artworkURL?.resizedImageURL(1536),
+                                 animated: false,
+                                 seedImage: seedImage) {
+                    Color.clear
+                }
+                .frame(width: artSide, height: artSide)
+                #if os(iOS)
+                if let motionURL, !motionFailed, videoMounted {
+                    LoopingVideo(url: motionURL, playing: videoPlaying,
+                                 onReady: { motionReady = true },
+                                 onFailure: { motionFailed = true; motionReady = false })
+                        .frame(width: artSide, height: artSide)
+                        .opacity(motionReady ? 1 : 0)
+                        .animation(.easeInOut(duration: 0.35), value: motionReady)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+                #endif
             }
-            .frame(width: columnWidth, height: heroHeight)
+            .frame(width: artSide, height: artSide, alignment: .top)
             .clipped()
-            #if os(iOS)
-            if let motionURL, !motionFailed, videoMounted {
-                LoopingVideo(url: motionURL, playing: videoPlaying,
-                             onReady: { motionReady = true },
-                             onFailure: { motionFailed = true; motionReady = false })
-                    .frame(width: columnWidth, height: heroHeight)
-                    .opacity(motionReady ? 1 : 0)
-                    .animation(.easeInOut(duration: 0.35), value: motionReady)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-            #endif
-            // Dissolve into the exact page base colour; begins below 62% so
-            // the cover's baked-in title lettering (upper half) stays intact.
+            .mask(
+                LinearGradient(stops: [
+                    .init(color: .black, location: 0),
+                    .init(color: .black, location: 0.72),
+                    .init(color: .black.opacity(0.55), location: 0.86),
+                    .init(color: .clear, location: 1)
+                ], startPoint: .top, endPoint: .bottom)
+            )
+            // Hide only the cover artwork during the shared-element hand-off;
+            // the floating cover occupies this exact square until then.
+            .sharedZoomDestinationHidesContent(destination: .album(albumID))
+            .scaleEffect(artScale, anchor: .top)
+            .offset(y: artOffsetY)
+
+            // Fixed dissolve into the exact page base tone.
             LinearGradient(stops: [
                 .init(color: .clear, location: 0),
-                .init(color: .clear, location: 0.62),
-                .init(color: toneColor.opacity(0.58), location: 0.82),
-                .init(color: toneColor.opacity(0.93), location: 0.93),
+                .init(color: .clear, location: 0.56),
+                .init(color: toneColor.opacity(0.46), location: 0.76),
+                .init(color: toneColor.opacity(0.88), location: 0.90),
                 .init(color: toneColor, location: 1)
             ], startPoint: .top, endPoint: .bottom)
+                .frame(width: columnWidth, height: heroHeight)
                 .allowsHitTesting(false)
+
             // Subtle top scrim so white status bar / toolbar glyphs and glass
             // chrome stay legible over bright covers; kept short and light so
             // it never washes out the motion artwork's own baked-in lettering.
@@ -1878,25 +1911,65 @@ private struct AlbumPhoneHeroCover: View {
                 .frame(maxHeight: .infinity, alignment: .top)
                 .allowsHitTesting(false)
         }
-        .frame(width: columnWidth, height: heroHeight)
-        .clipped()
-        .scaleEffect(scale, anchor: .top)
-        .blur(radius: blur, opaque: true)
-        .offset(y: offsetY)
+        .frame(width: columnWidth, height: heroHeight, alignment: .top)
+        // Live morph target uses the untransformed square (independent of the
+        // scroll parallax/scale), matching the full 1:1 cover frame.
+        .overlay(alignment: .top) {
+            Color.clear
+                .frame(width: artSide, height: artSide)
+                .sharedZoomDestinationAnchor(destination: .album(albumID), cornerRadius: 0)
+                .allowsHitTesting(false)
+        }
         .onChange(of: motionURL) { _ in
             motionReady = false
             motionFailed = false
         }
         .onChange(of: videoMounted) { mounted in
-            // Releasing the player (covered page / background) hides the
-            // video layer until the remounted player reports its first frame;
-            // the static cover underneath is always there as fallback.
             if !mounted { motionReady = false }
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 }
+
+#if os(iOS)
+/// Independent blur region pinned over the top of the album page. It never
+/// blurs the artwork view itself: the artwork stays a sharp, complete square
+/// underneath and this separate layer fades a material blur in only as the
+/// page scrolls up. Pulling down keeps `collapse` at zero, so no blur appears.
+private struct AlbumArtworkTopFrost: View {
+    @ObservedObject var fx: AlbumScrollFX
+
+    var body: some View {
+        let collapse = min(max(fx.collapse, 0), 1)
+        let frost = albumSmoothstep(0.02, 0.55, collapse)
+        ZStack(alignment: .top) {
+            if frost > 0.004 {
+                AlbumTopFrostMaterial()
+                    .opacity(Double(frost))
+                    .mask(
+                        LinearGradient(stops: [
+                            .init(color: .black, location: 0),
+                            .init(color: .black, location: 0.52),
+                            .init(color: .clear, location: 1)
+                        ], startPoint: .top, endPoint: .bottom)
+                    )
+            }
+        }
+    }
+}
+
+private struct AlbumTopFrostMaterial: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIVisualEffectView {
+        let view = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ uiView: UIVisualEffectView, context: Context) {}
+}
+#endif
 
 /// Phone hero title block. Observes `AlbumScrollFX` directly so its opacity /
 /// ghosting cross-fade updates never re-render the whole album page.
@@ -1943,7 +2016,6 @@ private struct AlbumPhoneHeroTitleBlock: View {
         .padding(.horizontal, 20)
         .frame(maxWidth: .infinity, alignment: .center)
         .opacity(Double(opacity))
-        .blur(radius: collapse * 0.8)
         .offset(y: drift)
         .allowsHitTesting(collapse < 0.30)
         .accessibilityHidden(collapse > 0.9)
@@ -1968,7 +2040,6 @@ private struct AlbumCompactNavTitle: View {
             .frame(maxWidth: 190)
             .opacity(Double(appear))
             .offset(y: (1 - appear) * 6)
-            .blur(radius: (1 - appear) * 0.6)
             .accessibilityHidden(appear < 0.35)
             .accessibilityAddTraits(.isHeader)
     }

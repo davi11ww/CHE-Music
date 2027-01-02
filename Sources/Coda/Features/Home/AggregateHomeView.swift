@@ -197,18 +197,9 @@ private struct LoopingFeaturedScroll: View {
     @State private var tabVisible = true
     @State private var appeared = false
     @ObservedObject private var capture = ScreenCaptureMonitor.shared
-    #if os(iOS)
-    @ObservedObject private var featureZoom = HomeFeatureZoomCoordinator.shared
-    #endif
 
     private var activeNow: Bool {
-        #if os(iOS)
-        // Keep ticking through the pop hand-off so the lifted proxy can track
-        // a manual scroll; tick() skips auto-advance while a session is alive.
-        appeared && tabVisible && tabRootActive && scenePhase == .active && !featureZoom.isOpening
-        #else
-        appeared && tabVisible && scenePhase == .active
-        #endif
+        appeared && tabVisible && tabRootActive && scenePhase == .active
     }
 
     var body: some View {
@@ -576,13 +567,6 @@ private struct LoopingFeaturedCarousel: UIViewRepresentable {
             let dt = min(max(now - lastTimestamp, 0), 0.05)
             lastTimestamp = now
             guard let container else { return }
-            // A transition session is a post-pop hand-off window: keep the
-            // proxy overlay glued to the live tile during any manual scroll,
-            // but do not auto-advance the carousel until the 0.6s hand-off ends.
-            if HomeFeatureZoomCoordinator.shared.hasActiveSession {
-                HomeFeatureZoomCoordinator.shared.carouselScrolled()
-                return
-            }
             let scrollView = container.scrollView
             // UIKit touch flags are true ONLY for real finger touch / momentum —
             // never for programmatic setContentOffset. Touch yields instantly.
@@ -645,7 +629,7 @@ private struct AggregateFeatureCard: View, Equatable {
     @State private var isHovering = false
     @State private var hoverExit: Task<Void, Never>?
     #if os(iOS)
-    @State private var frameReporter = HomeFeatureCardFrameReporter()
+    @StateObject private var zoomVisibility = SharedZoomVisibility()
     #endif
     private let player = PlayerService.shared
 
@@ -656,9 +640,15 @@ private struct AggregateFeatureCard: View, Equatable {
 
     var body: some View {
         Button(action: open) {
+            #if os(iOS)
             FeaturedCard(provider: feature.provider, coverURL: feature.coverURL, headline: feature.headline,
                          caption: feature.caption, detail: feature.detail, hidesMark: isHovering,
-                         animated: animated) // 动态封面同时只播 1 个（首批大卡）
+                         animated: animated, zoomVisibility: zoomVisibility) // 动态封面同时只播 1 个（首批大卡）
+            #else
+            FeaturedCard(provider: feature.provider, coverURL: feature.coverURL, headline: feature.headline,
+                         caption: feature.caption, detail: feature.detail, hidesMark: isHovering,
+                         animated: animated)
+            #endif
                 #if os(macOS)
                 // Inside the label, so the button scales with its card.
                 .overlay(alignment: .topTrailing) { playButton }
@@ -667,9 +657,20 @@ private struct AggregateFeatureCard: View, Equatable {
         // FeaturedCard already carries its own shared cached shadow.
         .buttonStyle(InteractiveCardStyle(showShadow: false))
         #if os(iOS)
-        .background {
-            HomeFeatureCardAnchor(reporter: frameReporter)
-                .allowsHitTesting(false)
+        // The shared-element source is the top square (250×250) of the card,
+        // matching the destination album cover; the card's text stays put.
+        .overlay(alignment: .top) {
+            if let zoomDestination {
+                Color.clear
+                    .frame(width: FeaturedCard.width, height: FeaturedCard.width)
+                    .background {
+                        SharedZoomSourceAnchorView(destination: zoomDestination,
+                                                   visibility: zoomVisibility,
+                                                   cornerRadius: Theme.Radius.cover,
+                                                   artworkURL: feature.coverURL)
+                    }
+                    .allowsHitTesting(false)
+            }
         }
         // On iOS a button inside another's label may lose its taps.
         .overlay(alignment: .topTrailing) { playButton }
@@ -710,45 +711,20 @@ private struct AggregateFeatureCard: View, Equatable {
         isHovering = hovering
     }
 
+    #if os(iOS)
+    private var zoomDestination: Destination? {
+        if case .open(let destination) = feature.action { return destination }
+        return nil
+    }
+    #endif
+
     private func open() {
         if case .open(let destination) = feature.action {
-            #if os(iOS)
-            if beginSharedElementOpen(destination) { return }
-            #endif
             openDestination(destination)
         } else {
             play()
         }
     }
-
-    #if os(iOS)
-    /// Lifts a snapshot proxy of this carousel tile into the home navigation
-    /// graph and lets the system zoom transition expand it into the page.
-    /// Returns true when the coordinator owns this tap (including an already
-    /// active transition, which swallows duplicate taps).
-    private func beginSharedElementOpen(_ destination: Destination) -> Bool {
-        guard #available(iOS 18.0, *), UIDevice.current.userInterfaceIdiom == .phone else { return false }
-        let zoom = HomeFeatureZoomCoordinator.shared
-        // Only a tap that is still waiting for its proxy may be coalesced.
-        // A post-pop hand-off session left over from the previous page must
-        // never swallow a new card tap.
-        guard !zoom.isOpening else { return true }
-        guard let anchor = frameReporter.view, anchor.window != nil,
-              let host = frameReporter.hostingCardView(),
-              let frame = frameReporter.windowFrame(),
-              frame.width > 1, frame.height > 1 else { return false }
-        if case .album(let albumID) = destination {
-            AlbumTransitionSeedStore.shared.register(albumID: albumID, artworkURL: feature.coverURL)
-        }
-        let snapshot = host.snapshotView(afterScreenUpdates: false)
-        let open = openDestination
-        let started = zoom.begin(feature: feature, destination: destination, frame: frame,
-                                 animated: animated, hiddenView: host, snapshotView: snapshot) {
-            open(destination)
-        }
-        return started
-    }
-    #endif
 
     private func play() {
         switch feature.action {

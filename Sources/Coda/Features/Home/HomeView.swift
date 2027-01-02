@@ -328,6 +328,12 @@ struct CoverCardBody: View {
     @State private var isHovering = false
     @Environment(\.flexibleCardWidth) private var flexibleWidth
 
+    private var zoomDestination: Destination? {
+        if let albumZoomID { return .album(albumZoomID) }
+        if let playlistID { return .playlist(playlistID) }
+        return nil
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.small) {
             artwork
@@ -355,6 +361,9 @@ struct CoverCardBody: View {
                     }
                 }
                 .animation(AppAnimation.spring, value: isHovering)
+                .sharedZoomSource(destination: zoomDestination,
+                                  cornerRadius: cornerRadius,
+                                  artworkURL: coverURL)
 
             Text(title)
                 .font(Theme.Typography.body.weight(.medium))
@@ -373,9 +382,6 @@ struct CoverCardBody: View {
         }
         .modifier(CoverCardWidth(size: flexibleWidth ? nil : size))
         .contentShape(Rectangle())
-        .albumCardZoomSource(albumID: albumZoomID, cornerRadius: cornerRadius, artworkURL: coverURL)
-        .playlistCardZoomSource(playlistID: albumZoomID == nil ? playlistID : nil,
-                                cornerRadius: cornerRadius, artworkURL: coverURL)
         #if os(macOS)
         .modifier(ConditionalHover(enabled: onPlay != nil) { isHovering = $0 })
         #endif
