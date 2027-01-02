@@ -60,9 +60,8 @@ enum LyricsGapTiming {
         let minimumAfterFinish: TimeInterval
         let minimumPauseGap: TimeInterval
         let minimumLeadWindow: TimeInterval
-    }
 
-    static let phonePreEntry = Policy(
+        static let phonePreEntry = Policy(
         postFinishDelay: 0.12,
         minimumLeadBuffer: 0.50,
         minimumAfterFinish: 0.05,
@@ -70,14 +69,15 @@ enum LyricsGapTiming {
         minimumLeadWindow: 0.15
     )
 
-    /// Build 230 values (0.15 / 0.45 / 0.05 / 0.45; no extra window check).
-    static let legacy = Policy(
-        postFinishDelay: 0.15,
-        minimumLeadBuffer: 0.45,
-        minimumAfterFinish: 0.05,
-        minimumPauseGap: 0.45,
-        minimumLeadWindow: 0.05
-    )
+        /// Build 230 values (0.15 / 0.45 / 0.05 / 0.45; no extra window check).
+        static let legacy = Policy(
+            postFinishDelay: 0.15,
+            minimumLeadBuffer: 0.45,
+            minimumAfterFinish: 0.05,
+            minimumPauseGap: 0.45,
+            minimumLeadWindow: 0.05
+        )
+    }
 
     static let longGapThreshold: TimeInterval = 3.0
 
