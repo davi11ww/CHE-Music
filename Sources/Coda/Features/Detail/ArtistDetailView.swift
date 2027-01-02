@@ -1030,7 +1030,7 @@ private struct AMArtistHeader<Artwork: View, Actions: View>: View {
 
     /// AM 实拍：上部 0–50% 原图完全清晰（头发边缘不被雾化）；约 55% 起照片
     /// 渐隐入同一构图的模糊延续层，到底边接缝完全交给底色层继续向下溶入。
-    private static let photoMaskStops: [Gradient.Stop] = [
+    private var photoMaskStops: [Gradient.Stop] { [
         .init(color: .black, location: 0.00),
         .init(color: .black, location: 0.50),
         .init(color: .black.opacity(0.98), location: 0.58),
@@ -1039,7 +1039,7 @@ private struct AMArtistHeader<Artwork: View, Actions: View>: View {
         .init(color: .black.opacity(0.34), location: 0.87),
         .init(color: .black.opacity(0.12), location: 0.94),
         .init(color: .clear, location: 1.00)
-    ]
+    ] }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1047,7 +1047,7 @@ private struct AMArtistHeader<Artwork: View, Actions: View>: View {
                 artwork()
                     .frame(width: availableWidth, height: artworkHeight)
                     .clipped()
-                    .mask(LinearGradient(stops: Self.photoMaskStops,
+                    .mask(LinearGradient(stops: photoMaskStops,
                                          startPoint: .top, endPoint: .bottom))
                     .scaleEffect(artworkZoom, anchor: .bottom)
 
