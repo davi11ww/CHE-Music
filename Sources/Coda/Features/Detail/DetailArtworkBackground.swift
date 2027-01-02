@@ -406,6 +406,7 @@ struct DetailArtworkBackground: ViewModifier {
     /// the full artwork assets resolve so the hand-off never flashes the
     /// warm fallback colour before the cover-derived tone appears.
     var albumToneSeed: Color? = nil
+    var seedImage: PlatformImage? = nil
     @Environment(\.colorScheme) private var systemScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var assets: DetailArtworkAssets?
