@@ -207,6 +207,7 @@ struct DestinationsModifier: ViewModifier {
                     #if os(iOS)
                     .environment(\.sceneScrollPage, .init(section: scrollPage?.section ?? .home,
                                                         path: [shown]))
+                    .modifier(HomeFeatureZoomDestinationModifier(destination: shown))
                     #endif
             }
             .id(destination)

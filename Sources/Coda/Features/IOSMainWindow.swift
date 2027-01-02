@@ -814,6 +814,7 @@ public struct IOSMainWindow: View {
     @State private var loginRouter = ActionRouter()
     @Namespace private var nowPlayingTransition
     @Namespace private var albumCardTransition
+    @Namespace private var homeFeatureTransition
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
@@ -893,6 +894,10 @@ public struct IOSMainWindow: View {
             }
             .environment(\.nowPlayingTransitionNamespace, nowPlayingTransition)
             .environment(\.albumCardTransitionNamespace, albumCardTransition)
+            .environment(\.homeFeatureZoomNamespace, homeFeatureTransition)
+            .onChange(of: homePath) { path in
+                HomeFeatureZoomCoordinator.shared.homePathChanged(path)
+            }
             .modifier(PlayerChromeGate { showsNowPlaying in
                 OfflinePlaybackAlert(player: player, onDownloads: { openDestination(.downloaded) }, enabled: !showsNowPlaying)
             })
@@ -1423,8 +1428,14 @@ public struct IOSMainWindow: View {
         @ViewBuilder _ content: () -> Content
     ) -> some View {
         NavigationStack(path: binding(for: tab)) {
-            content()
-                .appDestinations()
+            if tab == .home {
+                content()
+                    .homeFeatureZoomSourceHost()
+                    .appDestinations()
+            } else {
+                content()
+                    .appDestinations()
+            }
         }
         // The title bar goes too; `landscapeBackButton` stands in for its back button.
         .environment(\.phoneLandscapeChrome, isPhoneLandscape)

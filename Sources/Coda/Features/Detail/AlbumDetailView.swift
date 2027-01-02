@@ -665,9 +665,9 @@ struct AlbumDetailView: View {
 
     // MARK: - Phone AM metadata / actions
 
-    /// AM 同款小胶囊标签：流派、年份、音质信息各自成一个半透明小胶囊，
-    /// 同一行居中，字号 12pt semibold、圆角全胶囊、0.6pt 高光描边；无数据
-    /// 时保留“流派暂无/年份暂无/音质暂无”胶囊占位，不塌陷整行。
+    /// AM 同款纯文字元信息行：流派、年份、音质信息只用文字（中间圆点
+    /// 分隔），不再有任何胶囊底、描边或独立小容器；无数据时显示对应
+    /// 「暂无」文字占位，整行居中、单行缩放不换行。
     @ViewBuilder
     private func phoneMetadataRow(_ album: AlbumDetail) -> some View {
         let genre = cleaned(album.genre) ?? "流派暂无"
@@ -677,39 +677,32 @@ struct AlbumDetailView: View {
             return "\(Calendar.current.component(.year, from: date))年"
         }()
         let badges = currentQuality?.badges ?? []
-        HStack(spacing: 7) {
-            AlbumMetaPill(title: genre)
-            AlbumMetaPill(title: year)
+        HStack(spacing: 6) {
+            Text(genre)
+            Text("·")
+                .foregroundStyle(Color.white.opacity(0.46))
+            Text(year)
+            Text("·")
+                .foregroundStyle(Color.white.opacity(0.46))
             if let quality = currentQuality, !badges.isEmpty {
                 Button { showQualityDetails = true } label: {
-                    HStack(spacing: 6) {
-                        ForEach(badges) { badge in
-                            HStack(spacing: 3) {
-                                Image(systemName: badge.symbol)
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text(badge.title)
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .lineLimit(1)
-                            }
-                        }
-                    }
-                    .foregroundStyle(Color.white.opacity(0.84))
-                    .padding(.horizontal, 10)
-                    .frame(height: 26)
-                    .background(Capsule().fill(Color.white.opacity(0.11)))
-                    .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6))
-                    .contentShape(Capsule())
+                    Text(badges.map(\.title).joined(separator: " · "))
+                        .foregroundStyle(Color.white.opacity(0.72))
+                        .lineLimit(1)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(quality.badgeAccessibilityLabel)
                 .accessibilityHint("查看专辑音质详情")
                 .accessibilityIdentifier("albumQualityBadges")
             } else {
-                AlbumMetaPill(title: "音质暂无")
+                Text("音质暂无")
             }
         }
+        .font(.system(size: 14, weight: .semibold))
+        .foregroundStyle(Color.white.opacity(0.72))
         .lineLimit(1)
-        .minimumScaleFactor(0.78)
+        .minimumScaleFactor(0.72)
         .frame(maxWidth: .infinity, alignment: .center)
         .padding(.horizontal, contentInset)
         .padding(.top, 6)
@@ -1559,22 +1552,6 @@ private struct AlbumCircleActionButtonStyle: ButtonStyle {
 
 // MARK: - Phone album AM components
 
-/// Small translucent capsule chip used for genre / year / quality metadata.
-private struct AlbumMetaPill: View {
-    let title: String
-
-    var body: some View {
-        Text(title)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(Color.white.opacity(0.84))
-            .lineLimit(1)
-            .padding(.horizontal, 10)
-            .frame(height: 26)
-            .background(Capsule().fill(Color.white.opacity(0.11)))
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.6))
-    }
-}
-
 /// Full-bleed phone hero artwork: static cover underneath, silent looping
 /// motion cover fading in above it (including the motion asset's own baked-in
 /// title lettering), then a lower gradient that dissolves into the exact
@@ -1598,17 +1575,26 @@ private struct AlbumPhoneHeroCover: View {
         let collapse = min(max(fx.collapse, 0), 1)
         let overscroll = max(fx.overscroll, 0)
         let overscrollFraction = min(overscroll / 150, 1)
-        // Scroll-up: cover shrinks slightly and lags behind the 1x content,
-        // sliding underneath the title/pills/buttons (info layer). Pull-down:
-        // the scroll view moves content down by `overscroll`; scaling from the
-        // top edge by `overscroll / height` and compensating the offset keeps
-        // the artwork's top pinned to the screen top (no revealed strip/edge)
-        // while it visibly enlarges and blurs, then bounces back with the
-        // scroll view. The same top anchor lets the shrinking cover's bottom
-        // lag (offset) extend under the info layer during scroll-up.
+        // The artwork stays a full-bleed canvas for the whole scroll:
+        //  - a constant 2% overscan keeps the cover wider/taller than the
+        //    screen on every side, so scrolling never reveals a side strip,
+        //    dark border or rounded/framed edge (previous collapse shrink
+        //    pulled the cover in by 5% and exposed page-colour bands);
+        //  - scroll-up only lags the cover vertically (`offsetY`), letting the
+        //    info layer slide over its faded bottom, with no horizontal shrink;
+        //  - pull-down moves content down by `overscroll`; scaling from the
+        //    top edge and compensating the offset keeps the artwork's top
+        //    edge at or above the screen top while it enlarges and blurs,
+        //    then bounces back with the scroll view.
         let height = max(height, 1)
-        let scale = 1 + overscroll / height - collapse * 0.05
-        let offsetY = collapse * height * 0.16 - overscroll
+        let overscan: CGFloat = 1.02
+        // While pulling down, also push the top edge above the screen by the
+        // blur radius (capped 24pt) and grow the bottom by the same amount:
+        // the blur's soft alpha edge then stays off-screen while the cover's
+        // bottom still overshoots the hero frame by the same 2% overscan.
+        let topBleed = min(overscroll, 24)
+        let scale = overscan + (overscroll + topBleed) / height
+        let offsetY = collapse * height * 0.16 - overscroll - topBleed
         let blur = overscrollFraction * 13
         let videoMounted = fx.heroVideoMounted && motionPageActive
         let videoPlaying = motionPlaying && fx.heroNearScreen && videoMounted

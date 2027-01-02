@@ -195,8 +195,17 @@ private struct LoopingFeaturedScroll: View {
     @State private var tabVisible = true
     @State private var appeared = false
     @ObservedObject private var capture = ScreenCaptureMonitor.shared
+    #if os(iOS)
+    @ObservedObject private var featureZoom = HomeFeatureZoomCoordinator.shared
+    #endif
 
-    private var activeNow: Bool { appeared && tabVisible && scenePhase == .active }
+    private var activeNow: Bool {
+        #if os(iOS)
+        appeared && tabVisible && scenePhase == .active && !featureZoom.hasActiveSession
+        #else
+        appeared && tabVisible && scenePhase == .active
+        #endif
+    }
 
     var body: some View {
         Group {
@@ -624,6 +633,9 @@ private struct AggregateFeatureCard: View, Equatable {
     @Environment(\.openDestination) private var openDestination
     @State private var isHovering = false
     @State private var hoverExit: Task<Void, Never>?
+    #if os(iOS)
+    @State private var frameReporter = HomeFeatureCardFrameReporter()
+    #endif
     private let player = PlayerService.shared
 
     init(feature: AggregateFeature, animated: Bool = false) {
@@ -644,6 +656,10 @@ private struct AggregateFeatureCard: View, Equatable {
         // FeaturedCard already carries its own shared cached shadow.
         .buttonStyle(InteractiveCardStyle(showShadow: false))
         #if os(iOS)
+        .background {
+            HomeFeatureCardAnchor(reporter: frameReporter)
+                .allowsHitTesting(false)
+        }
         // On iOS a button inside another's label may lose its taps.
         .overlay(alignment: .topTrailing) { playButton }
         #endif
@@ -684,8 +700,38 @@ private struct AggregateFeatureCard: View, Equatable {
     }
 
     private func open() {
-        if case .open(let destination) = feature.action { openDestination(destination) } else { play() }
+        if case .open(let destination) = feature.action {
+            #if os(iOS)
+            if beginSharedElementOpen(destination) { return }
+            #endif
+            openDestination(destination)
+        } else {
+            play()
+        }
     }
+
+    #if os(iOS)
+    /// Lifts a snapshot proxy of this carousel tile into the home navigation
+    /// graph and lets the system zoom transition expand it into the page.
+    /// Returns true when the coordinator owns this tap (including an already
+    /// active transition, which swallows duplicate taps).
+    private func beginSharedElementOpen(_ destination: Destination) -> Bool {
+        guard #available(iOS 18.0, *), UIDevice.current.userInterfaceIdiom == .phone else { return false }
+        let zoom = HomeFeatureZoomCoordinator.shared
+        guard !zoom.hasActiveSession else { return true }
+        guard let anchor = frameReporter.view, anchor.window != nil,
+              let host = frameReporter.hostingCardView(),
+              let frame = frameReporter.windowFrame(),
+              frame.width > 1, frame.height > 1 else { return false }
+        let snapshot = host.snapshotView(afterScreenUpdates: false)
+        let open = openDestination
+        let started = zoom.begin(feature: feature, destination: destination, frame: frame,
+                                 animated: animated, hiddenView: host, snapshotView: snapshot) {
+            open(destination)
+        }
+        return started
+    }
+    #endif
 
     private func play() {
         switch feature.action {
