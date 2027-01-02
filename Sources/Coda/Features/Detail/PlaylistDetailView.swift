@@ -293,6 +293,8 @@ struct PlaylistDetailView: View {
         }
         #endif
         .modifier(DetailArtworkBackground(artworkURL: displayedDetail?.coverURL))
+        .sharedZoomPageChrome(destination: .playlist(playlistID))
+        .modifier(PlaylistPhoneZoomBackChrome(enabled: usesPhoneHeader))
         .musicLibraryNavigationTitle(displayedDetail?.name ?? String(localized: "歌单"), enabled: true)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -357,7 +359,8 @@ struct PlaylistDetailView: View {
                 // full-screen motion artwork.
                 AMDetailHeader(baseColor: cover.base, title: detail.name,
                                subtitle: detail.creator?.nickname ?? provider.name,
-                               metadata: metadataText(detail)) {
+                               metadata: metadataText(detail),
+                               zoomDestination: usesPhoneHeader ? .playlist(playlistID) : nil) {
                     AlbumMotionCover(cover: cover)
                 } actions: {
                     VStack(spacing: Theme.Spacing.component) {
@@ -536,5 +539,40 @@ struct PlaylistDetailView: View {
 
     private var loadingHeader: some View {
         MusicLibraryHeaderSkeleton()
+    }
+}
+
+
+private struct PlaylistPhoneZoomBackChrome: ViewModifier {
+    let enabled: Bool
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.sharedZoomCloseAction) private var sharedZoomCloseAction
+
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if enabled {
+            content
+                .navigationBarBackButtonHidden(true)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            if let close = sharedZoomCloseAction {
+                                close()
+                            } else {
+                                dismiss()
+                            }
+                        } label: {
+                            Image(systemName: "chevron.backward")
+                                .font(.system(size: 17, weight: .semibold))
+                        }
+                        .accessibilityLabel("返回")
+                    }
+                }
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
     }
 }

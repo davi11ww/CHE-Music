@@ -49,6 +49,8 @@ struct AlbumDetailView: View {
     @State private var authentication: String?
     @State private var filter = ""
     @State private var searchFocused = false
+    @State private var showTrackSearch = false
+    @State private var scrollTopInset: CGFloat = 0
     @State private var isSubscribing = false
     @State private var descriptionExpanded = false
     /// 专辑介绍补全：插件没返回 description 时，从网易云 / Apple Music
@@ -95,6 +97,7 @@ struct AlbumDetailView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.replaceDestination) private var replaceDestination
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.sharedZoomCloseAction) private var sharedZoomCloseAction
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
 
@@ -228,10 +231,32 @@ struct AlbumDetailView: View {
                                      enabled: !phoneAlbumChrome)
         .modifier(AlbumPhoneEmptyNavTitle(enabled: phoneAlbumChrome))
         .modifier(AlbumNavigationBackChrome(phoneAlbumChrome: phoneAlbumChrome))
+        .sharedZoomPageChrome(destination: .album(albumID))
+        .modifier(AlbumPhoneRootBleed(enabled: phoneAlbumChrome))
+        .modifier(AlbumPhoneBarPreferences(enabled: phoneAlbumChrome))
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
         .toolbar {
+            #if os(iOS)
+            if phoneAlbumChrome {
+                ToolbarItem(placement: .topBarLeading) {
+                    if #available(iOS 26.0, *) {
+                        Button {
+                            handlePhoneBack()
+                        } label: {
+                            Image(systemName: "chevron.backward")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(Color.white)
+                        }
+                        .accessibilityLabel("返回")
+                        .accessibilityIdentifier("albumZoomBack")
+                    } else {
+                        albumGlassBackButton()
+                    }
+                }
+            }
+            #endif
             if let album = toolbarAlbum {
                 #if os(iOS)
                 if phoneAlbumChrome {
@@ -247,9 +272,6 @@ struct AlbumDetailView: View {
                             albumMoreControl(album, ink: toolbarInk)
                         }
                     } else {
-                        ToolbarItem(placement: .topBarLeading) {
-                            albumGlassBackButton()
-                        }
                         ToolbarItem(placement: .primaryAction) {
                             albumTopCapsule(album)
                         }
@@ -399,7 +421,6 @@ struct AlbumDetailView: View {
             if let metadata = fetchedMetadata, let text = cleanedMetadata(metadata.notes) {
                 return (text, metadata.source)
             }
-            if let text = cleaned(album?.description) { return (text, nil) }
             return nil
         }
         if let text = cleaned(album?.description) { return (text, nil) }
@@ -411,7 +432,7 @@ struct AlbumDetailView: View {
     /// field that is still empty stays nil and is omitted from the UI.
     private func resolvedGenre(_ album: AlbumDetail?) -> String? {
         if phoneAlbumChrome {
-            return cleanedMetadata(fetchedMetadata?.genre) ?? cleanedMetadata(album?.genre)
+            return cleanedMetadata(fetchedMetadata?.genre)
         }
         return cleanedMetadata(album?.genre)
     }
@@ -427,17 +448,15 @@ struct AlbumDetailView: View {
     }
 
     private func resolvedReleaseDate(_ album: AlbumDetail?) -> Date? {
-        if phoneAlbumChrome {
-            if let date = metadataReleaseDate() { return date }
-        }
+        if phoneAlbumChrome { return metadataReleaseDate() }
         if let publishTime = album?.publishTime, publishTime > 0 {
             return Date(timeIntervalSince1970: TimeInterval(publishTime) / 1000)
         }
-        return phoneAlbumChrome ? nil : metadataReleaseDate()
+        return metadataReleaseDate()
     }
 
     private func resolvedYear(_ album: AlbumDetail?) -> Int? {
-        if phoneAlbumChrome, let year = fetchedMetadata?.year { return year }
+        if phoneAlbumChrome { return fetchedMetadata?.year }
         if let date = resolvedReleaseDate(album) {
             return Calendar.current.component(.year, from: date)
         }
@@ -463,15 +482,9 @@ struct AlbumDetailView: View {
             trackAliases: (first?.alias ?? []) + (first?.transNames ?? []))
 
         if phoneAlbumChrome {
-            let metadata = await AlbumNotesService.shared.metadata(for: request)
+            let metadata = await AlbumNotesService.shared.metadata(for: request, appleOnly: true)
             guard !Task.isCancelled, self.album?.id == albumID else { return }
-            if let metadata, fetchedMetadata != metadata {
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) {
-                    fetchedMetadata = metadata
-                }
-            } else if metadata == nil {
-                fetchedMetadata = nil
-            }
+            fetchedMetadata = metadata
             return
         }
 
@@ -552,24 +565,28 @@ struct AlbumDetailView: View {
     private var albumLandingCoverPage: some View {
         GeometryReader { geometry in
             let columnWidth = pageColumnWidth(for: geometry.size.width)
-            let heroHeight = AlbumHeroMetrics.fullBleedHeight(for: columnWidth)
-            ScenePreservingScrollView {
-                VStack(spacing: 0) {
-                    AlbumPhoneHeroCover(albumID: albumID,
-                                        artworkURL: nil,
-                                        columnWidth: columnWidth,
-                                        height: heroHeight,
-                                        motionURL: nil,
-                                        motionPlaying: false,
-                                        motionPageActive: false,
-                                        toneColor: heroToneColor,
-                                        fx: scrollFX,
-                                        seedImage: transitionSeedImage)
-                    Spacer(minLength: 0)
-                }
-                .frame(maxWidth: columnWidth)
-                .frame(maxWidth: .infinity)
+            VStack(spacing: 0) {
+                AlbumPhoneHeroCover(albumID: albumID,
+                                    artworkURL: nil,
+                                    columnWidth: columnWidth,
+                                    height: columnWidth,
+                                    motionURL: nil,
+                                    motionPlaying: false,
+                                    motionPageActive: false,
+                                    toneColor: heroToneColor,
+                                    fx: scrollFX,
+                                    seedImage: transitionSeedImage)
+                Spacer(minLength: 0)
             }
+            .padding(.top, -scrollTopInset)
+            .frame(maxWidth: columnWidth)
+            .frame(maxWidth: .infinity)
+        }
+        .modifier(AlbumScrollTopBleed(enabled: true))
+        .onScrollGeometryChange(for: CGFloat.self) { g in
+            g.contentInsets.top
+        } action: { _, inset in
+            if abs(inset - scrollTopInset) > 0.5 { scrollTopInset = inset }
         }
     }
 
@@ -594,22 +611,15 @@ struct AlbumDetailView: View {
             ScenePreservingScrollView {
                 VStack(spacing: 0) {
                     albumHero(album, coverSide: side, columnWidth: columnWidth)
-                    // AM 实际版式顺序：封面/标题 → 流派·年份·音质胶囊单行
-                    // → 随机/播放/加号按钮排 → 专辑介绍 → 曲目 → 发行信息 → 更多来自该艺人。
                     if phoneAlbumChrome {
                         phoneMetadataRow(album)
                         phoneAlbumActionRow(album)
                     } else {
                         metadataQualityRow(album)
                         albumActionRow(album)
-                    }
-                    if let description {
-                        if phoneAlbumChrome {
-                            phoneDescriptionSection(description.text, source: description.source)
-                        } else {
+                        if let description {
                             descriptionSection(description.text, source: description.source)
-                        }
-                    } else if !phoneAlbumChrome {
+                        } else {
                         // Non-phone keeps the frozen legacy placeholder; the
                         // phone page omits the whole section when no real
                         // introduction is available (never shows 「暂无」).
@@ -619,22 +629,31 @@ struct AlbumDetailView: View {
                             .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                             .padding(.horizontal, contentInset)
                             .padding(.top, 18)
+                        }
                     }
                     if !tracks.isEmpty {
                         albumTrackSection(album)
                     }
-                    releaseInfoSection(album)
+                    if phoneAlbumChrome {
+                        if let description {
+                            phoneDescriptionSection(description.text, source: description.source)
+                        }
+                        phoneReleaseInfoSection(album)
+                    } else {
+                        releaseInfoSection(album)
+                    }
                     if !otherAlbums.isEmpty {
                         otherAlbumsSection(album)
                     }
                     PlayerClearanceSpacer()
                 }
+                .padding(.top, phoneAlbumChrome ? -scrollTopInset : 0)
                 .frame(maxWidth: columnWidth)
                 .frame(maxWidth: .infinity)
             }
             #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
-            .modifier(AlbumScrollTopBleed(enabled: usesFullBleedHero))
+            .modifier(AlbumScrollTopBleed(enabled: usesFullBleedHero || phoneAlbumChrome))
             #endif
             .onScrollGeometryChange(for: CGFloat.self) { geometry in
                 geometry.contentOffset.y + geometry.contentInsets.top
@@ -648,6 +667,13 @@ struct AlbumDetailView: View {
                     }
                 }
             }
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                geometry.contentInsets.top
+            } action: { _, inset in
+                if phoneAlbumChrome, abs(inset - scrollTopInset) > 0.5 {
+                    scrollTopInset = inset
+                }
+            }
             #if os(iOS)
             if phoneAlbumChrome {
                 // Independent frosted region over the top of the page: the
@@ -657,7 +683,7 @@ struct AlbumDetailView: View {
                 // mask fades to fully clear before its bottom edge, so no
                 // horizontal seam can appear.
                 AlbumArtworkTopFrost(fx: scrollFX)
-                    .frame(height: 148)
+                    .frame(height: 200)
                     .frame(maxWidth: .infinity, alignment: .top)
                     .ignoresSafeArea(.container, edges: .top)
                     .allowsHitTesting(false)
@@ -670,12 +696,11 @@ struct AlbumDetailView: View {
     @ViewBuilder
     private func albumHero(_ album: AlbumDetail, coverSide: CGFloat, columnWidth: CGFloat) -> some View {
         if phoneAlbumChrome {
-            let heroHeight = AlbumHeroMetrics.fullBleedHeight(for: columnWidth)
-            ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
                 AlbumPhoneHeroCover(albumID: albumID,
                                     artworkURL: album.picUrl,
                                     columnWidth: columnWidth,
-                                    height: heroHeight,
+                                    height: columnWidth,
                                     motionURL: motionArtworkURL,
                                     motionPlaying: motionPlaying,
                                     motionPageActive: motionRuntimeActive,
@@ -684,12 +709,10 @@ struct AlbumDetailView: View {
                                     seedImage: transitionSeedImage)
                 AlbumPhoneHeroTitleBlock(title: displayName(album),
                                          artistName: cleaned(album.artist?.name),
-                                         artistID: album.artist?.id ?? 0,
-                                         fx: scrollFX)
-                    .padding(.bottom, 8)
+                                         artistID: album.artist?.id ?? 0)
+                    .padding(.top, 16)
             }
             .frame(maxWidth: .infinity)
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.35), value: motionArtworkURL)
         } else if usesFullBleedHero {
             let progress = min(max(coverScrollProgress, 0), 1)
             // AM: dynamic artwork bleeds to the very top (under status bar),
@@ -877,33 +900,29 @@ struct AlbumDetailView: View {
     /// 缺失项直接省略（不显示任何「暂无」占位），分隔圆点只出现在两个
     /// 实际存在的项目之间；三项都为空时整行不占位。
     @ViewBuilder
+    @ViewBuilder
     private func phoneMetadataRow(_ album: AlbumDetail) -> some View {
-        let genre = resolvedGenre(album)
-        let year = resolvedYear(album).map { "\($0)年" }
+        let year = resolvedYear(album).map { "\($0) 年" }
         let badges = currentQuality?.badges ?? []
-        let hasQuality = currentQuality != nil && !badges.isEmpty
-        if genre != nil || year != nil || hasQuality {
-            HStack(spacing: 6) {
-                if let genre {
-                    Text(genre)
-                    if year != nil || hasQuality {
-                        Text("·")
-                            .foregroundStyle(Color.white.opacity(0.46))
-                    }
-                }
+        if year != nil || !badges.isEmpty {
+            HStack(spacing: 5) {
                 if let year {
                     Text(year)
-                    if hasQuality {
+                    if !badges.isEmpty {
                         Text("·")
                             .foregroundStyle(Color.white.opacity(0.46))
                     }
                 }
-                if let quality = currentQuality, !badges.isEmpty {
+                if let quality = currentQuality, let first = badges.first {
                     Button { showQualityDetails = true } label: {
-                        Text(badges.map(\.title).joined(separator: " · "))
-                            .foregroundStyle(Color.white.opacity(0.72))
-                            .lineLimit(1)
-                            .contentShape(Rectangle())
+                        HStack(spacing: 3.5) {
+                            Image(systemName: first.symbol)
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(first.title)
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .foregroundStyle(Color.white.opacity(0.88))
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(quality.badgeAccessibilityLabel)
@@ -911,13 +930,13 @@ struct AlbumDetailView: View {
                     .accessibilityIdentifier("albumQualityBadges")
                 }
             }
-            .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(Color.white.opacity(0.72))
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(Color.white.opacity(0.88))
             .lineLimit(1)
-            .minimumScaleFactor(0.72)
+            .minimumScaleFactor(0.8)
             .frame(maxWidth: .infinity, alignment: .center)
-            .padding(.horizontal, contentInset)
-            .padding(.top, 6)
+            .padding(.horizontal, 18)
+            .padding(.top, 2)
         }
     }
 
@@ -931,7 +950,7 @@ struct AlbumDetailView: View {
             Button { shuffleAll(album) } label: {
                 Image(systemName: "shuffle")
                     .font(.system(size: 20, weight: .semibold))
-                    .frame(width: 48, height: 48)
+                    .frame(width: 45, height: 45)
             }
             .buttonStyle(AlbumPhoneCircleButtonStyle())
             .disabled(!songsAvailable)
@@ -941,11 +960,11 @@ struct AlbumDetailView: View {
             Button { playAll(album) } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "play.fill")
-                        .font(.system(size: 16, weight: .bold))
+                        .font(.system(size: 15, weight: .bold))
                     Text("播放")
-                        .font(.system(size: 18, weight: .bold))
+                        .font(.system(size: 17, weight: .semibold))
                 }
-                .frame(width: 160, height: 48)
+                .frame(width: 150, height: 45)
             }
             .buttonStyle(AlbumPhonePlayButtonStyle())
             .disabled(!songsAvailable)
@@ -954,8 +973,8 @@ struct AlbumDetailView: View {
 
             Button { toggleSubscribeFromPlus() } label: {
                 Image(systemName: isSubscribed ? "checkmark" : "plus")
-                    .font(.system(size: 21, weight: .semibold))
-                    .frame(width: 48, height: 48)
+                    .font(.system(size: 20, weight: .semibold))
+                    .frame(width: 45, height: 45)
             }
             .buttonStyle(AlbumPhoneCircleButtonStyle())
             .disabled(isSubscribing || isLoading || !canCollect)
@@ -963,10 +982,9 @@ struct AlbumDetailView: View {
             .accessibilityValue(isSubscribed ? "已加入" : "未加入")
             .accessibilityIdentifier("albumSubscribe")
         }
-        .frame(maxWidth: 430)
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, contentInset)
-        .padding(.top, 12)
+        .padding(.horizontal, 18)
+        .padding(.top, 14)
     }
 
     private func toggleSubscribeFromPlus() {
@@ -1000,6 +1018,13 @@ struct AlbumDetailView: View {
     @ViewBuilder
     private func albumTrackSection(_ album: AlbumDetail) -> some View {
         VStack(alignment: .leading, spacing: 0) {
+            if phoneAlbumChrome, !tracks.isEmpty, showTrackSearch || !filter.isEmpty {
+                PlaylistSearchBar(text: $filter, isFocused: $searchFocused,
+                                  placeholder: String(localized: "在专辑中搜索"))
+                    .padding(.horizontal, 18)
+                    .padding(.top, 8)
+                    .padding(.bottom, 8)
+            }
             let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
             if displayedTracks.isEmpty && !query.isEmpty {
                 EmptyStateView(icon: "magnifyingglass", title: "没有匹配的歌曲",
@@ -1010,12 +1035,10 @@ struct AlbumDetailView: View {
                 // Phone: the top rule aligns with the track-title column
                 // (page inset + number column + HStack gap) and shares the
                 // row separators' slightly stronger 10% rule.
-                let separatorLeading = phoneAlbumChrome
-                    ? contentInset + 28 + Theme.Spacing.control
-                    : contentInset + 28
+                let separatorLeading: CGFloat = phoneAlbumChrome ? 49 : (contentInset + 28)
                 MusicLibrarySeparator(leadingInset: separatorLeading,
-                                      trailingInset: contentInset,
-                                      color: phoneAlbumChrome ? Color.white.opacity(0.10) : nil)
+                                      trailingInset: phoneAlbumChrome ? 18.5 : contentInset,
+                                      color: phoneAlbumChrome ? Color.white.opacity(0.16) : nil)
                 MusicTrackPanel(tracks: displayedTracks,
                                 scrollsHorizontally: false,
                                 source: .album(albumID),
@@ -1028,7 +1051,7 @@ struct AlbumDetailView: View {
                                 forceSingleColumn: true,
                                 showsVerticalPanelPadding: !phoneAlbumChrome)
             }
-            if !tracks.isEmpty {
+            if !phoneAlbumChrome, !tracks.isEmpty {
                 PlaylistSearchBar(text: $filter, isFocused: $searchFocused,
                                   placeholder: String(localized: "在专辑中搜索"))
                     .padding(.horizontal, contentInset)
@@ -1036,7 +1059,7 @@ struct AlbumDetailView: View {
                     .padding(.top, 2)
             }
         }
-        .padding(.top, phoneAlbumChrome ? 20 : 18)
+        .padding(.top, phoneAlbumChrome ? 21 : 18)
     }
 
     // MARK: - Album note
@@ -1046,16 +1069,13 @@ struct AlbumDetailView: View {
     /// with a small grey “收起”. Body copy is 15pt with relaxed line spacing.
     @ViewBuilder
     private func phoneDescriptionSection(_ description: String, source: String?) -> some View {
-        // 15pt body fits roughly 26 CJK glyphs per line on a 430pt phone
-        // (390pt text width), so require >50 CJK-equivalent units before
-        // offering 更多 — avoids a pointless control on two-line-short copy.
         let needsToggle = descriptionToggleNeeded(description, displayUnitThreshold: 100)
         VStack(alignment: .leading, spacing: 4) {
             if descriptionExpanded {
                 Text(description)
-                    .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(Color.white.opacity(0.82))
-                    .lineSpacing(4)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(Color.white.opacity(0.66))
+                    .lineSpacing(3)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
                 if needsToggle {
@@ -1065,10 +1085,10 @@ struct AlbumDetailView: View {
             } else {
                 HStack(alignment: .lastTextBaseline, spacing: 6) {
                     Text(description)
-                        .font(.system(size: 15, weight: .regular))
-                        .foregroundStyle(Color.white.opacity(0.82))
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(Color.white.opacity(0.66))
                         .lineLimit(2)
-                        .lineSpacing(4)
+                        .lineSpacing(3)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                         .layoutPriority(1)
@@ -1079,9 +1099,9 @@ struct AlbumDetailView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(.horizontal, contentInset)
-        .padding(.top, 18)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: descriptionExpanded)
+        .padding(.horizontal, 18)
+        .padding(.top, 16)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: descriptionExpanded)
     }
 
     private func phoneDescriptionToggle(expanded: Bool) -> some View {
@@ -1205,6 +1225,40 @@ struct AlbumDetailView: View {
             }
             .padding(.horizontal, contentInset)
             .padding(.top, 18)
+        }
+    }
+
+    private func phoneReleaseInfoSection(_ album: AlbumDetail) -> some View {
+        var lines: [String] = []
+        if let date = metadataReleaseDate() {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "zh_CN")
+            f.dateFormat = "yyyy年M月d日"
+            lines.append(f.string(from: date))
+        }
+        if let genre = cleanedMetadata(fetchedMetadata?.genre) {
+            lines.append(genre)
+        }
+        if let copyright = cleanedMetadata(fetchedMetadata?.copyright) {
+            lines.append(copyright)
+        }
+        if let label = cleanedMetadata(fetchedMetadata?.recordLabel), !lines.contains(label) {
+            lines.append(label)
+        }
+        return Group {
+            if !lines.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                        Text(line)
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.white.opacity(0.45))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.top, 16)
+            }
         }
     }
 
@@ -1623,8 +1677,16 @@ struct AlbumDetailView: View {
     }
 
     @ViewBuilder
+    private func handlePhoneBack() {
+        if let close = sharedZoomCloseAction {
+            close()
+        } else {
+            dismiss()
+        }
+    }
+
     private func albumGlassBackButton() -> some View {
-        Button { dismiss() } label: {
+        Button { handlePhoneBack() } label: {
             Image(systemName: "chevron.backward")
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(Color.white)
@@ -1640,6 +1702,16 @@ struct AlbumDetailView: View {
 
     @ViewBuilder
     private func albumMenuItems(_ album: AlbumDetail) -> some View {
+        #if os(iOS)
+        if phoneAlbumChrome, !tracks.isEmpty {
+            Button {
+                showTrackSearch = true
+                searchFocused = true
+            } label: {
+                Label("在专辑中搜索", systemImage: "magnifyingglass")
+            }
+        }
+        #endif
         if provider.supports(.collectionAlbums), account.isLoggedIn(on: provider) {
             Button { toggleSubscribe() } label: {
                 Label(isSubscribed ? "取消收藏专辑" : "收藏专辑",
@@ -1827,96 +1899,45 @@ private struct AlbumPhoneHeroCover: View {
     @State private var motionFailed = false
 
     var body: some View {
-        let collapse = min(max(fx.collapse, 0), 1)
         let overscroll = max(fx.overscroll, 0)
-        let heroHeight = max(height, 1)
-        // The complete 1:1 cover stays full width and uncropped at rest. Only
-        // the artwork layers move/scale (never the fixed gradients or page
-        // tone), so scrolling keeps the layered drag feel instead of moving a
-        // single blurred block. No blur is applied to the artwork itself; the
-        // independent frost layer above the page supplies that.
-        let artSide = min(columnWidth, heroHeight)
-        let topBleed = min(overscroll, 24)
-        // Pull-down enlarges the artwork; scrolling up lets it drift with a
-        // gentle parallax. Width stays full-bleed because it never scales below 1.
-        let artScale = 1.0 + (overscroll + topBleed) / max(artSide, 1)
-        let artOffsetY = collapse * heroHeight * 0.16 - overscroll - topBleed
+        let side = max(1, columnWidth)
+        let artScale = (side + overscroll) / side
         let videoMounted = fx.heroVideoMounted && motionPageActive
         let videoPlaying = motionPlaying && fx.heroNearScreen && videoMounted
 
         ZStack(alignment: .top) {
             toneColor
 
-            // Artwork stack: the only layer that scales/offsets while
-            // scrolling. The square fades smoothly into the page tone before
-            // its bottom edge, so no artwork edge or horizontal seam can show.
             ZStack {
-                // Clear placeholder: the exact tone colour is already beneath, so
-                // a loading/failed still never flashes grey or leaves a blank box.
                 CachedAsyncImage(url: artworkURL?.resizedImageURL(1536),
                                  animated: false,
                                  seedImage: seedImage) {
                     Color.clear
                 }
-                .frame(width: artSide, height: artSide)
+                .frame(width: side, height: side)
                 #if os(iOS)
                 if let motionURL, !motionFailed, videoMounted {
                     LoopingVideo(url: motionURL, playing: videoPlaying,
                                  onReady: { motionReady = true },
                                  onFailure: { motionFailed = true; motionReady = false })
-                        .frame(width: artSide, height: artSide)
+                        .frame(width: side, height: side)
                         .opacity(motionReady ? 1 : 0)
-                        .animation(.easeInOut(duration: 0.35), value: motionReady)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
                 #endif
             }
-            .frame(width: artSide, height: artSide, alignment: .top)
+            .frame(width: side, height: side, alignment: .top)
             .clipped()
-            .mask(
-                LinearGradient(stops: [
-                    .init(color: .black, location: 0),
-                    .init(color: .black, location: 0.72),
-                    .init(color: .black.opacity(0.55), location: 0.86),
-                    .init(color: .clear, location: 1)
-                ], startPoint: .top, endPoint: .bottom)
-            )
-            // Hide only the cover artwork during the shared-element hand-off;
-            // the floating cover occupies this exact square until then.
+            // Flying cover occupies this exact square until landing.
             .sharedZoomDestinationHidesContent(destination: .album(albumID))
             .scaleEffect(artScale, anchor: .top)
-            .offset(y: artOffsetY)
-
-            // Fixed dissolve into the exact page base tone.
-            LinearGradient(stops: [
-                .init(color: .clear, location: 0),
-                .init(color: .clear, location: 0.56),
-                .init(color: toneColor.opacity(0.46), location: 0.76),
-                .init(color: toneColor.opacity(0.88), location: 0.90),
-                .init(color: toneColor, location: 1)
-            ], startPoint: .top, endPoint: .bottom)
-                .frame(width: columnWidth, height: heroHeight)
-                .allowsHitTesting(false)
-
-            // Subtle top scrim so white status bar / toolbar glyphs and glass
-            // chrome stay legible over bright covers; kept short and light so
-            // it never washes out the motion artwork's own baked-in lettering.
-            LinearGradient(stops: [
-                .init(color: .black.opacity(0.22), location: 0),
-                .init(color: .black.opacity(0.07), location: 0.55),
-                .init(color: .clear, location: 1)
-            ], startPoint: .top, endPoint: .bottom)
-                .frame(height: 96)
-                .frame(maxHeight: .infinity, alignment: .top)
-                .allowsHitTesting(false)
+            .offset(y: -overscroll)
         }
-        .frame(width: columnWidth, height: heroHeight, alignment: .top)
-        // Live morph target uses the untransformed square (independent of the
-        // scroll parallax/scale), matching the full 1:1 cover frame.
+        .frame(width: columnWidth, height: side, alignment: .top)
         .overlay(alignment: .top) {
             Color.clear
-                .frame(width: artSide, height: artSide)
+                .frame(width: side, height: side)
                 .sharedZoomDestinationAnchor(destination: .album(albumID), cornerRadius: 0)
                 .allowsHitTesting(false)
         }
@@ -1941,8 +1962,7 @@ private struct AlbumArtworkTopFrost: View {
     @ObservedObject var fx: AlbumScrollFX
 
     var body: some View {
-        let collapse = min(max(fx.collapse, 0), 1)
-        let frost = albumSmoothstep(0.02, 0.55, collapse)
+        let frost = albumSmoothstep(0, 110, fx.scrollOffset)
         ZStack(alignment: .top) {
             if frost > 0.004 {
                 AlbumTopFrostMaterial()
@@ -1950,7 +1970,8 @@ private struct AlbumArtworkTopFrost: View {
                     .mask(
                         LinearGradient(stops: [
                             .init(color: .black, location: 0),
-                            .init(color: .black, location: 0.52),
+                            .init(color: .black, location: 0.58),
+                            .init(color: .black.opacity(0.42), location: 0.80),
                             .init(color: .clear, location: 1)
                         ], startPoint: .top, endPoint: .bottom)
                     )
@@ -1961,7 +1982,7 @@ private struct AlbumArtworkTopFrost: View {
 
 private struct AlbumTopFrostMaterial: UIViewRepresentable {
     func makeUIView(context: Context) -> UIVisualEffectView {
-        let view = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+        let view = UIVisualEffectView(effect: UIBlurEffect(style: .systemMaterialDark))
         view.backgroundColor = .clear
         view.isUserInteractionEnabled = false
         return view
@@ -1971,28 +1992,19 @@ private struct AlbumTopFrostMaterial: UIViewRepresentable {
 }
 #endif
 
-/// Phone hero title block. Observes `AlbumScrollFX` directly so its opacity /
-/// ghosting cross-fade updates never re-render the whole album page.
 private struct AlbumPhoneHeroTitleBlock: View {
     let title: String
     let artistName: String?
     let artistID: Int
-    @ObservedObject var fx: AlbumScrollFX
 
     var body: some View {
-        let collapse = min(max(fx.collapse, 0), 1)
-        let opacity = 1 - albumSmoothstep(0.26, 0.88, collapse)
-        let drift = -collapse * 12
-
         VStack(spacing: 4) {
             Text(title)
-                .font(.system(size: 30, weight: .bold))
+                .font(.system(size: 22, weight: .bold))
                 .foregroundStyle(Color.white)
                 .multilineTextAlignment(.center)
-                .lineLimit(2)
+                .lineLimit(1)
                 .minimumScaleFactor(0.8)
-                .fixedSize(horizontal: false, vertical: true)
-                .shadow(color: .black.opacity(0.34), radius: 8, x: 0, y: 2)
                 .accessibilityAddTraits(.isHeader)
                 .appMainTitle()
             if let artistName, !artistName.isEmpty {
@@ -2006,47 +2018,38 @@ private struct AlbumPhoneHeroTitleBlock: View {
                         Text(artistName)
                     }
                 }
-                .font(.system(size: 24, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(0.68))
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.88))
                 .lineLimit(1)
                 .minimumScaleFactor(0.8)
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, 18)
         .frame(maxWidth: .infinity, alignment: .center)
-        .opacity(Double(opacity))
-        .offset(y: drift)
-        .allowsHitTesting(collapse < 0.30)
-        .accessibilityHidden(collapse > 0.9)
     }
 }
 
-/// Compact navigation title that cross-fades in while the big hero title is
-/// still fading out. The deliberate overlap (0.26…0.70 collapse) produces the
-/// ghosting hand-off; there is no hard on/off step and scrolling back to the
-/// top reverses it continuously.
+/// Compact navigation title fading in only after the large title has left
+/// the navigation bar bounds (AlbumScrollFX.collapse range 0.89–1.04).
 private struct AlbumCompactNavTitle: View {
     let title: String
     @ObservedObject var fx: AlbumScrollFX
 
     var body: some View {
-        let appear = albumSmoothstep(0.10, 0.70, min(max(fx.collapse, 0), 1))
+        let appear = min(max(fx.collapse, 0), 1)
         Text(title)
             .font(.system(size: 16, weight: .semibold))
             .foregroundStyle(Color.white)
             .lineLimit(1)
             .minimumScaleFactor(0.75)
-            .frame(maxWidth: 190)
+            .frame(maxWidth: 200)
             .opacity(Double(appear))
-            .offset(y: (1 - appear) * 6)
-            .accessibilityHidden(appear < 0.35)
+            .accessibilityHidden(appear < 0.4)
             .accessibilityAddTraits(.isHeader)
     }
 }
 
-/// AM play pill: always pure white with black glyph/text on the phone album
-/// page (never tinted), lifted by a soft two-stage shadow.
 private struct AlbumPhonePlayButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
@@ -2054,38 +2057,22 @@ private struct AlbumPhonePlayButtonStyle: ButtonStyle {
         configuration.label
             .foregroundStyle(Color.black)
             .background(Color.white, in: Capsule())
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.65), lineWidth: 0.5))
-            .compositingGroup()
-            .shadow(color: .black.opacity(0.32), radius: 14, x: 0, y: 8)
-            .shadow(color: .black.opacity(0.18), radius: 2.5, x: 0, y: 1)
-            .opacity(isEnabled ? (configuration.isPressed ? 0.88 : 1) : 0.42)
-            .scaleEffect(configuration.isPressed ? 0.975 : 1)
+            .opacity(isEnabled ? (configuration.isPressed ? 0.86 : 1) : 0.42)
+            .scaleEffect(configuration.isPressed ? 0.98 : 1)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
             .contentShape(Capsule())
     }
 }
 
-/// Secondary action circle: dark frosted material matching the AM dark
-/// translucent circles, same 48pt geometry as before, soft lower shadow so
-/// the row has hierarchy beneath the brighter play pill.
 private struct AlbumPhoneCircleButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.colorScheme) private var colorScheme
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .foregroundStyle(Color.white)
-            .background {
-                Circle().fill(.ultraThinMaterial)
-                Circle().fill(Color.black.opacity(colorScheme == .dark ? 0.20 : 0.28))
-                Circle().strokeBorder(
-                    LinearGradient(colors: [Color.white.opacity(0.22), Color.white.opacity(0.08)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing),
-                    lineWidth: 0.6)
-            }
-            .shadow(color: .black.opacity(0.26), radius: 10, x: 0, y: 5)
-            .opacity(isEnabled ? (configuration.isPressed ? 0.85 : 1) : 0.42)
-            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .background(Color.white.opacity(configuration.isPressed ? 0.14 : 0.085), in: Circle())
+            .opacity(isEnabled ? 1 : 0.42)
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
             .contentShape(Circle())
     }
@@ -2124,18 +2111,44 @@ private struct AlbumNavigationBackChrome: ViewModifier {
     func body(content: Content) -> some View {
         #if os(iOS)
         if phoneAlbumChrome {
-            if #available(iOS 26.0, *) {
-                content.navigationBarBackButtonHidden(true).background(EdgeSwipePopEnabler())
-            } else {
-                // Keep UIKit's left-edge swipe-to-pop working even though the
-                // system back button is replaced by our glass circle.
-                content
-                    .navigationBarBackButtonHidden(true)
-                    .background(EdgeSwipePopEnabler())
-            }
+            content
+                .navigationBarBackButtonHidden(true)
+                .toolbarBackground(.hidden, for: .navigationBar)
         } else {
             content
         }
+        #else
+        content
+        #endif
+    }
+}
+
+private struct AlbumPhoneRootBleed: ViewModifier {
+    let enabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        if enabled {
+            content.ignoresSafeArea(.container, edges: .top)
+        } else {
+            content
+        }
+        #else
+        content
+        #endif
+    }
+}
+
+private struct AlbumPhoneBarPreferences: ViewModifier {
+    let enabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        #if os(iOS)
+        content
+            .preference(key: AppPhoneFrostManagedKey.self, value: enabled)
+            .preference(key: AppPageTopScrollEdgeHiddenKey.self, value: enabled)
         #else
         content
         #endif

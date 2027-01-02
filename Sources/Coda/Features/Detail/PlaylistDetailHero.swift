@@ -669,6 +669,7 @@ struct AMDetailHeader<Artwork: View, Actions: View>: View {
     let title: String
     var subtitle: String? = nil
     var metadata: String? = nil
+    var zoomDestination: Destination? = nil
     @ViewBuilder var artwork: () -> Artwork
     @ViewBuilder var actions: () -> Actions
 
@@ -696,6 +697,7 @@ struct AMDetailHeader<Artwork: View, Actions: View>: View {
                 artwork()
                     .frame(width: availableWidth, height: artworkHeight)
                     .clipped()
+                    .modifier(AMDetailHeaderZoomTarget(destination: zoomDestination))
                     .scaleEffect(artworkZoom, anchor: .bottom)
                 // Dissolve into the base colour where the title sits.
                 LinearGradient(stops: [.init(color: .clear, location: 0.50),
@@ -801,5 +803,18 @@ struct AMDetailHeader<Artwork: View, Actions: View>: View {
         let luminance = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
         let scale = luminance > 0.16 ? pow(0.16 / luminance, 1 / 2.2) : 1
         return Color(red: rgb[0] * scale, green: rgb[1] * scale, blue: rgb[2] * scale)
+    }
+}
+
+
+private struct AMDetailHeaderZoomTarget: ViewModifier {
+    let destination: Destination?
+
+    func body(content: Content) -> some View {
+        if let destination {
+            content.sharedZoomDestination(destination: destination, cornerRadius: 12)
+        } else {
+            content
+        }
     }
 }

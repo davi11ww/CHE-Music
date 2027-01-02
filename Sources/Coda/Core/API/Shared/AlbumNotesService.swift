@@ -165,22 +165,25 @@ actor AlbumNotesService {
     /// Apple has no notes for this release, a verified NetEase editorial note
     /// may still fill the introduction; genre/release metadata stays nil
     /// rather than inventing or showing a placeholder.
-    func metadata(for request: Request) async -> Metadata? {
-        let key = "meta:\(request.provider.rawValue):\(request.albumID)"
+    /// When `appleOnly` is true (phone album page), only verified Apple Music
+    /// fields are returned — never a NetEase editorial fallback or cache entry.
+    func metadata(for request: Request, appleOnly: Bool = false) async -> Metadata? {
+        let namespace = appleOnly ? "meta.am.v2" : "meta"
+        let key = "\(namespace):\(request.provider.rawValue):\(request.albumID)"
         loadDiskIfNeeded()
         if let entry = memory[key], entry.expiresAt > Date() {
             return entry.metadata()
         }
         if let existing = metadataInflight[key] { return await existing.value }
-        let task = Task { await self.fetchMetadata(request, key: key) }
+        let task = Task { await self.fetchMetadata(request, key: key, appleOnly: appleOnly) }
         metadataInflight[key] = task
         let result = await task.value
         metadataInflight[key] = nil
         return result
     }
 
-    private func fetchMetadata(_ request: Request, key: String) async -> Metadata? {
-        let outcome = await lookupMetadata(request)
+    private func fetchMetadata(_ request: Request, key: String, appleOnly: Bool) async -> Metadata? {
+        let outcome = await lookupMetadata(request, appleOnly: appleOnly)
         switch outcome {
         case .found(let metadata):
             store(Entry(text: metadata.notes, source: metadata.source,
@@ -201,7 +204,7 @@ actor AlbumNotesService {
         }
     }
 
-    private func lookupMetadata(_ request: Request) async -> MetadataOutcome {
+    private func lookupMetadata(_ request: Request, appleOnly: Bool = false) async -> MetadataOutcome {
         let albumName = request.albumName.trimmingCharacters(in: .whitespacesAndNewlines)
         let artistName = request.artistName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !albumName.isEmpty, !artistName.isEmpty else { return .answeredNone }
@@ -233,7 +236,7 @@ actor AlbumNotesService {
         // Preserve a real editorial fallback only when Apple had no notes for
         // this verified release; genre and release metadata remain Apple-only.
         var fallbackNotes: String?
-        if appleMetadata?.notes == nil {
+        if !appleOnly, appleMetadata?.notes == nil {
             if request.provider == .netease, request.albumID > 0 {
                 let fallback = await neteaseAlbum(
                     id: request.albumID, request: request, target: target, direct: true)
@@ -451,6 +454,11 @@ actor AlbumNotesService {
         return answered ? .answeredNone : .unavailable
     }
 
+    private func preferredAMLanguage() -> String {
+        let raw = (Locale.preferredLanguages.first ?? "zh-Hans").lowercased()
+        return raw.hasPrefix("zh") ? "zh-Hans" : "en"
+    }
+
     private func appleAlbumMetadata(id: Int, storefronts: [String], request: Request,
                                     target: RecordingTarget, verifyTracks: Bool) async -> MetadataOutcome {
         var answered = false
@@ -459,6 +467,7 @@ actor AlbumNotesService {
             if await AppleCatalogClient.shared.isCoolingDown { return .unavailable }
             var query: [URLQueryItem] = []
             if verifyTracks { query.append(URLQueryItem(name: "include", value: "tracks")) }
+            query.append(URLQueryItem(name: "l", value: preferredAMLanguage()))
             guard let json = await AppleCatalogClient.shared.get(
                 path: "/v1/catalog/\(storefront)/albums/\(id)", query: query),
                   let first = (json["data"] as? [[String: Any]])?.first,
@@ -583,6 +592,7 @@ actor AlbumNotesService {
             if await AppleCatalogClient.shared.isCoolingDown { return .unavailable }
             var query: [URLQueryItem] = []
             if verifyTracks { query.append(URLQueryItem(name: "include", value: "tracks")) }
+            query.append(URLQueryItem(name: "l", value: preferredAMLanguage()))
             guard let json = await AppleCatalogClient.shared.get(
                 path: "/v1/catalog/\(storefront)/albums/\(id)", query: query),
                   let first = (json["data"] as? [[String: Any]])?.first,

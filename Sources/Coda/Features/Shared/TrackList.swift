@@ -226,7 +226,7 @@ struct TrackRow: View {
     private var isCompact: Bool { true }
 
     var body: some View {
-        HStack(spacing: Theme.Spacing.control) {
+        HStack(spacing: phoneAlbumTrackRow ? 6 : Theme.Spacing.control) {
             if !hidesLeadingIndex {
                 leadingIndicator
             }
@@ -239,7 +239,8 @@ struct TrackRow: View {
                    spacing: style == .artistTop ? 1 : (denseRows ? Theme.Spacing.micro : Theme.Spacing.tight)) {
                 HStack(spacing: style == .artistTop ? 6 : 5) {
                     songTitle
-                        .lineLimit(1)
+                        .lineLimit(phoneAlbumTrackRow ? 2 : 1)
+                        .lineSpacing(phoneAlbumTrackRow ? 2 : 0)
                         .truncationMode(.tail)
                     if style == .artistTop {
                         if showsArtistTopExplicit {
@@ -315,10 +316,11 @@ struct TrackRow: View {
                     .padding(.leading, Theme.Spacing.control)
             }
         }
-        .padding(.horizontal, Theme.Layout.trackRowHorizontalInset)
-        .padding(.vertical, denseRows ? Theme.Spacing.tight : Theme.Spacing.small)
+        .padding(.leading, phoneAlbumTrackRow ? 15 : Theme.Layout.trackRowHorizontalInset)
+        .padding(.trailing, phoneAlbumTrackRow ? 10 : Theme.Layout.trackRowHorizontalInset)
+        .padding(.vertical, phoneAlbumTrackRow ? 6 : (denseRows ? Theme.Spacing.tight : Theme.Spacing.small))
         // Keep the row and its virtual scroll extent in agreement (#3).
-        .frame(height: rowHeight)
+        .modifier(TrackRowHeightFrame(phoneAlbumTrackRow: phoneAlbumTrackRow, fixedHeight: rowHeight))
         .opacity(isPlayable && !needsNetwork ? 1 : 0.45)
         #if os(iOS)
         .background(
@@ -462,6 +464,14 @@ struct TrackRow: View {
         #endif
     }
 
+    private var phoneAlbumTrackRow: Bool {
+        #if os(iOS)
+        return style == .albumTrack && UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        return false
+        #endif
+    }
+
     private var artworkSize: CGFloat { denseRows ? denseArtworkSize : compactArtworkSize }
 
     private var rowHeight: CGFloat {
@@ -480,6 +490,9 @@ struct TrackRow: View {
 
     @ViewBuilder
     private var leadingIndicator: some View {
+        if phoneAlbumTrackRow {
+            phoneAlbumLeadingIndex
+        } else {
         ZStack {
             if isCurrent && !highlightsTopRanks {
                 PlayingIndicator(animating: playback.snapshot.isPlaying && !playback.snapshot.showNowPlaying)
@@ -498,6 +511,7 @@ struct TrackRow: View {
             }
         }
         .frame(width: 28)
+        }
     }
 
     private var showsArtistTopExplicit: Bool {
@@ -519,16 +533,33 @@ struct TrackRow: View {
         return value.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var phoneAlbumLeadingIndex: some View {
+        ZStack {
+            Text(String(index))
+                .font(.system(size: 14).monospacedDigit())
+                .foregroundStyle(Color.white.opacity(isCurrent ? 0.88 : 0.52))
+        }
+        .frame(width: 28, height: 22)
+        .overlay(alignment: .leading) {
+            if isCurrent {
+                Circle()
+                    .fill(Color.white.opacity(0.9))
+                    .frame(width: 4.5, height: 4.5)
+                    .offset(x: -9)
+            }
+        }
+    }
+
     private var songTitle: Text {
         let titleFont: Font
         switch style {
-        case .albumTrack: titleFont = Theme.Typography.body
+        case .albumTrack: titleFont = phoneAlbumTrackRow ? .system(size: 16) : Theme.Typography.body
         case .artistTop: titleFont = .system(size: 16, weight: .medium)
         default: titleFont = Theme.Typography.trackTitle
         }
         let title = Text(style == .artistTop ? artistTopDisplayTitle : track.name)
             .font(titleFont)
-            .foregroundColor(isCurrent ? (!isCompact && style == .likedMusic ? Theme.LikedMusic.accent(colorScheme) : Theme.accent) : .primary)
+            .foregroundColor(isCurrent && !phoneAlbumTrackRow ? (!isCompact && style == .likedMusic ? Theme.LikedMusic.accent(colorScheme) : Theme.accent) : .primary)
         guard style != .artistTop,
               let subtitle = track.subtitle, !subtitle.isEmpty, !isCompact else { return title }
         // One text run truncates once, after giving the main title its full width.
@@ -1072,7 +1103,7 @@ struct TrackListView: View {
 
     private var rowSpacing: CGFloat {
         if style == .artistTop { return 0 }
-        if isPhoneAlbumTrack { return 2 }
+        if isPhoneAlbumTrack { return 0 }
         return 1
     }
 
@@ -1228,10 +1259,10 @@ struct TrackListView: View {
                hasFollowingRow(at: index) {
                 MusicLibrarySeparator(
                     leadingInset: separatorLeadingInset + (selection == nil ? 0 : 32),
-                    trailingInset: Theme.Layout.trackRowHorizontalInset,
+                    trailingInset: isPhoneAlbumTrack ? 18.5 : Theme.Layout.trackRowHorizontalInset,
                     color: style == .artistTop
                         ? Color.primary.opacity(0.32)
-                        : (isPhoneAlbumTrack ? Color.white.opacity(0.10) : nil))
+                        : (isPhoneAlbumTrack ? Color.white.opacity(0.16) : nil))
             }
         }
     }
@@ -1242,6 +1273,7 @@ struct TrackListView: View {
             return Theme.Layout.trackRowHorizontalInset + Theme.Layout.trackArtworkSize + Theme.Spacing.control
         }
         if style == .albumTrack {
+            if isPhoneAlbumTrack { return 49 }
             // 专辑内页分隔线与歌名起点对齐（曲序号列 + 行内间距）。
             return Theme.Layout.trackRowHorizontalInset + 28 + Theme.Spacing.control
         }
@@ -1315,5 +1347,19 @@ struct AddToPlaylistSheet: View {
             #else
             .frame(width: 440, height: 540)
             #endif
+    }
+}
+
+
+private struct TrackRowHeightFrame: ViewModifier {
+    let phoneAlbumTrackRow: Bool
+    let fixedHeight: CGFloat
+
+    func body(content: Content) -> some View {
+        if phoneAlbumTrackRow {
+            content.frame(minHeight: 49)
+        } else {
+            content.frame(height: fixedHeight)
+        }
     }
 }

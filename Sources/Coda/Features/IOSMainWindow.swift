@@ -1427,7 +1427,7 @@ public struct IOSMainWindow: View {
             // live in a second stack above it so the shared-element transition
             // has a live root underneath and can be interrupted/cancelled
             // without resetting the page being left.
-            PhoneTabStack(tab: tab, path: path) {
+            PhoneTabStack(tab: tab, path: rawBinding(for: tab)) {
                 content()
             }
             // The title bar goes too; `landscapeBackButton` stands in for its back button.

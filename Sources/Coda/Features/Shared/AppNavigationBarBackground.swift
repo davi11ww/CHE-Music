@@ -13,6 +13,15 @@ struct AppPageBackgroundKey: PreferenceKey {
 /// scroll-edge appearance would paint over that artwork with the page
 /// colour, leaving an empty band at the top; bleeding pages get a
 /// transparent scroll edge instead. iOS 26's glass bar needs neither.
+/// Phone album page draws its own independent top blur overlay over a 1:1
+/// artwork square, so the navigation bar and SoftTopScrollEdge must stay clear.
+struct AppPhoneFrostManagedKey: PreferenceKey {
+    static var defaultValue: Bool = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
 struct AppPageBleedKey: PreferenceKey {
     static var defaultValue: Bool?
     static func reduce(value: inout Bool?, nextValue: () -> Bool?) {
@@ -212,6 +221,7 @@ private struct AppNavigationBarBackground: ViewModifier {
     @State private var pageBackground: Color?
     @State private var pageBleeds = false
     @State private var pageTopScrollEdgeHidden = false
+    @State private var phoneFrostManaged = false
     var phoneLayout = PhonePageLayout()
     @Environment(\.phoneLandscapeChrome) private var phoneLandscapeChrome
     #if os(macOS)
@@ -223,10 +233,10 @@ private struct AppNavigationBarBackground: ViewModifier {
             // Every page, not just album/artist: content dissolves under
             // the navigation bar with the soft scroll edge, Apple Music
             // style — never the hard separator line under the bar.
-            .modifier(SoftTopScrollEdge(hidden: pageTopScrollEdgeHidden))
+            .modifier(SoftTopScrollEdge(hidden: pageTopScrollEdgeHidden || phoneFrostManaged))
             .toolbarRole(.navigationStack)
             .toolbar(phoneLayout.isEnabled && !phoneLandscapeChrome ? .visible : .hidden, for: .navigationBar)
-            .modifier(PhoneNavigationGlass(backgroundColor: pageBackground, bleedsToTop: pageBleeds))
+            .modifier(PhoneNavigationGlass(backgroundColor: pageBackground, bleedsToTop: pageBleeds, managedFrost: phoneFrostManaged))
             #else
             // MainWindowConfigurator controls NSToolbar visibility. Hiding the
             // SwiftUI window toolbar also removes the native window buttons
@@ -244,6 +254,7 @@ private struct AppNavigationBarBackground: ViewModifier {
             .onPreferenceChange(AppPageBackgroundKey.self) { pageBackground = $0 }
             .onPreferenceChange(AppPageBleedKey.self) { pageBleeds = $0 ?? false }
             .onPreferenceChange(AppPageTopScrollEdgeHiddenKey.self) { pageTopScrollEdgeHidden = $0 }
+            .onPreferenceChange(AppPhoneFrostManagedKey.self) { phoneFrostManaged = $0 }
     }
 
     private func titleTracking(_ content: Content) -> some View {
@@ -302,12 +313,13 @@ private struct SoftTopScrollEdge: ViewModifier {
 private struct PhoneNavigationGlass: ViewModifier {
     let backgroundColor: Color?
     var bleedsToTop = false
+    var managedFrost = false
     var phoneLayout = PhonePageLayout()
     @ViewBuilder
     func body(content: Content) -> some View {
         if phoneLayout.isEnabled {
             if #available(iOS 26.0, *) { content }
-            else { content.background(LegacyPhoneNavigationGlass(backgroundColor: backgroundColor, bleedsToTop: bleedsToTop)) }
+            else { content.background(LegacyPhoneNavigationGlass(backgroundColor: backgroundColor, bleedsToTop: bleedsToTop, managedFrost: managedFrost)) }
         } else { content }
     }
 }
@@ -317,6 +329,7 @@ private struct PhoneNavigationGlass: ViewModifier {
 private struct LegacyPhoneNavigationGlass: UIViewControllerRepresentable {
     let backgroundColor: Color?
     var bleedsToTop = false
+    var managedFrost = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -327,6 +340,7 @@ private struct LegacyPhoneNavigationGlass: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: NavigationGlassController, context: Context) {
         controller.pageBackground = backgroundColor.map { UIColor($0) }
         controller.bleedsToTop = bleedsToTop
+        controller.managedFrost = managedFrost
         controller.dark = colorScheme == .dark
         controller.reduceTransparency = reduceTransparency
         controller.applyAppearance()
@@ -336,6 +350,7 @@ private struct LegacyPhoneNavigationGlass: UIViewControllerRepresentable {
 private final class NavigationGlassController: UIViewController {
     var pageBackground: UIColor?
     var bleedsToTop = false
+    var managedFrost = false
     var dark = false
     var reduceTransparency = false
 
@@ -383,6 +398,17 @@ private final class NavigationGlassController: UIViewController {
             appearance.backgroundColor = (pageBackground ?? (dark ? .black : .white))
                 .withAlphaComponent(0.45)
             appearance.shadowColor = .clear
+        }
+        if managedFrost {
+            let clearBar = UINavigationBarAppearance()
+            clearBar.configureWithTransparentBackground()
+            clearBar.backgroundEffect = nil
+            clearBar.shadowColor = .clear
+            bar.standardAppearance = clearBar
+            bar.scrollEdgeAppearance = clearBar
+            bar.compactAppearance = clearBar
+            bar.compactScrollEdgeAppearance = clearBar
+            return
         }
         bar.standardAppearance = appearance
         // At the scroll edge the bar is transparent on every page, so

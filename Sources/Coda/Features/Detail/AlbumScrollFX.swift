@@ -16,6 +16,8 @@ final class AlbumScrollFX: ObservableObject {
         /// 0 at rest, 1 once the hero has scrolled away enough for the compact
         /// navigation title to take over.
         var collapse: CGFloat = 0
+        /// Normalized top scroll offset (0 at rest, negative on pull-down).
+        var scrollOffset: CGFloat = 0
         /// Pull-down overscroll distance in points (0 when not pulled past top).
         var overscroll: CGFloat = 0
         /// False once the hero is far enough off-screen to dismantle the video
@@ -30,6 +32,7 @@ final class AlbumScrollFX: ObservableObject {
 
     var collapse: CGFloat { state.collapse }
     var overscroll: CGFloat { state.overscroll }
+    var scrollOffset: CGFloat { state.scrollOffset }
     var heroVideoMounted: Bool { state.heroVideoMounted }
     var heroNearScreen: Bool { state.heroNearScreen }
 
@@ -38,15 +41,20 @@ final class AlbumScrollFX: ObservableObject {
     func update(offset: CGFloat, heroHeight: CGFloat) {
         self.heroHeight = max(1, heroHeight)
         var next = state
-        let collapseSpan = max(180, self.heroHeight * 0.58)
-        let nextCollapse = min(max(offset / collapseSpan, 0), 1)
+        // Compact nav title only fades in once the large title has scrolled
+        // well clear of the navigation bar — never overlapping text.
+        let nextCollapse = albumSmoothstep(self.heroHeight * 0.89, self.heroHeight * 1.04, offset)
         if abs(nextCollapse - next.collapse) > 0.0015 {
             next.collapse = nextCollapse
         }
 
-        let nextOverscroll = (min(max(-offset, 0), 180) / 2).rounded() * 2
-        if abs(nextOverscroll - next.overscroll) > 0.5 {
+        let nextOverscroll = max(0, -offset)
+        if abs(nextOverscroll - next.overscroll) > 0.1 {
             next.overscroll = nextOverscroll
+        }
+
+        if abs(offset - next.scrollOffset) > 0.5 || (offset == 0 && next.scrollOffset != 0) {
+            next.scrollOffset = offset
         }
 
         let near = offset < self.heroHeight * 1.05
@@ -72,7 +80,13 @@ enum AlbumHeroMetrics {
     /// Mirrors the previous full-bleed header geometry (calibrated from the
     /// 3x AM album screenshot: 510pt on a 430pt-wide phone).
     static func fullBleedHeight(for width: CGFloat) -> CGFloat {
-        min(max(width + 80, 460), 560)
+        #if os(iOS)
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            // Phone AM hero is a 1:1 full-bleed square.
+            return width
+        }
+        #endif
+        return min(max(width + 80, 460), 560)
     }
 }
 

@@ -232,7 +232,7 @@ struct DestinationsModifier: ViewModifier {
     private func sizedDestinationView(for destination: Destination) -> some View {
         if compactWindowLayout {
             destinationView(for: destination)
-                .navigationBarBackButtonHidden(false)
+                .navigationBarBackButtonHidden(zoomManagedPhoneDetail(destination))
         } else {
         #if os(iOS)
         if let mainColumnGeometry, iPadChrome == .legacy {
@@ -258,6 +258,20 @@ struct DestinationsModifier: ViewModifier {
             .desktopContentClearance()
         #endif
         }
+    }
+
+    private func zoomManagedPhoneDetail(_ destination: Destination) -> Bool {
+        #if os(iOS)
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return false }
+        switch destination {
+        case .album, .playlist:
+            return true
+        default:
+            return false
+        }
+        #else
+        return false
+        #endif
     }
 
     @ViewBuilder
