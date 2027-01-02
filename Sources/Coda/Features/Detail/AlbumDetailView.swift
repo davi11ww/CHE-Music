@@ -27,6 +27,11 @@ struct AlbumDetailView: View {
     @State private var showQualityDetails = false
     @State private var coverScrollProgress: CGFloat = 0
     @State private var isPageVisible = false
+    /// Resolved light/dark scheme of the artwork background. The toolbar is
+    /// rendered outside `DetailArtworkBackground`'s own environment, so its
+    /// glyph ink is resolved from this preference (full-bleed pages force
+    /// dark) instead of a hard-coded white or the device appearance.
+    @State private var artworkForegroundScheme: ColorScheme?
     @State private var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
     @ObservedObject private var downloads = DownloadManager.shared
     #if os(iOS)
@@ -105,6 +110,7 @@ struct AlbumDetailView: View {
             }
         }
         .musicLibraryArtworkBackground(album?.picUrl, enabled: !usesFullBleedHero)
+        .onPreferenceChange(DetailArtworkForegroundSchemeKey.self) { artworkForegroundScheme = $0 }
         .background {
             if usesFullBleedHero { Color.black.ignoresSafeArea() }
         }
@@ -123,8 +129,8 @@ struct AlbumDetailView: View {
                     // 旧实现又在这个系统容器里放了一只 compatGlass 胶囊，
                     // ShareLink / Menu 也按工具栏控件渲染，实际会出现多层。
                     ToolbarItemGroup(placement: .topBarTrailing) {
-                        albumShareControl(album)
-                        albumMoreControl(album)
+                        albumShareControl(album, ink: toolbarInk)
+                        albumMoreControl(album, ink: toolbarInk)
                     }
                 } else {
                     ToolbarItem(placement: .primaryAction) {
@@ -173,6 +179,29 @@ struct AlbumDetailView: View {
     /// 不冒充全幅。单一状态源只看 motionArtworkURL。
     private var usesFullBleedHero: Bool {
         isCompact && motionArtworkURL != nil
+    }
+
+    private var phoneAlbumChrome: Bool {
+        #if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        false
+        #endif
+    }
+
+    /// Toolbar ink must follow the page that is actually behind the bar:
+    /// full-bleed hero is always dark; otherwise the artwork-derived scheme
+    /// reported by `DetailArtworkBackground`. This keeps light covers from
+    /// pairing white glyphs with a light scroll-edge glass and dark covers
+    /// from pairing dark glyphs with a dark bar, in both scroll-edge and
+    /// scrolled (material) states. iPad/Mac keep the previous white glyphs.
+    private var toolbarColorScheme: ColorScheme {
+        usesFullBleedHero ? .dark : (artworkForegroundScheme ?? colorScheme)
+    }
+
+    private var toolbarInk: Color {
+        guard phoneAlbumChrome else { return .white }
+        return toolbarColorScheme == .dark ? .white : .black
     }
 
     private var isCollected: Bool {
@@ -952,39 +981,69 @@ struct AlbumDetailView: View {
     /// 再套一个 44×44 的 frame，系统会把它当成「一个 44pt 宽的普通内容」再套
     /// 一层玻璃按钮内边距：实测整只胶囊从 AM 的 104pt 涨到 140pt（图标中心
     /// 距约 56pt→74pt；图标本体和点间距几乎一致）。
-    /// 因此系统工具栏路径只给原尺寸 SF Symbol，由系统排版；旧系统自绘胶囊
+    /// 因此系统工具栏路径只给 22×22 的同尺寸图标画布（远小于 44 命中格，
+    /// 不会触发二次内边距），由系统给两个按钮相同的命中格；旧系统自绘胶囊
     /// 仍保留 44×44 命中区和 8pt 水平内边距（总宽同样是 44+44+16=104pt）。
-    private func albumShareGlyph(legacyHitTarget: Bool) -> some View {
-        Image(systemName: "square.and.arrow.up")
-            .font(.system(size: 17, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: legacyHitTarget ? 44 : nil, height: legacyHitTarget ? 44 : nil)
-            .contentShape(Rectangle())
+    /// `square.and.arrow.up` 的方形盒体在视觉上比点阵低约 1pt，统一画布后
+    /// 再上移 1pt 做光学对齐；两个 glyph 必须走同一 helper，避免 ShareLink
+    /// 与 Menu 标签尺寸不一致导致胶囊内左右间距不等。
+    @ViewBuilder
+    private func albumToolbarGlyph(_ systemName: String,
+                                   ink: Color,
+                                   legacyHitTarget: Bool,
+                                   opticalOffsetY: CGFloat = 0) -> some View {
+        if phoneAlbumChrome {
+            Image(systemName: systemName)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(ink)
+                .frame(width: 22, height: 22)
+                .offset(y: opticalOffsetY)
+                .frame(width: legacyHitTarget ? 44 : 22,
+                       height: legacyHitTarget ? 44 : 22)
+                .contentShape(Rectangle())
+        } else {
+            // iPad/Mac: keep the pre-existing raw-symbol layout untouched.
+            Image(systemName: systemName)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: legacyHitTarget ? 44 : nil,
+                       height: legacyHitTarget ? 44 : nil)
+                .contentShape(Rectangle())
+        }
     }
 
-    private func albumMoreGlyph(legacyHitTarget: Bool) -> some View {
-        Image(systemName: "ellipsis")
-            .font(.system(size: 17, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: legacyHitTarget ? 44 : nil, height: legacyHitTarget ? 44 : nil)
-            .contentShape(Rectangle())
+    private func albumShareGlyph(legacyHitTarget: Bool, ink: Color) -> some View {
+        albumToolbarGlyph("square.and.arrow.up",
+                          ink: ink,
+                          legacyHitTarget: legacyHitTarget,
+                          opticalOffsetY: -1)
+    }
+
+    private func albumMoreGlyph(legacyHitTarget: Bool, ink: Color) -> some View {
+        albumToolbarGlyph("ellipsis",
+                          ink: ink,
+                          legacyHitTarget: legacyHitTarget)
     }
 
     @ViewBuilder
-    private func albumShareControl(_ album: AlbumDetail, legacyHitTarget: Bool = false) -> some View {
+    private func albumShareControl(_ album: AlbumDetail,
+                                   legacyHitTarget: Bool = false,
+                                   ink: Color) -> some View {
         ShareLink(item: albumShareText(album)) {
-            albumShareGlyph(legacyHitTarget: legacyHitTarget)
+            albumShareGlyph(legacyHitTarget: legacyHitTarget, ink: ink)
         }
         .accessibilityLabel("分享专辑")
         .accessibilityIdentifier("albumShare")
     }
 
     @ViewBuilder
-    private func albumMoreControl(_ album: AlbumDetail, legacyHitTarget: Bool = false) -> some View {
+    private func albumMoreControl(_ album: AlbumDetail,
+                                  legacyHitTarget: Bool = false,
+                                  ink: Color) -> some View {
         Menu {
             albumMenuItems(album)
         } label: {
-            albumMoreGlyph(legacyHitTarget: legacyHitTarget)
+            albumMoreGlyph(legacyHitTarget: legacyHitTarget, ink: ink)
         }
         .accessibilityLabel("更多操作")
         .accessibilityIdentifier("albumMoreActions")
@@ -995,13 +1054,16 @@ struct AlbumDetailView: View {
         // iOS 26 在 .toolbar 中直接使用 ToolbarItemGroup（见上），系统只生成
         // 一个共享玻璃胶囊。这里仅是旧系统的单层材料回退，内部动作不再带
         // 背景、描边、阴影或第二条玻璃；图1没有分隔线，因此不再自添分隔线。
+        // 旧系统的 `.ultraThinMaterial` 需要与页面相同的明暗环境，否则深色
+        // 封面上会得到一层亮材质 + 白字的低对比组合。
         HStack(spacing: 0) {
-            albumShareControl(album, legacyHitTarget: true)
-            albumMoreControl(album, legacyHitTarget: true)
+            albumShareControl(album, legacyHitTarget: true, ink: toolbarInk)
+            albumMoreControl(album, legacyHitTarget: true, ink: toolbarInk)
         }
         .buttonStyle(.plain)
         .menuStyle(.borderlessButton)
-        .foregroundStyle(.white)
+        .foregroundStyle(toolbarInk)
+        .modifier(PhoneToolbarColorSchemeModifier(scheme: phoneAlbumChrome ? toolbarColorScheme : nil))
         .padding(.horizontal, 8)
         .frame(height: 44)
         .compatSingleGlass(in: Capsule())
@@ -1366,5 +1428,20 @@ private struct AlbumQualityDetailSheet: View {
         .padding(.vertical, 12)
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(title)\(option.isPlayable ? "" : "，不可用")")
+    }
+}
+
+/// Applies a resolved color scheme only when a phone override is supplied;
+/// iPad/Mac (and the default path) keep the original environment untouched.
+private struct PhoneToolbarColorSchemeModifier: ViewModifier {
+    let scheme: ColorScheme?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let scheme {
+            content.environment(\.colorScheme, scheme)
+        } else {
+            content
+        }
     }
 }

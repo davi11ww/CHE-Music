@@ -110,8 +110,15 @@ struct NowPlayingView: View {
                 Color.black
                     .ignoresSafeArea()
                 #if os(iOS)
-                NowPlayingTouchShield()
-                    .ignoresSafeArea()
+                // The full-screen UIKit shield exists for the iPad split-view
+                // overlay gap. On iPhone the fullScreenCover already isolates
+                // touches; mounting a hit-testable UIKit view above the
+                // player also stole taps from SwiftUI's UIKit-backed Menu
+                // triggers (KTV top-right 更多 menu).
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    NowPlayingTouchShield()
+                        .ignoresSafeArea()
+                }
                 #endif
                 backdrop(size: geo.size)
 
@@ -2614,6 +2621,34 @@ private struct NowPlayingTrackInfoRow: View {
     }
 }
 
+#if os(iOS)
+/// `PressableButtonStyle` is a `PrimitiveButtonStyle`: it replaces a control's
+/// trigger with PulsePressButton's own Button and forwards via
+/// `configuration.trigger()`. Applied to a `Menu`, that wrapper can swallow
+/// the native menu presentation (KTV header 更多 button did nothing). A plain
+/// `ButtonStyle` only styles the label and keeps Menu's native trigger action.
+private struct PlayerPhoneMenuTriggerStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.9 : 1)
+            .opacity(configuration.isPressed ? 0.72 : 1)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+/// Phone-only adoption: iPad keeps its existing PressableButtonStyle path.
+private struct PhoneMenuTriggerStyleModifier: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            content.buttonStyle(PlayerPhoneMenuTriggerStyle())
+        } else {
+            content.buttonStyle(.pressable)
+        }
+    }
+}
+#endif
+
 struct NowPlayingTrackMoreMenu: View {
     @EnvironmentObject private var player: PlayerService
     let track: Track
@@ -2696,7 +2731,7 @@ struct NowPlayingTrackMoreMenu: View {
         .menuOrder(.fixed)
         .tint(.white)
         .preferredColorScheme(.dark)
-        .buttonStyle(.pressable)
+        .modifier(PhoneMenuTriggerStyleModifier())
         .frame(width: 44, height: 44)
         .contentShape(Rectangle())
         .accessibilityLabel("更多操作")
@@ -2704,15 +2739,32 @@ struct NowPlayingTrackMoreMenu: View {
         #endif
     }
 
+    @ViewBuilder
     private var moreButtonLabel: some View {
-        let side = compactButtonSize ?? (usesPortraitStyle ? 40 : 44)
-        return Image(systemName: "ellipsis")
+        #if os(iOS)
+        let phonePortrait = UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        let phonePortrait = false
+        #endif
+        let side = compactButtonSize ?? (usesPortraitStyle ? (phonePortrait ? 44 : 40) : 44)
+        let label = Image(systemName: "ellipsis")
             .font(compactButtonSize != nil
                   ? .system(size: 16.5, weight: .semibold)
                   : (usesPortraitStyle ? .title3.weight(.semibold) : .system(size: 22, weight: .medium)))
             .foregroundStyle(tint)
             .frame(width: side, height: side)
-            .contentShape(Circle())
+        #if os(iOS)
+        if phonePortrait && compactButtonSize == nil {
+            // Portrait phone owns the whole 44pt cell (matches the 44pt
+            // action column reserved by NowPlayingTrackInfoRow), so a tap
+            // anywhere in the visible cell lands on the Menu trigger.
+            label.contentShape(Rectangle())
+        } else {
+            label.contentShape(Circle())
+        }
+        #else
+        label.contentShape(Circle())
+        #endif
     }
 
     @ViewBuilder

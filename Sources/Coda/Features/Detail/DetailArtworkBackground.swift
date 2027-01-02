@@ -162,6 +162,17 @@ actor DetailArtworkProvider {
     }
 }
 
+/// The artwork-derived light/dark verdict used by the page foreground. Pages
+/// whose custom navigation items sit outside `DetailArtworkBackground`'s own
+/// environment (the album toolbar) read this so their ink follows the actual
+/// page background instead of the device appearance.
+struct DetailArtworkForegroundSchemeKey: PreferenceKey {
+    static var defaultValue: ColorScheme?
+    static func reduce(value: inout ColorScheme?, nextValue: () -> ColorScheme?) {
+        value = nextValue() ?? value
+    }
+}
+
 struct DetailArtworkBackground: ViewModifier {
     let artworkURL: String?
     var enabled = true
@@ -236,6 +247,8 @@ struct DetailArtworkBackground: ViewModifier {
             .preference(key: AppPageBackgroundKey.self,
                         value: usesArtworkBackground
                             ? (darkArtistBackdrop ? artistPageBase : palette.background) : nil)
+            .preference(key: DetailArtworkForegroundSchemeKey.self,
+                        value: usesArtworkBackground ? foregroundSchemeValue : nil)
             .environment(\.colorScheme, usesArtworkBackground
                          ? (darkArtistBackdrop ? .dark : (foregroundScheme ?? systemScheme))
                          : systemScheme)

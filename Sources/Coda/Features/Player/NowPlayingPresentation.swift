@@ -98,6 +98,13 @@ struct IOSNowPlayingPresentation<Content: View>: View {
                                height: isPad || proxy.size.height > proxy.size.width ? 44 : NowPlayingPresentationMetrics.indicatorHitHeight,
                                alignment: .top)
                         .contentShape(Rectangle())
+                        // On iPhone with the iOS 18+ zoom presentation the
+                        // cap only draws (tap-to-dismiss is disabled; the
+                        // system owns the drag). Its 180×44 hit frame still
+                        // sat above the player header and could intercept
+                        // taps; stop it claiming hit testing there. iPad and
+                        // pre-iOS-18 tap dismissal keep the original area.
+                        .allowsHitTesting(UIDevice.current.userInterfaceIdiom == .pad || handleTapDismisses)
                         .padding(.top, isPad ? (proxy.size.height > proxy.size.width ? min(32, max(24, proxy.size.height * 0.04)) : NowPlayingSplitGeometry.verticalInset(height: proxy.size.height)) - 1 : 0)
                         .simultaneousGesture(
                             TapGesture().onEnded { dismiss() },
