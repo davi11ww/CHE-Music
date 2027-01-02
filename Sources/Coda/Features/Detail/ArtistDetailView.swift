@@ -1476,7 +1476,7 @@ private struct AMArtistHeader<Artwork: View, Actions: View>: View {
                                  })
                         .frame(width: availableWidth, height: artworkHeight)
                         .clipped()
-                        .mask(LinearGradient(stops: Self.photoMaskStops,
+                        .mask(LinearGradient(stops: photoMaskStops,
                                              startPoint: .top, endPoint: .bottom))
                         .scaleEffect(artworkZoom, anchor: .bottom)
                         .opacity(motionVideoReady ? 1 : 0)
