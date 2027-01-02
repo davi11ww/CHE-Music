@@ -74,6 +74,33 @@ final class DetailArtworkAssets: @unchecked Sendable {
                      blue: rgb[2] * scale, opacity: 1)
     }
 
+    static let albumPageFallback = Color(.sRGB, red: 0.180, green: 0.140, blue: 0.105, opacity: 1)
+    static let albumHeaderFallback = Color(.sRGB, red: 0.255, green: 0.205, blue: 0.155, opacity: 1)
+
+    /// Album page base: the cover's raw mean colour normalised to a dark
+    /// target luminance (AM's sampled page tone: warm cover -> rgb(53,36,18),
+    /// cool sky cover -> rgb(36,38,38), deep red cover -> rgb(37,24,29)).
+    /// Unlike `readableBase`, dark source colours are also lifted toward the
+    /// target so a nearly-black cover never yields a pure-black page; unlike
+    /// `artistReadableBase`, no blue/mauve colour bias is added.
+    func albumToneBase(targetLuminance: Double = 0.019) -> Color {
+        let rgb = [max(0, sourceRed), max(0, sourceGreen), max(0, sourceBlue)]
+        let linear = rgb.map { pow($0, 2.2) }
+        let luminance = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+        guard luminance > 0.000_000_5 else {
+            return Color(.sRGB, red: 0.160, green: 0.155, blue: 0.150, opacity: 1)
+        }
+        let scale = pow(max(0.000_1, targetLuminance) / luminance, 1 / 2.2)
+        let scaled = rgb.map { min(1, max(0, $0 * scale)) }
+        // AM's page tones are slightly muted rather than fully saturated
+        // cover hues; a small desaturation keeps vivid artwork from turning
+        // the whole page into a neon colour while preserving its hue family.
+        let desaturation = 0.16
+        let luma = 0.2126 * scaled[0] + 0.7152 * scaled[1] + 0.0722 * scaled[2]
+        let tinted = scaled.map { $0 * (1 - desaturation) + luma * desaturation }
+        return Color(.sRGB, red: tinted[0], green: tinted[1], blue: tinted[2], opacity: 1)
+    }
+
     /// Artist-page base: preserve the artwork's own hue from the raw mean and
     /// only nudge it toward the slight cool mauve sampled on AM
     /// (page ≈ rgb(98,95,102), header ≈ rgb(117,114,121) for The Weeknd).
@@ -370,6 +397,11 @@ struct DetailArtworkBackground: ViewModifier {
     /// the hero colour (header base → page base), always white content. Other
     /// pages keep their existing light/dark artwork background unchanged.
     var darkArtistBackdrop = false
+    /// Phone album page: a single cover-toned page base (cover mean colour
+    /// normalised to a readable dark tone) applied from the hero through the
+    /// last track and release section. No blurred-image seam or black base;
+    /// the cover's own bottom fade ends on exactly the same page colour.
+    var albumToneBackdrop = false
     @Environment(\.colorScheme) private var systemScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var assets: DetailArtworkAssets?
@@ -395,12 +427,30 @@ struct DetailArtworkBackground: ViewModifier {
         assets?.artistReadableBase(targetLuminance: 0.122) ?? Self.artistPageFallback
     }
 
+    private var albumHeaderBase: Color {
+        assets?.albumToneBase(targetLuminance: 0.038) ?? DetailArtworkAssets.albumHeaderFallback
+    }
+
+    private var albumPageBase: Color {
+        assets?.albumToneBase(targetLuminance: 0.019) ?? DetailArtworkAssets.albumPageFallback
+    }
+
+    private var forcedDarkBackdrop: Bool {
+        darkArtistBackdrop || albumToneBackdrop
+    }
+
+    private var pageBackgroundColor: Color {
+        if albumToneBackdrop { return albumPageBase }
+        if darkArtistBackdrop { return artistPageBase }
+        return palette.background
+    }
+
     var phoneLayout = PhonePageLayout()
     private var usesArtworkBackground: Bool {
         enabled && phoneLayout.isEnabled
     }
     private var foregroundSchemeValue: ColorScheme {
-        usesArtworkBackground ? (darkArtistBackdrop ? .dark : (foregroundScheme ?? systemScheme)) : systemScheme
+        usesArtworkBackground ? (forcedDarkBackdrop ? .dark : (foregroundScheme ?? systemScheme)) : systemScheme
     }
 
     func body(content: Content) -> some View {
@@ -409,7 +459,9 @@ struct DetailArtworkBackground: ViewModifier {
                 if usesArtworkBackground {
                     GeometryReader { geometry in
                         ZStack {
-                            if darkArtistBackdrop {
+                            if albumToneBackdrop {
+                                albumBackdropLayer(size: geometry.size)
+                            } else if darkArtistBackdrop {
                                 artistBackdropLayer(size: geometry.size)
                             } else {
                                 // Keep the base opaque while complete background layers dissolve.
@@ -435,8 +487,7 @@ struct DetailArtworkBackground: ViewModifier {
                 }
             }
             .preference(key: AppPageBackgroundKey.self,
-                        value: usesArtworkBackground
-                            ? (darkArtistBackdrop ? artistPageBase : palette.background) : nil)
+                        value: usesArtworkBackground ? pageBackgroundColor : nil)
             .preference(key: DetailArtworkForegroundSchemeKey.self,
                         value: usesArtworkBackground ? foregroundSchemeValue : nil)
             .preference(key: ArtistBackdropChromeProfileKey.self,
@@ -444,14 +495,17 @@ struct DetailArtworkBackground: ViewModifier {
                             ? ArtistBackdropChromeProfile(edgeBandLuminances: assets?.edgeBandLuminances ?? [])
                             : .empty)
             .environment(\.colorScheme, usesArtworkBackground
-                         ? (darkArtistBackdrop ? .dark : (foregroundScheme ?? systemScheme))
+                         ? (forcedDarkBackdrop ? .dark : (foregroundScheme ?? systemScheme))
                          : systemScheme)
             #if os(iOS)
             .modifier(LegacyBarColorScheme(
-                navigationScheme: darkArtistBackdrop ? nil : foregroundSchemeValue,
-                tabBarScheme: foregroundSchemeValue))
+                navigationScheme: forcedDarkBackdrop ? nil : foregroundSchemeValue,
+                // Phone album page must leave the bottom tab/mini-player bar
+                // untouched; only the artist page (and legacy artwork pages)
+                // keep tinting the tab bar with the page scheme.
+                tabBarScheme: albumToneBackdrop ? nil : foregroundSchemeValue))
             #endif
-            .task(id: "\(artworkURL ?? "")|\(fallbackArtworkURL ?? "")|\(usesArtworkBackground)|\(darkArtistBackdrop)") {
+            .task(id: "\(artworkURL ?? "")|\(fallbackArtworkURL ?? "")|\(usesArtworkBackground)|\(darkArtistBackdrop)|\(albumToneBackdrop)") {
                 guard usesArtworkBackground else { return }
                 guard let loaded = await loadArtworkAssets(primary: artworkURL,
                                                           fallback: fallbackArtworkURL),
@@ -470,7 +524,7 @@ struct DetailArtworkBackground: ViewModifier {
                 var transaction = Transaction(animation: nil)
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
-                    foregroundScheme = darkArtistBackdrop ? .dark : (loaded.assets.isDark ? .dark : .light)
+                    foregroundScheme = forcedDarkBackdrop ? .dark : (loaded.assets.isDark ? .dark : .light)
                 }
             }
     }
@@ -492,6 +546,44 @@ struct DetailArtworkBackground: ViewModifier {
             }
         }
         return nil
+    }
+
+    /// Phone album backdrop: one cover-toned page colour from top to bottom.
+    /// The slightly lighter `albumHeaderBase` only tints the area behind the
+    /// hero/status bar and dissolves into `albumPageBase` before the hero
+    /// artwork's bottom fade ends, so the hero, pills, tracks, release info
+    /// and the bottom safe area all sit on the exact same page colour. There
+    /// is no second image, no mirrored strip and no black base.
+    private func albumBackdropLayer(size: CGSize) -> some View {
+        let width = max(1, size.width)
+        let height = max(1, size.height)
+        let headerReach = min(0.48, max(0.30, 430 / height))
+        let texture = palette.backdropImage ?? palette.blurredImage
+        return ZStack(alignment: .top) {
+            albumPageBase
+            LinearGradient(stops: [
+                .init(color: albumHeaderBase, location: 0),
+                .init(color: albumHeaderBase.opacity(0.72), location: headerReach * 0.42),
+                .init(color: albumHeaderBase.opacity(0.28), location: headerReach * 0.76),
+                .init(color: albumPageBase, location: headerReach)
+            ], startPoint: .top, endPoint: .bottom)
+            if let image = texture {
+                // A trace of the baked 48px blur keeps the tone from feeling
+                // flat; it is capped below 9% alpha and masked continuously to
+                // clear before the page base, so it can never form a band.
+                Image(decorative: image, scale: 1)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: width, height: height)
+                    .opacity(0.085)
+                    .mask(LinearGradient(stops: [
+                        .init(color: .black, location: 0),
+                        .init(color: .black.opacity(0.55), location: headerReach * 0.6),
+                        .init(color: .clear, location: min(1, headerReach * 1.25))
+                    ], startPoint: .top, endPoint: .bottom))
+            }
+        }
+        .frame(width: size.width, height: size.height, alignment: .top)
     }
 
     /// AM artist page backdrop: ONE full-page baked blurred artwork layer,
@@ -659,19 +751,25 @@ private struct LegacyBarColorScheme: ViewModifier {
     /// nil leaves the navigation bar to the page's own dynamic toolbar modifier
     /// (the artist page resolves its nav bar per scroll position).
     let navigationScheme: ColorScheme?
-    let tabBarScheme: ColorScheme
+    /// nil leaves the bottom tab bar untouched (phone album page).
+    let tabBarScheme: ColorScheme?
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if #available(iOS 26.0, *) {
             content
-        } else if let navigationScheme {
+        } else if let navigationScheme, let tabBarScheme {
             content
                 .toolbarColorScheme(navigationScheme, for: .navigationBar)
                 .toolbarColorScheme(tabBarScheme, for: .tabBar)
-        } else {
+        } else if let navigationScheme {
+            content
+                .toolbarColorScheme(navigationScheme, for: .navigationBar)
+        } else if let tabBarScheme {
             content
                 .toolbarColorScheme(tabBarScheme, for: .tabBar)
+        } else {
+            content
         }
     }
 }

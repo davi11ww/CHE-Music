@@ -469,7 +469,8 @@ private struct PicksAlbumsSection: View, Equatable {
                     NavigationLink(value: Destination.album(album.id)) {
                         CoverCardBody(coverURL: album.picUrl?.resizedImageURL(256), title: album.name,
                                       subtitle: album.artistName, size: HomeLayout.coverSize,
-                                      cornerRadius: HomeLayout.coverCornerRadius, reservesTitleSpace: true)
+                                      cornerRadius: HomeLayout.coverCornerRadius, reservesTitleSpace: true,
+                                      albumZoomID: album.id)
                     }
                     .buttonStyle(.interactiveCard)
                 }

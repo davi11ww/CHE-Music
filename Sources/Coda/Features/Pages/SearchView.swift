@@ -844,7 +844,8 @@ private struct SearchResultsView: View {
                 CoverCardBody(
                     coverURL: album.picUrl?.resizedImageURL(384),
                     title: album.name,
-                    subtitle: album.artistName
+                    subtitle: album.artistName,
+                    albumZoomID: album.id
                 )
             }
             .buttonStyle(.cardPress)

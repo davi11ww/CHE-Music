@@ -31,7 +31,8 @@ struct HomeBrowseView: View {
                         ForEach(albums) { album in
                             NavigationLink(value: Destination.album(album.id)) {
                                 CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384),
-                                              title: album.name, subtitle: album.artistName) {
+                                              title: album.name, subtitle: album.artistName,
+                                              albumZoomID: album.id) {
                                     Task {
                                         if let detail = try? await MusicLibrary.album(id: album.id) {
                                             player.play(tracks: detail.songs, source: .album(album.id),

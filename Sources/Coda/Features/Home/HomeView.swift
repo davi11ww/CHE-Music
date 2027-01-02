@@ -320,6 +320,9 @@ struct CoverCardBody: View {
     var badge: MusicProvider?
     /// Shown after the badge, in the same capsule.
     var badgeLabel: String?
+    /// Set when this card pushes `Destination.album(id)`: iPhone gets the
+    /// shared-element zoom from this card into the album page (iOS 18+).
+    var albumZoomID: Int? = nil
     var onPlay: (() -> Void)?
 
     @State private var isHovering = false
@@ -370,6 +373,7 @@ struct CoverCardBody: View {
         }
         .modifier(CoverCardWidth(size: flexibleWidth ? nil : size))
         .contentShape(Rectangle())
+        .albumCardZoomSource(albumID: albumZoomID, cornerRadius: cornerRadius)
         #if os(macOS)
         .modifier(ConditionalHover(enabled: onPlay != nil) { isHovering = $0 })
         #endif

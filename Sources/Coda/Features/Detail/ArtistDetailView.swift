@@ -1244,7 +1244,8 @@ struct ArtistDetailView: View {
             CoverCardBody(
                 coverURL: album.picUrl?.resizedImageURL(384),
                 title: album.name,
-                subtitle: album.publishYear
+                subtitle: album.publishYear,
+                albumZoomID: album.id
             )
         }
         .buttonStyle(.interactiveCard)
@@ -1321,7 +1322,8 @@ struct ArtistSectionView: View {
                             ForEach(albums) { album in
                                 NavigationLink(value: Destination.album(album.id)) {
                                     CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384),
-                                                  title: album.name, subtitle: album.publishYear)
+                                                  title: album.name, subtitle: album.publishYear,
+                                                  albumZoomID: album.id)
                                 }.buttonStyle(.interactiveCard)
                             }
                         }

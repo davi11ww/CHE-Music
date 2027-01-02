@@ -130,6 +130,9 @@ struct TrackRow: View {
     @Environment(\.trackVersions) private var trackVersions
     @Environment(\.showsTrackPlatformMarks) private var showsPlatformMarks
     @ScaledMetric(relativeTo: .body) private var compactAlbumRowHeight: CGFloat = 56
+    /// Phone album track rows: AM uses a roomier 60pt rhythm; iPad/Mac and
+    /// every other row style keep the existing 56pt metric.
+    @ScaledMetric(relativeTo: .body) private var phoneAlbumRowHeight: CGFloat = 60
     // Native cells retain this view graph when rebound to another song. Scope
     // transient state and asynchronous completions to the song they belong to.
     @State private var hoveredTrackID: Int?
@@ -464,7 +467,12 @@ struct TrackRow: View {
     private var rowHeight: CGFloat {
         if denseRows { return denseRowHeight }
         if style == .artistTop { return compactAlbumRowHeight }
-        if style == .albumTrack { return compactAlbumRowHeight }
+        if style == .albumTrack {
+            #if os(iOS)
+            if UIDevice.current.userInterfaceIdiom == .phone { return phoneAlbumRowHeight }
+            #endif
+            return compactAlbumRowHeight
+        }
         if isCompact { return compactRowHeight }
         if style == .likedMusic { return 64 }
         return isCompact ? compactRowHeight : style.desktopRowHeight
@@ -1052,7 +1060,21 @@ struct TrackListView: View {
         #endif
     }
 
-    private var rowSpacing: CGFloat { style == .artistTop ? 0 : 1 }
+    /// Phone album rows breathe a little more than the dense defaults; all
+    /// other lists (artist top songs, library, iPad, Mac) are untouched.
+    private var isPhoneAlbumTrack: Bool {
+        #if os(iOS)
+        return style == .albumTrack && UIDevice.current.userInterfaceIdiom == .phone
+        #else
+        return false
+        #endif
+    }
+
+    private var rowSpacing: CGFloat {
+        if style == .artistTop { return 0 }
+        if isPhoneAlbumTrack { return 2 }
+        return 1
+    }
 
     let tracks: [Track]
     var displayLimit: Int?
@@ -1207,7 +1229,9 @@ struct TrackListView: View {
                 MusicLibrarySeparator(
                     leadingInset: separatorLeadingInset + (selection == nil ? 0 : 32),
                     trailingInset: Theme.Layout.trackRowHorizontalInset,
-                    color: style == .artistTop ? Color.primary.opacity(0.32) : nil)
+                    color: style == .artistTop
+                        ? Color.primary.opacity(0.32)
+                        : (isPhoneAlbumTrack ? Color.white.opacity(0.10) : nil))
             }
         }
     }

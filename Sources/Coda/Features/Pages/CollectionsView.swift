@@ -300,7 +300,7 @@ struct AlbumWallCard: View {
 
     var body: some View {
         CoverCardBody(coverURL: cover?.resizedImageURL(384), title: album.name, subtitle: album.artistName,
-                      cornerRadius: cornerRadius)
+                      cornerRadius: cornerRadius, albumZoomID: album.id)
             .overlay(alignment: .topLeading) { CoverPlatformMarks(providers: providers) }
     }
 }
@@ -366,7 +366,8 @@ struct LibrarySectionView: View {
                             ForEach(savedAlbums) { album in
                                 NavigationLink(value: Destination.album(album.id)) {
                                     CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384),
-                                                  title: album.name, subtitle: album.artistName)
+                                                  title: album.name, subtitle: album.artistName,
+                                                  albumZoomID: album.id)
                                 }.buttonStyle(.interactiveCard)
                             }
                         case .artists:

@@ -493,7 +493,7 @@ private struct IPadDestinationBackButton: View {
 /// the back button is hidden. Wide iPad pages hide it for the floating back
 /// button, so this probe hands the gesture a delegate that only asks whether
 /// there is a page to go back to.
-private struct EdgeSwipePopEnabler: UIViewRepresentable {
+struct EdgeSwipePopEnabler: UIViewRepresentable {
     func makeUIView(context: Context) -> Probe { Probe() }
     func updateUIView(_ view: Probe, context: Context) { view.install() }
 

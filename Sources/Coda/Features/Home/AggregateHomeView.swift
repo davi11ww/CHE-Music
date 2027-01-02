@@ -985,7 +985,8 @@ private struct AggregateSectionView: View, Equatable {
                 NavigationLink(value: Destination.album(album.id)) {
                     CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384), title: album.name,
                                   subtitle: album.artistName, size: HomeLayout.coverSize,
-                                  cornerRadius: HomeLayout.coverCornerRadius, reservesTitleSpace: true)
+                                  cornerRadius: HomeLayout.coverCornerRadius, reservesTitleSpace: true,
+                                  albumZoomID: album.id)
                 }
                 .buttonStyle(.interactiveCard)
             }
@@ -1241,7 +1242,8 @@ struct AggregatePageView: View {
         case .albums:
             ForEach(home?.albums ?? []) { album in
                 NavigationLink(value: Destination.album(album.id)) {
-                    CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384), title: album.name, subtitle: album.artistName)
+                    CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384), title: album.name,
+                                  subtitle: album.artistName, albumZoomID: album.id)
                 }
                 .buttonStyle(.cardPress)
             }

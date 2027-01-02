@@ -813,6 +813,7 @@ public struct IOSMainWindow: View {
     @State private var destinationRouter = DestinationRouter()
     @State private var loginRouter = ActionRouter()
     @Namespace private var nowPlayingTransition
+    @Namespace private var albumCardTransition
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
@@ -891,6 +892,7 @@ public struct IOSMainWindow: View {
                 player.showNowPlaying = true
             }
             .environment(\.nowPlayingTransitionNamespace, nowPlayingTransition)
+            .environment(\.albumCardTransitionNamespace, albumCardTransition)
             .modifier(PlayerChromeGate { showsNowPlaying in
                 OfflinePlaybackAlert(player: player, onDownloads: { openDestination(.downloaded) }, enabled: !showsNowPlaying)
             })
